@@ -7,7 +7,9 @@ use hobd::{
     context::ZeroVectorContextEngine,
     control::{ControlState, serve_control_plane},
     hearth::PodmanHearthManager,
-    ingress::{IngressEngine, schedulers::spawn_ingress_schedulers},
+    ingress::{
+        IngressEngine, mcp_events::McpEventSupervisor, schedulers::spawn_ingress_schedulers,
+    },
     mcp_host::McpPluginManager,
     orchestrator::{Orchestrator, load_system_instructions},
     policy::{HostAndHearthToolRouter, MultiForgeScmProvider, host_tool_specs},
@@ -140,16 +142,27 @@ async fn main() -> Result<()> {
         warn!(error = ?err, "Failed recovering pending triage events on startup");
     }
 
-    let orchestrator = Arc::new(Orchestrator::from_config(
+    let mcp_event_supervisor = McpEventSupervisor::from_config(
         store.clone(),
+        Arc::clone(&ingress),
+        Arc::clone(&mcp_plugins),
         &cfg,
-        &providers,
-        Arc::clone(&context),
-        Arc::clone(&hearth),
-        tool_router,
-        http_client,
         Arc::clone(&wake_signal),
-    )?);
+    );
+
+    let orchestrator = Arc::new(
+        Orchestrator::from_config(
+            store.clone(),
+            &cfg,
+            &providers,
+            Arc::clone(&context),
+            Arc::clone(&hearth),
+            tool_router,
+            http_client,
+            Arc::clone(&wake_signal),
+        )?
+        .with_mcp_event_supervisor(Arc::clone(&mcp_event_supervisor)),
+    );
 
     let chat_coordinator = ChatCoordinator::from_config(
         store.clone(),
@@ -166,7 +179,8 @@ async fn main() -> Result<()> {
             Arc::clone(&orchestrator),
             Arc::clone(&hearth),
         )
-        .with_chat_coordinator(Arc::clone(&chat_coordinator)),
+        .with_chat_coordinator(Arc::clone(&chat_coordinator))
+        .with_mcp_event_supervisor(Arc::clone(&mcp_event_supervisor)),
     );
 
     let control_handles =
@@ -180,6 +194,7 @@ async fn main() -> Result<()> {
         Arc::clone(&wake_signal),
         shutdown.clone(),
     )?;
+    mcp_event_supervisor.start(shutdown.clone()).await?;
 
     let orchestrator_handle = tokio::spawn(Arc::clone(&orchestrator).serve(shutdown.clone()));
     orchestrator.notify();
@@ -220,6 +235,7 @@ async fn main() -> Result<()> {
         Err(_) => warn!("Timed out waiting for orchestrator shutdown"),
     }
 
+    mcp_event_supervisor.shutdown().await;
     mcp_plugins.shutdown().await;
 
     if let Err(err) = podman_hearth.shutdown().await {

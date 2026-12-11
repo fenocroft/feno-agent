@@ -211,6 +211,7 @@ fn default_agent_config(lease_ms: i64, webhook_urls: Vec<String>) -> AgentConfig
             webhook_secret_env: None,
         }],
         mcp: vec![],
+        mcp_events: vec![],
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec![
@@ -1420,6 +1421,7 @@ async fn unix_0600_socket_bearer_tcp_auth_run_cancellation_and_pairing_safe_comp
         control_tcp_bind: Some("127.0.0.1:0".into()),
         control_bearer_token_env: Some(token_env.into()),
         webhook_secret_env: None,
+        public_webhook_base_url: None,
     };
 
     let store = StateStore::open(Path::new(&daemon_cfg.state_db))

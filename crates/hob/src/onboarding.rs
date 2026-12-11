@@ -153,6 +153,7 @@ control_unix_socket = {control_socket_quoted}
 # control_tcp_bind = "127.0.0.1:8420"          # Optional; requires control_bearer_token_env if non-loopback
 # control_bearer_token_env = "HOBD_CONTROL_TOKEN"
 # webhook_secret_env = "HOBD_WEBHOOK_SECRET"   # Optional HMAC/token secret for POST /v1/webhooks/{{github|forgejo|gitea|gitlab}}
+# public_webhook_base_url = ""                 # Optional public HTTPS URL for SEP-3415 /v1/mcp-webhooks/* (empty = NAT-first push/poll)
 
 # --- External / Self-Hosted Inference Providers ---
 [providers.local_vllm]
@@ -802,7 +803,23 @@ async fn check_mcp_plugins(cfg: Option<&HobConfig>) -> DoctorCheck {
         };
     };
 
-    if cfg.mcp_plugins.is_empty() {
+    let has_chat_plugins = cfg.mcp_plugins.values().any(|p| {
+        p.chat_platform
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    });
+    let announce_channel_count: usize = cfg
+        .agents
+        .iter()
+        .map(|a| a.chat.announce_channels.len())
+        .sum();
+    let mcp_event_count: usize = cfg.agents.iter().map(|a| a.mcp_events.len()).sum();
+
+    if cfg.mcp_plugins.is_empty()
+        && !has_chat_plugins
+        && announce_channel_count == 0
+        && mcp_event_count == 0
+    {
         return DoctorCheck {
             name: "mcp_plugins".to_string(),
             status: "ok".to_string(),
@@ -817,12 +834,49 @@ async fn check_mcp_plugins(cfg: Option<&HobConfig>) -> DoctorCheck {
     let results = join_all(futures).await;
 
     let mut any_warn = false;
-    let mut summaries = Vec::with_capacity(results.len());
+    let mut summaries = Vec::with_capacity(results.len() + 2);
     for (is_ok, summary) in results {
         if !is_ok {
             any_warn = true;
         }
         summaries.push(summary);
+    }
+
+    if has_chat_plugins || announce_channel_count > 0 {
+        let approver_count = cfg
+            .chat
+            .rbac
+            .approvers
+            .iter()
+            .filter(|a| !a.trim().is_empty())
+            .count();
+        if approver_count == 0 {
+            any_warn = true;
+            summaries.push(
+                "[chat.rbac] approvers is empty (chat approvals and mutating chat triggers will be denied)"
+                    .to_string(),
+            );
+        } else {
+            summaries.push(format!(
+                "chat_rbac({approver_count} approver(s), {announce_channel_count} announce_channel(s))"
+            ));
+        }
+    }
+
+    if mcp_event_count > 0 {
+        let delivery_note = match cfg
+            .daemon
+            .public_webhook_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+        {
+            Some(base_url) => format!("public_webhook_base_url={base_url} enabled"),
+            None => "NAT-first push/poll mode".to_string(),
+        };
+        summaries.push(format!(
+            "mcp_events={mcp_event_count} subscription(s) ({delivery_note})"
+        ));
     }
 
     DoctorCheck {
@@ -835,6 +889,16 @@ async fn check_mcp_plugins(cfg: Option<&HobConfig>) -> DoctorCheck {
 async fn probe_single_mcp_plugin(id: &str, plugin: &McpPluginConfig) -> (bool, String) {
     let mut notes = Vec::new();
     let mut ok = true;
+
+    if let Some(slug) = plugin
+        .chat_platform
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        notes.push(format!("chat={slug}"));
+        notes.push(format!("live_edits={}", plugin.supports_live_edits));
+    }
 
     match plugin.transport {
         McpPluginTransportKind::Stdio => {

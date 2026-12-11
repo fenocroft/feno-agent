@@ -1,9 +1,13 @@
-use super::{HOST_MCP_PROTOCOL_VERSION, InboundChatSink, McpTransport};
+use super::{
+    HOST_MCP_PROTOCOL_VERSION, InboundChatSink, McpPushFrame, McpRpcError, McpTransport,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use hob_protocol::{
-    InboundChatNotificationParams, METHOD_CHAT_INBOUND_NOTIFICATION, McpPluginConfig,
-    VerifiedInboundChatEvent,
+    EventsActiveNotificationParams, EventsOccurrenceNotificationParams, EventsStreamParams,
+    InboundChatNotificationParams, MCP_EVENTS_EXTENSION_ID, METHOD_CHAT_INBOUND_NOTIFICATION,
+    METHOD_EVENTS_STREAM, McpPluginConfig, NOTIFICATION_EVENTS_ACTIVE, NOTIFICATION_EVENTS_EVENT,
+    VerifiedInboundChatEvent, inject_events_extension_meta,
 };
 use serde_json::{Value, json};
 use std::{
@@ -11,14 +15,14 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{Mutex as TokioMutex, oneshot},
+    sync::{Mutex as TokioMutex, mpsc, oneshot},
     task::JoinHandle,
 };
 use tracing::warn;
@@ -63,6 +67,14 @@ impl CrashState {
 
 type InFlightMap = HashMap<u64, oneshot::Sender<Result<Value>>>;
 
+struct StdioPushStreamEntry {
+    event_name: String,
+    subscription_id: Option<String>,
+    tx: mpsc::Sender<Result<McpPushFrame>>,
+}
+
+type PushStreamsMap = HashMap<u64, StdioPushStreamEntry>;
+
 struct StdioSession {
     plugin_id: String,
     pgid: Option<i32>,
@@ -71,16 +83,19 @@ struct StdioSession {
     stdin: Arc<TokioMutex<Option<ChildStdin>>>,
     child: TokioMutex<Child>,
     in_flight: Arc<StdMutex<InFlightMap>>,
+    push_streams: Arc<StdMutex<PushStreamsMap>>,
     stdout_task: TokioMutex<Option<JoinHandle<()>>>,
     stderr_task: TokioMutex<Option<JoinHandle<()>>>,
 }
 
 impl StdioSession {
+    #[allow(clippy::too_many_arguments)]
     fn mark_dead_and_fail_pending(
         plugin_id: &str,
         alive: &AtomicBool,
         shutting_down: &AtomicBool,
         in_flight: &StdMutex<InFlightMap>,
+        push_streams: &StdMutex<PushStreamsMap>,
         crash_tracker: &StdMutex<CrashState>,
         backoff_override: Option<Duration>,
         reason: &str,
@@ -103,6 +118,12 @@ impl StdioSession {
                 "TOOL_EXEC_ERROR: MCP stdio plugin '{plugin_id}' terminated unexpectedly ({reason})"
             )));
         }
+
+        // Drop all push stream senders so `events/stream` consumers observe EOF immediately.
+        push_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     async fn write_json_line(&self, msg: &Value) -> Result<()> {
@@ -172,6 +193,7 @@ impl StdioSession {
                 &self.alive,
                 &self.shutting_down,
                 &self.in_flight,
+                &self.push_streams,
                 crash_tracker,
                 backoff_override,
                 "stdin write error",
@@ -263,6 +285,11 @@ impl StdioSession {
             )));
         }
 
+        self.push_streams
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
         if let Some(handle) = self.stdout_task.lock().await.take() {
             let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
         }
@@ -278,6 +305,7 @@ pub struct StdioMcpTransport {
     backoff_override: Option<Duration>,
     inbound_chat_sink: InboundChatSink,
     next_req_id: AtomicU64,
+    events_supported: AtomicU8,
     crash_tracker: Arc<StdMutex<CrashState>>,
     session: TokioMutex<Option<Arc<StdioSession>>>,
 }
@@ -298,6 +326,7 @@ impl StdioMcpTransport {
             backoff_override: None,
             inbound_chat_sink: Arc::new(StdMutex::new(None)),
             next_req_id: AtomicU64::new(10),
+            events_supported: AtomicU8::new(0),
             crash_tracker: Arc::new(StdMutex::new(CrashState::default())),
             session: TokioMutex::new(None),
         })
@@ -429,6 +458,7 @@ impl StdioMcpTransport {
         let alive = Arc::new(AtomicBool::new(true));
         let shutting_down = Arc::new(AtomicBool::new(false));
         let in_flight: Arc<StdMutex<InFlightMap>> = Arc::new(StdMutex::new(HashMap::new()));
+        let push_streams: Arc<StdMutex<PushStreamsMap>> = Arc::new(StdMutex::new(HashMap::new()));
         let stdin_shared = Arc::new(TokioMutex::new(Some(stdin)));
 
         let stderr_plugin_id = self.plugin_id.clone();
@@ -451,6 +481,7 @@ impl StdioMcpTransport {
             Arc::clone(&alive),
             Arc::clone(&shutting_down),
             Arc::clone(&in_flight),
+            Arc::clone(&push_streams),
             Arc::clone(&self.crash_tracker),
             self.backoff_override,
         );
@@ -463,6 +494,7 @@ impl StdioMcpTransport {
             stdin: stdin_shared,
             child: TokioMutex::new(child),
             in_flight,
+            push_streams,
             stdout_task: TokioMutex::new(Some(stdout_task)),
             stderr_task: TokioMutex::new(Some(stderr_task)),
         });
@@ -470,7 +502,11 @@ impl StdioMcpTransport {
         let startup_timeout = Duration::from_millis(self.cfg.startup_timeout_ms);
         let init_params = json!({
             "protocolVersion": HOST_MCP_PROTOCOL_VERSION,
-            "capabilities": {},
+            "capabilities": {
+                "extensions": {
+                    MCP_EVENTS_EXTENSION_ID: {}
+                }
+            },
             "clientInfo": {
                 "name": "hobd",
                 "version": "0.1.0"
@@ -478,7 +514,7 @@ impl StdioMcpTransport {
         });
 
         let init_res: Result<()> = async {
-            let _server_caps = session
+            let server_caps = session
                 .send_request(
                     1,
                     "initialize",
@@ -494,6 +530,14 @@ impl StdioMcpTransport {
                         self.plugin_id
                     )
                 })?;
+
+            let has_events = server_caps
+                .get("capabilities")
+                .and_then(|c| c.get("extensions"))
+                .and_then(|e| e.get(MCP_EVENTS_EXTENSION_ID))
+                .is_some();
+            self.events_supported
+                .store(if has_events { 2 } else { 1 }, Ordering::SeqCst);
 
             let initialized_notif = json!({
                 "jsonrpc": "2.0",
@@ -518,6 +562,7 @@ impl StdioMcpTransport {
                 &session.alive,
                 &session.shutting_down,
                 &session.in_flight,
+                &session.push_streams,
                 &self.crash_tracker,
                 self.backoff_override,
                 "initialize handshake failed",
@@ -539,6 +584,7 @@ impl StdioMcpTransport {
         alive: Arc<AtomicBool>,
         shutting_down: Arc<AtomicBool>,
         in_flight: Arc<StdMutex<InFlightMap>>,
+        push_streams: Arc<StdMutex<PushStreamsMap>>,
         crash_tracker: Arc<StdMutex<CrashState>>,
         backoff_override: Option<Duration>,
     ) -> JoinHandle<()> {
@@ -568,6 +614,7 @@ impl StdioMcpTransport {
                             &msg,
                             &stdin,
                             &in_flight,
+                            &push_streams,
                         )
                         .await;
                     }
@@ -587,6 +634,7 @@ impl StdioMcpTransport {
                 &alive,
                 &shutting_down,
                 &in_flight,
+                &push_streams,
                 &crash_tracker,
                 backoff_override,
                 exit_reason,
@@ -601,6 +649,7 @@ impl StdioMcpTransport {
         msg: &Value,
         stdin: &TokioMutex<Option<ChildStdin>>,
         in_flight: &StdMutex<InFlightMap>,
+        push_streams: &StdMutex<PushStreamsMap>,
     ) {
         // Demultiplex server-initiated requests and notifications from in-flight RPC responses.
         if let Some(method) = msg.get("method").and_then(Value::as_str) {
@@ -687,6 +736,88 @@ impl StdioMcpTransport {
                         "ChatCoordinator inbound channel closed; dropping inbound chat notification"
                     );
                 }
+                return;
+            }
+
+            if method == NOTIFICATION_EVENTS_ACTIVE {
+                let Some(params_val) = msg.get("params") else {
+                    return;
+                };
+                let Ok(active_params) =
+                    serde_json::from_value::<EventsActiveNotificationParams>(params_val.clone())
+                else {
+                    warn!(
+                        plugin = %plugin_id,
+                        "Dropping malformed notifications/events/active payload"
+                    );
+                    return;
+                };
+
+                let targets: Vec<mpsc::Sender<Result<McpPushFrame>>> = {
+                    let mut map = push_streams.lock().unwrap_or_else(|e| e.into_inner());
+                    map.retain(|_, entry| !entry.tx.is_closed());
+                    map.values()
+                        .filter(|entry| {
+                            if let Some(ref sid) = active_params.subscription_id
+                                && let Some(ref esid) = entry.subscription_id
+                            {
+                                return sid == esid;
+                            }
+                            if let Some(ref ename) = active_params.name {
+                                return &entry.event_name == ename;
+                            }
+                            true
+                        })
+                        .map(|entry| entry.tx.clone())
+                        .collect()
+                };
+
+                for tx in targets {
+                    let _ = tx.send(Ok(McpPushFrame::Active(active_params.clone()))).await;
+                }
+                return;
+            }
+
+            if method == NOTIFICATION_EVENTS_EVENT {
+                let Some(params_val) = msg.get("params") else {
+                    return;
+                };
+                let Ok(ev_params) = serde_json::from_value::<EventsOccurrenceNotificationParams>(
+                    params_val.clone(),
+                ) else {
+                    warn!(
+                        plugin = %plugin_id,
+                        "Dropping malformed notifications/events/event payload"
+                    );
+                    return;
+                };
+
+                let targets: Vec<mpsc::Sender<Result<McpPushFrame>>> = {
+                    let mut map = push_streams.lock().unwrap_or_else(|e| e.into_inner());
+                    map.retain(|_, entry| !entry.tx.is_closed());
+                    let matched_by_sid: Vec<mpsc::Sender<Result<McpPushFrame>>> =
+                        if let Some(ref sid) = ev_params.subscription_id {
+                            map.values()
+                                .filter(|entry| entry.subscription_id.as_ref() == Some(sid))
+                                .map(|entry| entry.tx.clone())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+
+                    if !matched_by_sid.is_empty() {
+                        matched_by_sid
+                    } else {
+                        map.values()
+                            .filter(|entry| entry.event_name == ev_params.occurrence.name)
+                            .map(|entry| entry.tx.clone())
+                            .collect()
+                    }
+                };
+
+                for tx in targets {
+                    let _ = tx.send(Ok(McpPushFrame::Occurrence(ev_params.clone()))).await;
+                }
             }
             return;
         }
@@ -697,6 +828,54 @@ impl StdioMcpTransport {
         }) else {
             return;
         };
+
+        // Check if `req_id` belongs to a long-lived `events/stream` subscription first.
+        let push_stream_action: Option<(mpsc::Sender<Result<McpPushFrame>>, McpRpcError)> = {
+            let mut map = push_streams.lock().unwrap_or_else(|e| e.into_inner());
+            if map.contains_key(&req_id) {
+                if let Some(err_obj) = msg.get("error")
+                    && !err_obj.is_null()
+                {
+                    let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+                    let message = err_obj
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown JSON-RPC error")
+                        .to_string();
+                    let removed = map.remove(&req_id).unwrap();
+                    Some((
+                        removed.tx,
+                        McpRpcError {
+                            transport_label: "stdio",
+                            plugin_id: plugin_id.to_string(),
+                            code,
+                            message,
+                        },
+                    ))
+                } else {
+                    if let Some(result) = msg.get("result") {
+                        let is_eof = result.get("eof").and_then(Value::as_bool) == Some(true)
+                            || result.get("closed").and_then(Value::as_bool) == Some(true);
+                        if is_eof {
+                            map.remove(&req_id);
+                        } else if let Some(sid) =
+                            result.get("subscriptionId").and_then(Value::as_str)
+                            && let Some(entry) = map.get_mut(&req_id)
+                        {
+                            entry.subscription_id = Some(sid.to_string());
+                        }
+                    }
+                    return;
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((tx, rpc_err)) = push_stream_action {
+            let _ = tx.send(Err(anyhow::Error::new(rpc_err))).await;
+            return;
+        }
 
         let tx = {
             let mut map = in_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -713,10 +892,14 @@ impl StdioMcpTransport {
             let message = err_obj
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("unknown JSON-RPC error");
-            let _ = tx.send(Err(anyhow!(
-                "MCP stdio plugin '{plugin_id}' JSON-RPC error ({code}): {message}"
-            )));
+                .unwrap_or("unknown JSON-RPC error")
+                .to_string();
+            let _ = tx.send(Err(anyhow::Error::new(McpRpcError {
+                transport_label: "stdio",
+                plugin_id: plugin_id.to_string(),
+                code,
+                message,
+            })));
             return;
         }
 
@@ -741,6 +924,7 @@ impl StdioMcpTransport {
                         &existing.alive,
                         &existing.shutting_down,
                         &existing.in_flight,
+                        &existing.push_streams,
                         &self.crash_tracker,
                         self.backoff_override,
                         "child process exited",
@@ -795,6 +979,14 @@ impl McpTransport for StdioMcpTransport {
         Ok(())
     }
 
+    fn advertises_events_extension(&self) -> Option<bool> {
+        match self.events_supported.load(Ordering::SeqCst) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let session = self.ensure_session().await?;
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
@@ -816,6 +1008,79 @@ impl McpTransport for StdioMcpTransport {
             .reset();
 
         Ok(res)
+    }
+
+    async fn open_events_stream(
+        &self,
+        params: EventsStreamParams,
+    ) -> Result<mpsc::Receiver<Result<McpPushFrame>>> {
+        let session = self.ensure_session().await?;
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel(256);
+
+        {
+            let mut map = session
+                .push_streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, entry| !entry.tx.is_closed());
+            map.insert(
+                req_id,
+                StdioPushStreamEntry {
+                    event_name: params.name.clone(),
+                    subscription_id: None,
+                    tx,
+                },
+            );
+        }
+
+        if !session.alive.load(Ordering::SeqCst) {
+            session
+                .push_streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id);
+            bail!(
+                "TOOL_EXEC_ERROR: MCP stdio plugin '{}' session is no longer alive",
+                self.plugin_id
+            );
+        }
+
+        let params_val = inject_events_extension_meta(
+            serde_json::to_value(&params).context("failed serializing EventsStreamParams")?,
+        );
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": METHOD_EVENTS_STREAM,
+            "params": params_val,
+        });
+
+        if let Err(err) = session.write_json_line(&req).await {
+            session
+                .push_streams
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&req_id);
+            StdioSession::mark_dead_and_fail_pending(
+                &self.plugin_id,
+                &session.alive,
+                &session.shutting_down,
+                &session.in_flight,
+                &session.push_streams,
+                &self.crash_tracker,
+                self.backoff_override,
+                "stdin write error on events/stream",
+            );
+            return Err(err);
+        }
+
+        self.crash_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+
+        Ok(rx)
     }
 
     async fn shutdown(&self) -> Result<()> {

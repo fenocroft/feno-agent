@@ -1,9 +1,10 @@
 use crate::{
     ContextProvider, HearthManager, ModelProvider, PolicyDecision, PolicyEvaluator,
     StreamDeltaCallback, ToolCallContext, ToolRouter,
+    ingress::mcp_events::McpEventSupervisor,
     policy::{
-        GlobPolicyEvaluator, compute_approval_diff_preview, fire_notify_webhooks,
-        primary_workspace_dir,
+        GlobPolicyEvaluator, HOST_TOOL_WATCH_AND_SLEEP, compute_approval_diff_preview,
+        fire_notify_webhooks, primary_workspace_dir,
     },
     providers::{compute_static_prefix_sha, format_prompt_cache_key},
     store::{ActiveRun, ActiveStep, StateStore, compute_safe_compaction_split},
@@ -78,6 +79,7 @@ pub struct Orchestrator {
     context: Arc<dyn ContextProvider>,
     hearth: Arc<dyn HearthManager>,
     tool_router: Arc<dyn ToolRouter>,
+    mcp_events: Option<Arc<McpEventSupervisor>>,
     workspace_root: PathBuf,
     http_client: Client,
     wake_signal: Arc<Notify>,
@@ -114,6 +116,7 @@ impl Orchestrator {
             context,
             hearth,
             tool_router,
+            mcp_events: None,
             workspace_root,
             http_client,
             wake_signal,
@@ -222,6 +225,16 @@ impl Orchestrator {
             http_client,
             wake_signal,
         ))
+    }
+
+    pub fn with_mcp_event_supervisor(mut self, sup: Arc<McpEventSupervisor>) -> Self {
+        sup.attach_event_bus(self.event_bus.clone());
+        self.mcp_events = Some(sup);
+        self
+    }
+
+    pub fn event_bus_sender(&self) -> broadcast::Sender<RunStreamEvent> {
+        self.event_bus.clone()
     }
 
     pub fn wake_signal(&self) -> Arc<Notify> {
@@ -853,6 +866,10 @@ impl Orchestrator {
             let t0 = Instant::now();
             let mut result_blocks = Vec::with_capacity(tool_calls.len());
             let mut turn_had_error = false;
+            let turn_has_watch = tool_calls
+                .iter()
+                .any(|(_, name, _)| name == HOST_TOOL_WATCH_AND_SLEEP);
+            let mut pending_watch_call: Option<ExtractedToolCall> = None;
 
             for (call_id, tool_name, args) in tool_calls {
                 if user_cancel.is_cancelled() {
@@ -867,9 +884,15 @@ impl Orchestrator {
                 let (decision, reason) = profile.policy.evaluate(run.mode, &tool_name, &args);
                 if decision == PolicyDecision::Deny {
                     turn_had_error = true;
+                    let msg = format!("POLICY_DENIED: {reason}");
+                    if turn_has_watch {
+                        self.store
+                            .record_tool_receipt(&run.id, &call_id, &tool_name, &msg, true)
+                            .await?;
+                    }
                     result_blocks.push(ContentBlock::ToolResult {
                         tool_use_id: call_id,
-                        content: format!("POLICY_DENIED: {reason}"),
+                        content: msg,
                         is_error: true,
                     });
                     continue;
@@ -887,9 +910,15 @@ impl Orchestrator {
                             let feedback = note
                                 .filter(|n| !n.trim().is_empty())
                                 .unwrap_or_else(|| "Rejected".to_string());
+                            let msg = format!("USER_DENIED_ACTION: {feedback}");
+                            if turn_has_watch {
+                                self.store
+                                    .record_tool_receipt(&run.id, &call_id, &tool_name, &msg, true)
+                                    .await?;
+                            }
                             result_blocks.push(ContentBlock::ToolResult {
                                 tool_use_id: call_id,
-                                content: format!("USER_DENIED_ACTION: {feedback}"),
+                                content: msg,
                                 is_error: true,
                             });
                             continue;
@@ -939,6 +968,27 @@ impl Orchestrator {
                         content: stored_output,
                         is_error: stored_is_error,
                     });
+                    continue;
+                }
+
+                if tool_name == HOST_TOOL_WATCH_AND_SLEEP {
+                    if pending_watch_call.is_none() {
+                        // Defer watch registration until all sibling tools in this turn have
+                        // executed and recorded their receipts.
+                        pending_watch_call = Some((call_id, tool_name, args));
+                    } else {
+                        turn_had_error = true;
+                        let dup_err =
+                            "TOOL_EXEC_ERROR: only one events.watch_and_sleep call may be active per turn";
+                        self.store
+                            .record_tool_receipt(&run.id, &call_id, &tool_name, dup_err, true)
+                            .await?;
+                        result_blocks.push(ContentBlock::ToolResult {
+                            tool_use_id: call_id,
+                            content: dup_err.to_string(),
+                            is_error: true,
+                        });
+                    }
                     continue;
                 }
 
@@ -1000,6 +1050,68 @@ impl Orchestrator {
                         result_blocks.push(ContentBlock::ToolResult {
                             tool_use_id: call_id,
                             content: err_text,
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+
+            if let Some((watch_call_id, watch_tool_name, watch_args)) = pending_watch_call {
+                match self.mcp_events.as_ref() {
+                    Some(sup) => {
+                        match sup
+                            .register_run_watch(
+                                &run.agent_id,
+                                &run.id,
+                                run.mode,
+                                &watch_call_id,
+                                &watch_args,
+                            )
+                            .await
+                        {
+                            Ok(_sub_row) => {
+                                // `register_run_watch` atomically inserted the ACTIVE one-shot
+                                // subscription and transitioned `runs.state = 'SLEEPING'` without
+                                // committing `TOOL_RESULT` yet (`WP-9` Section 6.2).
+                                self.publish_state_changed(&run.id, "SLEEPING");
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                turn_had_error = true;
+                                let err_text = format!("TOOL_EXEC_ERROR: {err:#}");
+                                self.store
+                                    .record_tool_receipt(
+                                        &run.id,
+                                        &watch_call_id,
+                                        &watch_tool_name,
+                                        &err_text,
+                                        true,
+                                    )
+                                    .await?;
+                                result_blocks.push(ContentBlock::ToolResult {
+                                    tool_use_id: watch_call_id,
+                                    content: err_text,
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                    None => {
+                        turn_had_error = true;
+                        let err_text =
+                            "TOOL_EXEC_ERROR: MCP event supervisor is not configured on host";
+                        self.store
+                            .record_tool_receipt(
+                                &run.id,
+                                &watch_call_id,
+                                &watch_tool_name,
+                                err_text,
+                                true,
+                            )
+                            .await?;
+                        result_blocks.push(ContentBlock::ToolResult {
+                            tool_use_id: watch_call_id,
+                            content: err_text.to_string(),
                             is_error: true,
                         });
                     }

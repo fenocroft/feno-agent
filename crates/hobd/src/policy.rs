@@ -118,6 +118,13 @@ impl PolicyEvaluator for GlobPolicyEvaluator {
             );
         }
 
+        if tool_name == HOST_TOOL_WATCH_AND_SLEEP {
+            return (
+                PolicyDecision::Autonomous,
+                "built-in host event watcher allowed autonomously".to_string(),
+            );
+        }
+
         (
             PolicyDecision::Deny,
             "tool not matched by agent autonomous/approval policy".to_string(),
@@ -802,6 +809,8 @@ pub async fn fire_notify_webhooks(client: &Client, urls: &[String], payload: &Va
 // Host & Hearth Combined Tool Router
 // ============================================================================
 
+pub const HOST_TOOL_WATCH_AND_SLEEP: &str = "events.watch_and_sleep";
+
 pub fn is_host_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
@@ -810,7 +819,40 @@ pub fn is_host_tool(tool_name: &str) -> bool {
             | "memory.upsert_note"
             | "git.remote.push_branch"
             | "scm.open_pull_request"
+            | HOST_TOOL_WATCH_AND_SLEEP
     ) || tool_name.starts_with("mcp.")
+}
+
+/// Returns the canonical `ToolSpec` for the dynamic SEP-3415 `events.watch_and_sleep` host tool
+/// (`WP-9` Section 6.2).
+pub fn watch_and_sleep_tool_spec() -> ToolSpec {
+    ToolSpec {
+        name: HOST_TOOL_WATCH_AND_SLEEP.to_string(),
+        description: "Yield execution and transition this run to SLEEPING until a matching one-shot MCP event occurrence arrives or timeout_ms expires.".to_string(),
+        json_schema: json!({
+            "type": "object",
+            "required": ["plugin", "event", "timeout_ms"],
+            "properties": {
+                "plugin": {
+                    "type": "string",
+                    "description": "Attached host MCP plugin ID advertising io.modelcontextprotocol/events."
+                },
+                "event": {
+                    "type": "string",
+                    "description": "Remote SEP-3415 event name from events/list (for example 'ci.completed')."
+                },
+                "arguments": {
+                    "type": "object",
+                    "description": "Event filter object validated against the event's inputSchema."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "description": "Maximum wait duration in milliseconds (capped at 86400000 / 24h)."
+                }
+            },
+            "additionalProperties": false
+        }),
+    }
 }
 
 /// Returns the canonicalized host-only `ToolSpec` definitions for `mode`.
@@ -977,6 +1019,7 @@ pub struct HostAndHearthToolRouter {
     workspace_root: PathBuf,
     agent_repos: HashMap<String, Vec<RepoConfig>>,
     agent_mcp: HashMap<String, Vec<AgentMcpAttachment>>,
+    agent_event_plugins: HashMap<String, Vec<String>>,
     mcp_plugins: Option<Arc<McpPluginManager>>,
     allowed_protected_branches: HashMap<String, HashSet<String>>,
 }
@@ -992,9 +1035,15 @@ impl HostAndHearthToolRouter {
     ) -> Self {
         let mut agent_repos = HashMap::with_capacity(agents.len());
         let mut agent_mcp = HashMap::with_capacity(agents.len());
+        let mut agent_event_plugins = HashMap::with_capacity(agents.len());
         for agent in agents {
             agent_repos.insert(agent.id.clone(), agent.repos.clone());
             agent_mcp.insert(agent.id.clone(), agent.mcp.clone());
+            let mut ev_plugins: Vec<String> =
+                agent.mcp_events.iter().map(|e| e.plugin.clone()).collect();
+            ev_plugins.sort();
+            ev_plugins.dedup();
+            agent_event_plugins.insert(agent.id.clone(), ev_plugins);
         }
         Self {
             store,
@@ -1004,6 +1053,7 @@ impl HostAndHearthToolRouter {
             workspace_root,
             agent_repos,
             agent_mcp,
+            agent_event_plugins,
             mcp_plugins: None,
             allowed_protected_branches: HashMap::new(),
         }
@@ -1472,28 +1522,46 @@ impl HostAndHearthToolRouter {
 impl ToolRouter for HostAndHearthToolRouter {
     async fn tool_specs(&self, agent_id: &str, mode: RunMode) -> Result<Vec<ToolSpec>> {
         let guest_specs = self.hearth.list_tools(agent_id, mode).await?;
-        let host_specs = host_tool_specs(mode);
+        let mut host_specs = host_tool_specs(mode);
 
         let mut mcp_specs = Vec::new();
-        if let Some(ref mgr) = self.mcp_plugins
-            && let Some(attachments) = self.agent_mcp.get(agent_id)
-        {
-            for att in attachments {
-                match mgr
-                    .tool_specs_for_agent(std::slice::from_ref(att), mode)
-                    .await
-                {
-                    Ok(mut plugin_tools) => mcp_specs.append(&mut plugin_tools),
-                    Err(err) => {
-                        warn!(
-                            agent_id = %agent_id,
-                            plugin = %att.plugin,
-                            error = ?err,
-                            "Failed discovering tools from attached host MCP plugin; omitting unavailable plugin tools"
-                        );
+        let mut has_events_capable = false;
+        if let Some(ref mgr) = self.mcp_plugins {
+            if let Some(attachments) = self.agent_mcp.get(agent_id) {
+                for att in attachments {
+                    match mgr
+                        .tool_specs_for_agent(std::slice::from_ref(att), mode)
+                        .await
+                    {
+                        Ok(mut plugin_tools) => mcp_specs.append(&mut plugin_tools),
+                        Err(err) => {
+                            warn!(
+                                agent_id = %agent_id,
+                                plugin = %att.plugin,
+                                error = ?err,
+                                "Failed discovering tools from attached host MCP plugin; omitting unavailable plugin tools"
+                            );
+                        }
+                    }
+                }
+                if mgr.agent_has_events_capable_plugin(attachments).await {
+                    has_events_capable = true;
+                }
+            }
+            if !has_events_capable
+                && let Some(ev_plugins) = self.agent_event_plugins.get(agent_id)
+            {
+                for pid in ev_plugins {
+                    if mgr.plugin_supports_events(pid).await {
+                        has_events_capable = true;
+                        break;
                     }
                 }
             }
+        }
+
+        if has_events_capable {
+            host_specs.push(watch_and_sleep_tool_spec());
         }
 
         let host_names: HashSet<String> = host_specs.iter().map(|s| s.name.clone()).collect();
@@ -1537,6 +1605,9 @@ impl ToolRouter for HostAndHearthToolRouter {
             "memory.upsert_note" => self.exec_memory_upsert_note(ctx, args).await,
             "git.remote.push_branch" => self.exec_git_push_branch(ctx, args).await,
             "scm.open_pull_request" => self.exec_scm_open_pr(ctx, args).await,
+            HOST_TOOL_WATCH_AND_SLEEP => {
+                bail!("events.watch_and_sleep must be handled directly by Orchestrator")
+            }
             mcp_tool if mcp_tool.starts_with("mcp.") => {
                 let mgr = self.mcp_plugins.as_ref().ok_or_else(|| {
                     anyhow!("no host MCP plugin manager configured to dispatch '{tool_name}'")
@@ -1839,6 +1910,7 @@ mod tests {
             },
             repos: vec![repo_cfg.clone()],
             mcp: vec![],
+            mcp_events: vec![],
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["*".into()],

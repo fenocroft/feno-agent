@@ -1,14 +1,19 @@
 use crate::{
     HearthManager,
     chat::ChatCoordinator,
-    ingress::{IngressEngine, IngressError, webhooks::build_webhook_router},
+    ingress::{
+        IngressEngine, IngressError,
+        mcp_events::McpEventSupervisor,
+        webhooks::{build_webhook_router, hmac_sha256},
+    },
     orchestrator::{Orchestrator, OrchestratorError},
     store::StateStore,
 };
 use anyhow::{Context, Result, bail};
 use axum::{
     Json, Router,
-    extract::{Path, Query, Request, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{
@@ -17,12 +22,16 @@ use axum::{
     },
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use hob_protocol::{
     ApprovalDecisionRequest, ApprovalDecisionResponse, CancelRunResponse, DaemonConfig,
-    HealthResponse, InboundChatNotificationParams, ListApprovalsResponse, ListRunsQuery,
-    ListRunsResponse, PostEventRequest, PostEventResponse, RunDetailResponse, RunEventsQuery,
-    RunStreamEvent, SteerRequest, SteerResponse, VerifiedInboundChatEvent, expand_path,
+    EventOccurrence, HEADER_MCP_SUBSCRIPTION_ID, HealthResponse, InboundChatNotificationParams,
+    ListApprovalsResponse, ListRunsQuery, ListRunsResponse, McpEventDeliveryMode, PostEventRequest,
+    PostEventResponse, RunDetailResponse, RunEventsQuery, RunStreamEvent,
+    STANDARD_WEBHOOK_TOLERANCE_SECS, SteerRequest, SteerResponse, VerifiedInboundChatEvent,
+    WebhookOccurrencePayload, decode_standard_webhook_secret, expand_path,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -49,6 +58,7 @@ pub struct ControlState {
     pub orchestrator: Arc<Orchestrator>,
     pub hearth: Arc<dyn HearthManager>,
     pub chat: Option<Arc<ChatCoordinator>>,
+    pub mcp_events: Option<Arc<McpEventSupervisor>>,
     pub started_at: Instant,
 }
 
@@ -65,12 +75,18 @@ impl ControlState {
             orchestrator,
             hearth,
             chat: None,
+            mcp_events: None,
             started_at: Instant::now(),
         }
     }
 
     pub fn with_chat_coordinator(mut self, chat: Arc<ChatCoordinator>) -> Self {
         self.chat = Some(chat);
+        self
+    }
+
+    pub fn with_mcp_event_supervisor(mut self, mcp_events: Arc<McpEventSupervisor>) -> Self {
+        self.mcp_events = Some(mcp_events);
         self
     }
 }
@@ -81,6 +97,7 @@ enum ApiError {
     Unauthorized(String),
     NotFound(String),
     Conflict(String),
+    PayloadTooLarge(String),
     Internal(String),
 }
 
@@ -91,6 +108,7 @@ impl IntoResponse for ApiError {
             Self::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m, true),
             Self::NotFound(m) => (StatusCode::NOT_FOUND, m, false),
             Self::Conflict(m) => (StatusCode::CONFLICT, m, false),
+            Self::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m, false),
             Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m, false),
         };
 
@@ -144,13 +162,15 @@ fn build_control_router_with_webhook_env(
         false,
     );
     let chat_routes = build_chat_inbound_router(Arc::clone(&state), false);
+    let mcp_webhook_routes = build_mcp_webhooks_router(Arc::clone(&state));
     build_cli_control_routes(state)
         .merge(webhooks)
         .merge(chat_routes)
+        .merge(mcp_webhook_routes)
 }
 
 /// Builds the unauthenticated `axum::Router` (suitable for `0600` Unix domain socket listeners and
-/// in-process tests), including `/v1/webhooks/{forge}` and `/v1/chat/inbound`.
+/// in-process tests), including `/v1/webhooks/{forge}`, `/v1/chat/inbound`, and `/v1/mcp-webhooks/{sub_id}`.
 pub fn build_control_router(state: Arc<ControlState>) -> Router {
     build_control_router_with_webhook_env(state, None)
 }
@@ -177,8 +197,12 @@ fn build_authenticated_control_router_with_webhook_env(
         daemon_webhook_secret_env,
         true,
     );
-    let chat_routes = build_chat_inbound_router(state, true);
-    authed_cli.merge(webhooks).merge(chat_routes)
+    let chat_routes = build_chat_inbound_router(Arc::clone(&state), true);
+    let mcp_webhook_routes = build_mcp_webhooks_router(state);
+    authed_cli
+        .merge(webhooks)
+        .merge(chat_routes)
+        .merge(mcp_webhook_routes)
 }
 
 /// Wraps the CLI control endpoints in a constant-time (`subtle::ConstantTimeEq`)
@@ -880,4 +904,262 @@ async fn handle_post_chat_inbound(
         .map_err(|_| ApiError::Internal("chat inbound channel closed".to_string()))?;
 
     Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
+}
+
+// ============================================================================
+// SEP-3415 Standard Webhooks Endpoint (`/v1/mcp-webhooks/{sub_id}` — `WP-9`)
+// ============================================================================
+
+pub const MAX_MCP_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Default, Deserialize)]
+struct McpWebhookChallengeQuery {
+    #[serde(default)]
+    challenge: Option<String>,
+}
+
+fn build_mcp_webhooks_router(state: Arc<ControlState>) -> Router {
+    if state.mcp_events.is_none() {
+        return Router::new();
+    }
+    Router::new()
+        .route(
+            "/v1/mcp-webhooks/{sub_id}",
+            get(handle_get_mcp_webhook).post(handle_post_mcp_webhook),
+        )
+        // Allow slightly over 256 KiB into our handler so we return a structured JSON 413 error,
+        // while still bounding axum memory allocation against multi-megabyte floods.
+        .layer(DefaultBodyLimit::max(MAX_MCP_WEBHOOK_BODY_BYTES + 4096))
+        .with_state(state)
+}
+
+/// Computes a Standard Webhooks `v1,<base64_hmac_sha256>` signature over
+/// `"{webhook_id}.{timestamp_secs}.{raw_body}"` using a `whsec_<base64>` secret.
+pub fn compute_standard_webhook_signature(
+    secret_str: &str,
+    webhook_id: &str,
+    timestamp_secs: i64,
+    raw_body: &[u8],
+) -> Result<String> {
+    let secret_bytes = decode_standard_webhook_secret(secret_str)?;
+    let ts_str = timestamp_secs.to_string();
+    let mut signed = Vec::with_capacity(webhook_id.len() + ts_str.len() + raw_body.len() + 2);
+    signed.extend_from_slice(webhook_id.as_bytes());
+    signed.push(b'.');
+    signed.extend_from_slice(ts_str.as_bytes());
+    signed.push(b'.');
+    signed.extend_from_slice(raw_body);
+    let mac = hmac_sha256(&secret_bytes, &signed);
+    Ok(format!("v1,{}", BASE64_STANDARD.encode(mac)))
+}
+
+fn verify_standard_webhook_headers(
+    headers: &HeaderMap,
+    secret_str: &str,
+    raw_body: &[u8],
+) -> Result<(), ApiError> {
+    let secret_bytes = decode_standard_webhook_secret(secret_str)
+        .map_err(|_| ApiError::Unauthorized("invalid stored webhook secret".to_string()))?;
+
+    let webhook_id = headers
+        .get("webhook-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::Unauthorized("missing 'webhook-id' header".to_string())
+        })?;
+
+    let ts_raw = headers
+        .get("webhook-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::Unauthorized("missing 'webhook-timestamp' header".to_string())
+        })?;
+
+    let ts_secs: i64 = ts_raw.parse().map_err(|_| {
+        ApiError::Unauthorized("invalid integer in 'webhook-timestamp' header".to_string())
+    })?;
+
+    let now_secs = StateStore::now_ms() / 1_000;
+    if (now_secs - ts_secs).abs() > STANDARD_WEBHOOK_TOLERANCE_SECS {
+        return Err(ApiError::Unauthorized(
+            "webhook-timestamp outside ±300s replay tolerance window".to_string(),
+        ));
+    }
+
+    let sig_header = headers
+        .get("webhook-signature")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::Unauthorized("missing 'webhook-signature' header".to_string())
+        })?;
+
+    let mut signed = Vec::with_capacity(webhook_id.len() + ts_raw.len() + raw_body.len() + 2);
+    signed.extend_from_slice(webhook_id.as_bytes());
+    signed.push(b'.');
+    signed.extend_from_slice(ts_raw.as_bytes());
+    signed.push(b'.');
+    signed.extend_from_slice(raw_body);
+    let expected_mac = hmac_sha256(&secret_bytes, &signed);
+
+    let mut matched = false;
+    for token in sig_header.split_whitespace() {
+        if let Some(b64_sig) = token.strip_prefix("v1,")
+            && let Ok(decoded) = BASE64_STANDARD.decode(b64_sig)
+            && decoded.len() == 32
+            && bool::from(decoded.as_slice().ct_eq(&expected_mac))
+        {
+            matched = true;
+        }
+    }
+
+    if !matched {
+        return Err(ApiError::Unauthorized(
+            "invalid Standard Webhooks v1 HMAC-SHA256 signature".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+async fn handle_get_mcp_webhook(
+    State(state): State<Arc<ControlState>>,
+    Path(sub_id): Path<String>,
+    Query(query): Query<McpWebhookChallengeQuery>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let Some(ref sup) = state.mcp_events else {
+        return Err(ApiError::NotFound(
+            "MCP webhook endpoint is not enabled".to_string(),
+        ));
+    };
+    if sup.public_webhook_base_url().is_none() {
+        return Err(ApiError::NotFound(
+            "MCP webhook endpoint requires daemon.public_webhook_base_url".to_string(),
+        ));
+    }
+
+    let sub = state
+        .store
+        .get_mcp_subscription(&sub_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("MCP webhook subscription '{sub_id}' not found")))?;
+
+    if sub.status != "ACTIVE" || sub.delivery_mode != McpEventDeliveryMode::Webhook {
+        return Err(ApiError::NotFound(format!(
+            "MCP webhook subscription '{sub_id}' is not active"
+        )));
+    }
+
+    let secret = sub.webhook_secret.as_deref().ok_or_else(|| {
+        ApiError::Unauthorized("webhook secret not initialized for subscription".to_string())
+    })?;
+
+    verify_standard_webhook_headers(&headers, secret, &[])?;
+
+    let challenge = query.challenge.unwrap_or_default();
+    Ok((StatusCode::OK, Json(json!({ "challenge": challenge }))))
+}
+
+async fn handle_post_mcp_webhook(
+    State(state): State<Arc<ControlState>>,
+    Path(sub_id): Path<String>,
+    headers: HeaderMap,
+    raw_body: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if raw_body.len() > MAX_MCP_WEBHOOK_BODY_BYTES {
+        return Err(ApiError::PayloadTooLarge(format!(
+            "MCP webhook payload ({} bytes) exceeds 256 KiB cap",
+            raw_body.len()
+        )));
+    }
+
+    let Some(ref sup) = state.mcp_events else {
+        return Err(ApiError::NotFound(
+            "MCP webhook endpoint is not enabled".to_string(),
+        ));
+    };
+    if sup.public_webhook_base_url().is_none() {
+        return Err(ApiError::NotFound(
+            "MCP webhook endpoint requires daemon.public_webhook_base_url".to_string(),
+        ));
+    }
+
+    let sub = state
+        .store
+        .get_mcp_subscription(&sub_id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("MCP webhook subscription '{sub_id}' not found")))?;
+
+    if sub.status != "ACTIVE" || sub.delivery_mode != McpEventDeliveryMode::Webhook {
+        return Err(ApiError::NotFound(format!(
+            "MCP webhook subscription '{sub_id}' is not active"
+        )));
+    }
+
+    let secret = sub.webhook_secret.as_deref().ok_or_else(|| {
+        ApiError::Unauthorized("webhook secret not initialized for subscription".to_string())
+    })?;
+
+    verify_standard_webhook_headers(&headers, secret, &raw_body)?;
+
+    let body_val: Value = serde_json::from_slice(&raw_body)
+        .map_err(|err| ApiError::BadRequest(format!("invalid MCP webhook JSON payload: {err}")))?;
+
+    // Check for synchronous verification challenge (`{"challenge": "..."}`) during `events/subscribe`
+    // or TTL renewal (authenticated via the subscription's Standard Webhooks HMAC secret).
+    if let Some(challenge) = body_val.get("challenge").and_then(Value::as_str)
+        && body_val.get("occurrence").is_none()
+        && body_val.get("eventId").is_none()
+    {
+        return Ok((StatusCode::OK, Json(json!({ "challenge": challenge }))));
+    }
+
+    // Event occurrence delivery: enforce `X-MCP-Subscription-Id` matches `sub.remote_sub_id` (`400 Bad Request`).
+    let expected_remote_id = sub.remote_sub_id.as_deref().ok_or_else(|| {
+        ApiError::BadRequest("webhook subscription registration is not yet finalized".to_string())
+    })?;
+    let provided_remote_id = headers
+        .get(HEADER_MCP_SUBSCRIPTION_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest("missing 'X-MCP-Subscription-Id' header".to_string())
+        })?;
+    if provided_remote_id != expected_remote_id {
+        return Err(ApiError::BadRequest(
+            "mismatched 'X-MCP-Subscription-Id' header".to_string(),
+        ));
+    }
+
+    let (occurrence, truncated): (EventOccurrence, bool) = if body_val.get("occurrence").is_some() {
+        let wrapped: WebhookOccurrencePayload = serde_json::from_value(body_val).map_err(|err| {
+            ApiError::BadRequest(format!("invalid MCP webhook occurrence wrapper: {err}"))
+        })?;
+        let occ = wrapped.occurrence.ok_or_else(|| {
+            ApiError::BadRequest("MCP webhook payload missing 'occurrence'".to_string())
+        })?;
+        (occ, wrapped.truncated)
+    } else {
+        let truncated = body_val
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let occ: EventOccurrence = serde_json::from_value(body_val).map_err(|err| {
+            ApiError::BadRequest(format!("invalid MCP webhook EventOccurrence JSON: {err}"))
+        })?;
+        (occ, truncated)
+    };
+
+    sup.ingest_occurrence(&sub.id, &occurrence, truncated)
+        .await
+        .map_err(ApiError::from)?;
+
+    Ok((StatusCode::OK, Json(json!({ "ok": true }))))
 }

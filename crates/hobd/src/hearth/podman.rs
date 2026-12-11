@@ -2017,6 +2017,7 @@ mod tests {
             },
             repos: vec![],
             mcp: vec![],
+            mcp_events: vec![],
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into(), "search.*".into(), "shell.*".into()],

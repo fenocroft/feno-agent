@@ -2,8 +2,9 @@ use crate::{DocSearchHit, RepoSnapshotInfo};
 use anyhow::{Context, Result, bail};
 use hob_protocol::{
     ApprovalDecisionResponse, ApprovalDecisionValue, ApprovalItem, CanonicalTurn,
-    ChatOriginMetadata, ContentBlock, HearthKind, ListRunsQuery, ListRunsResponse, Role, RunMode,
-    RunStepDto, RunSummary, TokenUsage, run_short_code,
+    ChatOriginMetadata, ContentBlock, EventOccurrence, HearthKind, ListRunsQuery, ListRunsResponse,
+    McpEventDeliveryMode, Role, RunMode, RunStepDto, RunSummary, TokenUsage,
+    UntrustedMcpEventEnvelope, run_short_code,
 };
 use serde_json::{Value, json};
 use sqlx::{
@@ -20,6 +21,7 @@ use ulid::{Generator as UlidGenerator, Ulid};
 
 const V1_SCHEMA_SQL: &str = include_str!("../../../migrations/0001_v1_schema.sql");
 const V2_CHAT_SCHEMA_SQL: &str = include_str!("../../../migrations/0002_chat_channels.sql");
+const V3_MCP_EVENTS_SCHEMA_SQL: &str = include_str!("../../../migrations/0003_mcp_events.sql");
 
 fn next_monotonic_ulid() -> String {
     static GEN: OnceLock<Mutex<UlidGenerator>> = OnceLock::new();
@@ -117,6 +119,82 @@ pub struct ChatThreadBinding {
     pub status_msg_id: Option<String>,
     pub created_by_actor: Option<String>,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSubscriptionRow {
+    pub id: String,
+    pub agent_id: String,
+    pub plugin_id: String,
+    pub event_name: String,
+    pub args_json: String,
+    pub config_hash: Option<String>,
+    pub delivery_mode: McpEventDeliveryMode,
+    pub max_run_mode: RunMode,
+    pub bypass_triage: bool,
+    pub remote_sub_id: Option<String>,
+    pub webhook_secret: Option<String>,
+    pub cursor: Option<String>,
+    pub max_age_ms: i64,
+    pub wake_run_id: Option<String>,
+    pub wake_tool_use_id: Option<String>,
+    pub one_shot: bool,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub next_action_at: Option<i64>,
+    pub expires_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertStaticMcpSubSpec<'a> {
+    pub agent_id: &'a str,
+    pub plugin_id: &'a str,
+    pub event_name: &'a str,
+    pub args_json: &'a str,
+    pub config_hash: &'a str,
+    pub delivery_mode: McpEventDeliveryMode,
+    pub max_run_mode: RunMode,
+    pub bypass_triage: bool,
+    pub max_age_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewDynamicWatchSubSpec<'a> {
+    pub agent_id: &'a str,
+    pub plugin_id: &'a str,
+    pub event_name: &'a str,
+    pub args_json: &'a str,
+    pub delivery_mode: McpEventDeliveryMode,
+    pub max_run_mode: RunMode,
+    pub max_age_ms: i64,
+    pub wake_run_id: &'a str,
+    pub wake_tool_use_id: &'a str,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub enum IngestMcpOccurrenceOutcome {
+    StaticEvent {
+        event_id: String,
+        deduplicated: bool,
+        bypassed_run_id: Option<String>,
+    },
+    WokeWatchRun {
+        run_id: String,
+        step: Option<RunStepDto>,
+        subscription_expired: bool,
+        unsub_info: Option<(String, String, String)>,
+    },
+    SubscriptionInactive,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExpiredWatchOutcome {
+    pub subscription: McpSubscriptionRow,
+    pub run_id: String,
+    pub step: Option<RunStepDto>,
+    pub woke_run: bool,
 }
 
 /// Computes a tool-pairing-safe compaction split index `split_idx` over `steps` (`steps[..split_idx]`
@@ -269,6 +347,11 @@ impl StateStore {
             .execute(&writer)
             .await
             .context("failed to apply v2 chat channels SQLite schema")?;
+
+        sqlx::raw_sql(V3_MCP_EVENTS_SCHEMA_SQL)
+            .execute(&writer)
+            .await
+            .context("failed to apply v3 MCP event subscriptions SQLite schema")?;
 
         // Automatically upgrade pre-existing state.db files created before `diff_preview` existed.
         let _ = sqlx::query("ALTER TABLE approvals ADD COLUMN diff_preview TEXT")
@@ -1000,7 +1083,8 @@ impl StateStore {
         Ok(())
     }
 
-    /// Transitions all `SLEEPING` runs for `agent_id` back to `QUEUED` and returns woken run IDs.
+    /// Transitions all `SLEEPING` runs for `agent_id` (excluding runs parked on an `ACTIVE`
+    /// `events.watch_and_sleep` `mcp_event_subscriptions` watcher) back to `QUEUED` and returns woken run IDs.
     pub async fn wake_sleeping_runs(&self, agent_id: &str) -> Result<Vec<String>> {
         let now = Self::now_ms();
         let mut tx = self.writer.begin().await?;
@@ -1008,7 +1092,14 @@ impl StateStore {
         let rows = sqlx::query(
             "SELECT id
              FROM runs
-             WHERE agent_id = ?1 AND state = 'SLEEPING'
+             WHERE agent_id = ?1
+               AND state = 'SLEEPING'
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM mcp_event_subscriptions s
+                   WHERE s.wake_run_id = runs.id
+                     AND s.status = 'ACTIVE'
+               )
              ORDER BY updated_at ASC, id ASC",
         )
         .bind(agent_id)
@@ -1300,6 +1391,7 @@ impl StateStore {
         .await?;
 
         let updated_state = if current_state == "SLEEPING" {
+            Self::interrupt_active_watches_on_steering_in_tx(&mut tx, run_id, now).await?;
             sqlx::query("UPDATE runs SET state = 'QUEUED', updated_at = ?1 WHERE id = ?2")
                 .bind(now)
                 .bind(run_id)
@@ -2251,6 +2343,7 @@ impl StateStore {
         .await?;
 
         let updated_state = if current_state == "SLEEPING" {
+            Self::interrupt_active_watches_on_steering_in_tx(&mut tx, run_id, now).await?;
             sqlx::query("UPDATE runs SET state = 'QUEUED', updated_at = ?1 WHERE id = ?2")
                 .bind(now)
                 .bind(run_id)
@@ -2488,6 +2581,1237 @@ impl StateStore {
         .execute(&self.writer)
         .await?;
         Ok(())
+    }
+
+    // ========================================================================
+    // 9. MCP Event Subscriptions & Atomic Occurrence Ingestion (`WP-9`)
+    // ========================================================================
+
+    fn decode_mcp_subscription_row(r: &SqliteRow) -> Result<McpSubscriptionRow> {
+        let delivery_raw: String = r.get("delivery_mode");
+        let delivery_mode = McpEventDeliveryMode::from_str(&delivery_raw)?;
+        let mode_raw: String = r.get("max_run_mode");
+        let max_run_mode = RunMode::from_str(&mode_raw)?;
+        let bypass_int: i64 = r.get("bypass_triage");
+        let one_shot_int: i64 = r.get("one_shot");
+        Ok(McpSubscriptionRow {
+            id: r.get("id"),
+            agent_id: r.get("agent_id"),
+            plugin_id: r.get("plugin_id"),
+            event_name: r.get("event_name"),
+            args_json: r.get("args_json"),
+            config_hash: r.get("config_hash"),
+            delivery_mode,
+            max_run_mode,
+            bypass_triage: bypass_int != 0,
+            remote_sub_id: r.get("remote_sub_id"),
+            webhook_secret: r.get("webhook_secret"),
+            cursor: r.get("cursor"),
+            max_age_ms: r.get("max_age_ms"),
+            wake_run_id: r.get("wake_run_id"),
+            wake_tool_use_id: r.get("wake_tool_use_id"),
+            one_shot: one_shot_int != 0,
+            status: r.get("status"),
+            last_error: r.get("last_error"),
+            next_action_at: r.get("next_action_at"),
+            expires_at: r.get("expires_at"),
+            updated_at: r.get("updated_at"),
+        })
+    }
+
+    pub async fn get_mcp_subscription(&self, sub_id: &str) -> Result<Option<McpSubscriptionRow>> {
+        let row = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, args_json, config_hash,
+                    delivery_mode, max_run_mode, bypass_triage, remote_sub_id,
+                    webhook_secret, cursor, max_age_ms, wake_run_id, wake_tool_use_id,
+                    one_shot, status, last_error, next_action_at, expires_at, updated_at
+             FROM mcp_event_subscriptions
+             WHERE id = ?1",
+        )
+        .bind(sub_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        row.as_ref().map(Self::decode_mcp_subscription_row).transpose()
+    }
+
+    pub async fn list_active_mcp_subscriptions(
+        &self,
+        delivery_filter: Option<McpEventDeliveryMode>,
+    ) -> Result<Vec<McpSubscriptionRow>> {
+        let rows = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, args_json, config_hash,
+                    delivery_mode, max_run_mode, bypass_triage, remote_sub_id,
+                    webhook_secret, cursor, max_age_ms, wake_run_id, wake_tool_use_id,
+                    one_shot, status, last_error, next_action_at, expires_at, updated_at
+             FROM mcp_event_subscriptions
+             WHERE status = 'ACTIVE'
+               AND (?1 IS NULL OR delivery_mode = ?1)
+             ORDER BY updated_at ASC, id ASC",
+        )
+        .bind(delivery_filter.map(|m| m.as_str()))
+        .fetch_all(&self.reader)
+        .await?;
+
+        rows.iter().map(Self::decode_mcp_subscription_row).collect()
+    }
+
+    pub async fn list_due_mcp_subscriptions(
+        &self,
+        delivery_mode: McpEventDeliveryMode,
+        now_ms: i64,
+    ) -> Result<Vec<McpSubscriptionRow>> {
+        let rows = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, args_json, config_hash,
+                    delivery_mode, max_run_mode, bypass_triage, remote_sub_id,
+                    webhook_secret, cursor, max_age_ms, wake_run_id, wake_tool_use_id,
+                    one_shot, status, last_error, next_action_at, expires_at, updated_at
+             FROM mcp_event_subscriptions
+             WHERE status = 'ACTIVE'
+               AND delivery_mode = ?1
+               AND (next_action_at IS NULL OR next_action_at <= ?2)
+             ORDER BY COALESCE(next_action_at, 0) ASC, id ASC",
+        )
+        .bind(delivery_mode.as_str())
+        .bind(now_ms)
+        .fetch_all(&self.reader)
+        .await?;
+
+        rows.iter().map(Self::decode_mcp_subscription_row).collect()
+    }
+
+    pub async fn list_mcp_subscriptions_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<McpSubscriptionRow>> {
+        let rows = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, args_json, config_hash,
+                    delivery_mode, max_run_mode, bypass_triage, remote_sub_id,
+                    webhook_secret, cursor, max_age_ms, wake_run_id, wake_tool_use_id,
+                    one_shot, status, last_error, next_action_at, expires_at, updated_at
+             FROM mcp_event_subscriptions
+             WHERE agent_id = ?1
+             ORDER BY id ASC",
+        )
+        .bind(agent_id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        rows.iter().map(Self::decode_mcp_subscription_row).collect()
+    }
+
+    /// Upserts a static `[[agents.mcp_events]]` row keyed by `config_hash`, preserving any
+    /// durable `cursor` / `remote_sub_id` / `webhook_secret` across restarts.
+    pub async fn upsert_static_mcp_subscription(
+        &self,
+        spec: &UpsertStaticMcpSubSpec<'_>,
+    ) -> Result<McpSubscriptionRow> {
+        let now = Self::now_ms();
+        let candidate_id = next_monotonic_ulid();
+        let initial_next_action = match spec.delivery_mode {
+            McpEventDeliveryMode::Poll | McpEventDeliveryMode::Webhook => Some(now),
+            McpEventDeliveryMode::Push => None,
+        };
+
+        let mut tx = self.writer.begin().await?;
+        sqlx::query(
+            "INSERT INTO mcp_event_subscriptions
+                (id, agent_id, plugin_id, event_name, args_json, config_hash, delivery_mode,
+                 max_run_mode, bypass_triage, max_age_ms, one_shot, status, last_error,
+                 next_action_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 'ACTIVE', NULL, ?11, ?12)
+             ON CONFLICT(config_hash) WHERE config_hash IS NOT NULL DO UPDATE SET
+                agent_id = excluded.agent_id,
+                plugin_id = excluded.plugin_id,
+                event_name = excluded.event_name,
+                args_json = excluded.args_json,
+                delivery_mode = excluded.delivery_mode,
+                max_run_mode = excluded.max_run_mode,
+                bypass_triage = excluded.bypass_triage,
+                max_age_ms = excluded.max_age_ms,
+                status = 'ACTIVE',
+                last_error = NULL,
+                next_action_at = COALESCE(mcp_event_subscriptions.next_action_at, excluded.next_action_at),
+                updated_at = excluded.updated_at",
+        )
+        .bind(&candidate_id)
+        .bind(spec.agent_id)
+        .bind(spec.plugin_id)
+        .bind(spec.event_name)
+        .bind(spec.args_json)
+        .bind(spec.config_hash)
+        .bind(spec.delivery_mode.as_str())
+        .bind(spec.max_run_mode.as_str())
+        .bind(i64::from(spec.bypass_triage))
+        .bind(spec.max_age_ms)
+        .bind(initial_next_action)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        let row = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, args_json, config_hash,
+                    delivery_mode, max_run_mode, bypass_triage, remote_sub_id,
+                    webhook_secret, cursor, max_age_ms, wake_run_id, wake_tool_use_id,
+                    one_shot, status, last_error, next_action_at, expires_at, updated_at
+             FROM mcp_event_subscriptions
+             WHERE config_hash = ?1",
+        )
+        .bind(spec.config_hash)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let decoded = Self::decode_mcp_subscription_row(&row)?;
+        tx.commit().await?;
+        Ok(decoded)
+    }
+
+    /// Upserts a static `[[agents.mcp_events]]` row in `ERROR` status (for example when a plugin
+    /// requires webhook delivery and `daemon.public_webhook_base_url` is unset).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_static_mcp_subscription_error(
+        &self,
+        agent_id: &str,
+        plugin_id: &str,
+        event_name: &str,
+        args_json: &str,
+        config_hash: &str,
+        fallback_delivery: McpEventDeliveryMode,
+        max_run_mode: RunMode,
+        bypass_triage: bool,
+        max_age_ms: i64,
+        error_msg: &str,
+    ) -> Result<McpSubscriptionRow> {
+        let now = Self::now_ms();
+        let candidate_id = next_monotonic_ulid();
+        let mut tx = self.writer.begin().await?;
+
+        sqlx::query(
+            "INSERT INTO mcp_event_subscriptions
+                (id, agent_id, plugin_id, event_name, args_json, config_hash, delivery_mode,
+                 max_run_mode, bypass_triage, max_age_ms, one_shot, status, last_error, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 'ERROR', ?11, ?12)
+             ON CONFLICT(config_hash) WHERE config_hash IS NOT NULL DO UPDATE SET
+                status = 'ERROR',
+                last_error = excluded.last_error,
+                updated_at = excluded.updated_at",
+        )
+        .bind(&candidate_id)
+        .bind(agent_id)
+        .bind(plugin_id)
+        .bind(event_name)
+        .bind(args_json)
+        .bind(config_hash)
+        .bind(fallback_delivery.as_str())
+        .bind(max_run_mode.as_str())
+        .bind(i64::from(bypass_triage))
+        .bind(max_age_ms)
+        .bind(error_msg)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        let row = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, args_json, config_hash,
+                    delivery_mode, max_run_mode, bypass_triage, remote_sub_id,
+                    webhook_secret, cursor, max_age_ms, wake_run_id, wake_tool_use_id,
+                    one_shot, status, last_error, next_action_at, expires_at, updated_at
+             FROM mcp_event_subscriptions
+             WHERE config_hash = ?1",
+        )
+        .bind(config_hash)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let decoded = Self::decode_mcp_subscription_row(&row)?;
+        tx.commit().await?;
+        Ok(decoded)
+    }
+
+    /// Pauses any previously persisted static `config_hash IS NOT NULL` rows that are no longer
+    /// present in `active_hashes`, returning the deactivated rows so `events/unsubscribe` can run.
+    pub async fn pause_stale_static_mcp_subscriptions(
+        &self,
+        active_hashes: &[String],
+    ) -> Result<Vec<McpSubscriptionRow>> {
+        let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+
+        let rows = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, args_json, config_hash,
+                    delivery_mode, max_run_mode, bypass_triage, remote_sub_id,
+                    webhook_secret, cursor, max_age_ms, wake_run_id, wake_tool_use_id,
+                    one_shot, status, last_error, next_action_at, expires_at, updated_at
+             FROM mcp_event_subscriptions
+             WHERE config_hash IS NOT NULL AND status = 'ACTIVE'",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut paused = Vec::new();
+        for r in rows {
+            let sub = Self::decode_mcp_subscription_row(&r)?;
+            let keep = sub
+                .config_hash
+                .as_ref()
+                .is_some_and(|h| active_hashes.contains(h));
+            if !keep {
+                sqlx::query(
+                    "UPDATE mcp_event_subscriptions
+                     SET status = 'PAUSED', updated_at = ?1
+                     WHERE id = ?2",
+                )
+                .bind(now)
+                .bind(&sub.id)
+                .execute(&mut *tx)
+                .await?;
+                paused.push(sub);
+            }
+        }
+
+        tx.commit().await?;
+        Ok(paused)
+    }
+
+    /// Atomically inserts a dynamic `one_shot = 1` `events.watch_and_sleep` subscription AND
+    /// transitions `wake_run_id` to `SLEEPING` (clearing `lease_expires_at`) in a single transaction.
+    pub async fn insert_watch_subscription_and_sleep_run(
+        &self,
+        spec: &NewDynamicWatchSubSpec<'_>,
+    ) -> Result<McpSubscriptionRow> {
+        let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+
+        // Idempotency guard: if an ACTIVE watcher already exists for (wake_run_id, wake_tool_use_id), reuse it.
+        if let Some(existing_row) = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, args_json, config_hash,
+                    delivery_mode, max_run_mode, bypass_triage, remote_sub_id,
+                    webhook_secret, cursor, max_age_ms, wake_run_id, wake_tool_use_id,
+                    one_shot, status, last_error, next_action_at, expires_at, updated_at
+             FROM mcp_event_subscriptions
+             WHERE wake_run_id = ?1 AND wake_tool_use_id = ?2 AND status = 'ACTIVE'
+             LIMIT 1",
+        )
+        .bind(spec.wake_run_id)
+        .bind(spec.wake_tool_use_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            sqlx::query(
+                "UPDATE runs
+                 SET state = 'SLEEPING', lease_expires_at = NULL, updated_at = ?1
+                 WHERE id = ?2",
+            )
+            .bind(now)
+            .bind(spec.wake_run_id)
+            .execute(&mut *tx)
+            .await?;
+
+            let existing = Self::decode_mcp_subscription_row(&existing_row)?;
+            tx.commit().await?;
+            return Ok(existing);
+        }
+
+        let sub_id = next_monotonic_ulid();
+        let initial_next_action = match spec.delivery_mode {
+            McpEventDeliveryMode::Poll | McpEventDeliveryMode::Webhook => Some(now),
+            McpEventDeliveryMode::Push => None,
+        };
+
+        sqlx::query(
+            "INSERT INTO mcp_event_subscriptions
+                (id, agent_id, plugin_id, event_name, args_json, config_hash, delivery_mode,
+                 max_run_mode, bypass_triage, max_age_ms, wake_run_id, wake_tool_use_id,
+                 one_shot, status, next_action_at, expires_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, 1, ?8, ?9, ?10, 1, 'ACTIVE', ?11, ?12, ?13)",
+        )
+        .bind(&sub_id)
+        .bind(spec.agent_id)
+        .bind(spec.plugin_id)
+        .bind(spec.event_name)
+        .bind(spec.args_json)
+        .bind(spec.delivery_mode.as_str())
+        .bind(spec.max_run_mode.as_str())
+        .bind(spec.max_age_ms)
+        .bind(spec.wake_run_id)
+        .bind(spec.wake_tool_use_id)
+        .bind(initial_next_action)
+        .bind(spec.expires_at)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE runs
+             SET state = 'SLEEPING', lease_expires_at = NULL, updated_at = ?1
+             WHERE id = ?2",
+        )
+        .bind(now)
+        .bind(spec.wake_run_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let row = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, args_json, config_hash,
+                    delivery_mode, max_run_mode, bypass_triage, remote_sub_id,
+                    webhook_secret, cursor, max_age_ms, wake_run_id, wake_tool_use_id,
+                    one_shot, status, last_error, next_action_at, expires_at, updated_at
+             FROM mcp_event_subscriptions
+             WHERE id = ?1",
+        )
+        .bind(&sub_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let created = Self::decode_mcp_subscription_row(&row)?;
+        tx.commit().await?;
+        Ok(created)
+    }
+
+    pub async fn update_mcp_subscription_cursor(
+        &self,
+        sub_id: &str,
+        cursor: Option<&str>,
+    ) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "UPDATE mcp_event_subscriptions
+             SET cursor = ?1, updated_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(cursor)
+        .bind(now)
+        .bind(sub_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    /// Atomically clears `cursor = NULL` on `-32023 (InvalidCursor)` and emits a synthetic
+    /// reconciliation warning row into `events` (`WP-9` Section 5.3.A).
+    pub async fn reset_mcp_subscription_cursor_with_warning(
+        &self,
+        sub_id: &str,
+        rejected_cursor: Option<&str>,
+        error_detail: &str,
+    ) -> Result<Option<String>> {
+        let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+
+        let row = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, max_run_mode, wake_run_id
+             FROM mcp_event_subscriptions
+             WHERE id = ?1",
+        )
+        .bind(sub_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+
+        sqlx::query(
+            "UPDATE mcp_event_subscriptions
+             SET cursor = NULL, last_error = ?1, updated_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(error_detail)
+        .bind(now)
+        .bind(sub_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let wake_run_id: Option<String> = row.get("wake_run_id");
+        if wake_run_id.is_some() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        let agent_id: String = row.get("agent_id");
+        let plugin_id: String = row.get("plugin_id");
+        let event_name: String = row.get("event_name");
+        let mode_raw: String = row.get("max_run_mode");
+        let event_id = next_monotonic_ulid();
+        let dedupe_key = format!("mcp_cursor_reset:{plugin_id}:{sub_id}:{now}");
+        let payload_json = serde_json::to_string(&json!({
+            "envelope": "UNTRUSTED_EXTERNAL_MCP_EVENT",
+            "warning": "INVALID_CURSOR_RESET",
+            "plugin_id": plugin_id,
+            "event_name": event_name,
+            "subscription_id": sub_id,
+            "rejected_cursor": rejected_cursor,
+            "gap_truncated": true,
+            "reconciliation_notice": "Upstream MCP server rejected cursor with -32023 (InvalidCursor); hobd reset cursor to NULL. Reconcile missed state using read tools.",
+            "max_run_mode": mode_raw,
+            "detail": error_detail,
+        }))?;
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO events
+                (id, agent_id, source, dedupe_key, payload_json, triage_status, triage_reason, created_at)
+             VALUES (?1, ?2, 'mcp_event', ?3, ?4, 'DROPPED', 'cursor reset reconciliation log', ?5)",
+        )
+        .bind(&event_id)
+        .bind(&agent_id)
+        .bind(&dedupe_key)
+        .bind(&payload_json)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(event_id))
+    }
+
+    pub async fn set_mcp_subscription_webhook_secret(
+        &self,
+        sub_id: &str,
+        webhook_secret: &str,
+    ) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "UPDATE mcp_event_subscriptions
+             SET webhook_secret = ?1, updated_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(webhook_secret)
+        .bind(now)
+        .bind(sub_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_mcp_subscription_remote_registration(
+        &self,
+        sub_id: &str,
+        remote_sub_id: &str,
+        cursor: Option<&str>,
+        next_action_at: Option<i64>,
+    ) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "UPDATE mcp_event_subscriptions
+             SET remote_sub_id = ?1,
+                 cursor = COALESCE(?2, cursor),
+                 next_action_at = ?3,
+                 last_error = NULL,
+                 updated_at = ?4
+             WHERE id = ?5",
+        )
+        .bind(remote_sub_id)
+        .bind(cursor)
+        .bind(next_action_at)
+        .bind(now)
+        .bind(sub_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_mcp_subscription_next_action(
+        &self,
+        sub_id: &str,
+        next_action_at: Option<i64>,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "UPDATE mcp_event_subscriptions
+             SET next_action_at = ?1, last_error = ?2, updated_at = ?3
+             WHERE id = ?4",
+        )
+        .bind(next_action_at)
+        .bind(last_error)
+        .bind(now)
+        .bind(sub_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_mcp_subscription_status(
+        &self,
+        sub_id: &str,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "UPDATE mcp_event_subscriptions
+             SET status = ?1, last_error = ?2, updated_at = ?3
+             WHERE id = ?4",
+        )
+        .bind(status)
+        .bind(last_error)
+        .bind(now)
+        .bind(sub_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    /// Atomically ingests a single SEP-3415 `EventOccurrence` for `sub_id` (`WP-9` Section 6.1):
+    /// - Branch A (`wake_run_id IS NULL`): Inserts normalized `'mcp_event'` into `events`
+    ///   (deduplicated by `"mcp:{plugin_id}:{sub_id}:{event_id}"`) and advances `cursor` in the
+    ///   exact same transaction. If `bypass_triage` is set, atomically marks `'ACCEPTED'` and
+    ///   creates the `QUEUED` run clamped to `max_run_mode`.
+    /// - Branch B (`wake_run_id IS SOME`): Pairs `wake_tool_use_id` (plus any completed sibling
+    ///   `ToolUse` calls in the same assistant turn and pending `run_steering`) into a `TOOL_RESULT`
+    ///   step, marks `one_shot` subscription `'EXPIRED'`, and flips `runs.state` `'SLEEPING' -> 'QUEUED'`.
+    pub async fn ingest_mcp_occurrence(
+        &self,
+        sub_id: &str,
+        occurrence: &EventOccurrence,
+        truncated: bool,
+        default_repo_id: Option<&str>,
+    ) -> Result<IngestMcpOccurrenceOutcome> {
+        let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+        let outcome = Self::ingest_mcp_occurrence_in_tx(
+            &mut tx,
+            sub_id,
+            occurrence,
+            truncated,
+            default_repo_id,
+            now,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(outcome)
+    }
+
+    /// Atomically ingests an entire `events/poll` page (`occurrences`), advances `batch_cursor`,
+    /// and updates `next_action_at` in one SQLite write transaction (`WP-9` Section 5.3.B).
+    pub async fn ingest_mcp_poll_batch(
+        &self,
+        sub_id: &str,
+        occurrences: &[EventOccurrence],
+        truncated: bool,
+        batch_cursor: Option<&str>,
+        next_action_at: i64,
+        default_repo_id: Option<&str>,
+    ) -> Result<Vec<IngestMcpOccurrenceOutcome>> {
+        let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+
+        let mut outcomes = Vec::with_capacity(occurrences.len());
+        for (idx, occ) in occurrences.iter().enumerate() {
+            let outcome = Self::ingest_mcp_occurrence_in_tx(
+                &mut tx,
+                sub_id,
+                occ,
+                truncated && idx == 0,
+                default_repo_id,
+                now,
+            )
+            .await?;
+            let broke_one_shot = matches!(
+                outcome,
+                IngestMcpOccurrenceOutcome::WokeWatchRun {
+                    subscription_expired: true,
+                    ..
+                } | IngestMcpOccurrenceOutcome::SubscriptionInactive
+            );
+            outcomes.push(outcome);
+            if broke_one_shot {
+                break;
+            }
+        }
+
+        sqlx::query(
+            "UPDATE mcp_event_subscriptions
+             SET cursor = COALESCE(?1, cursor),
+                 next_action_at = CASE WHEN status = 'ACTIVE' THEN ?2 ELSE NULL END,
+                 last_error = NULL,
+                 updated_at = ?3
+             WHERE id = ?4",
+        )
+        .bind(batch_cursor)
+        .bind(next_action_at)
+        .bind(now)
+        .bind(sub_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(outcomes)
+    }
+
+    async fn ingest_mcp_occurrence_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        sub_id: &str,
+        occurrence: &EventOccurrence,
+        truncated: bool,
+        default_repo_id: Option<&str>,
+        now: i64,
+    ) -> Result<IngestMcpOccurrenceOutcome> {
+        let row = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, args_json, config_hash,
+                    delivery_mode, max_run_mode, bypass_triage, remote_sub_id,
+                    webhook_secret, cursor, max_age_ms, wake_run_id, wake_tool_use_id,
+                    one_shot, status, last_error, next_action_at, expires_at, updated_at
+             FROM mcp_event_subscriptions
+             WHERE id = ?1",
+        )
+        .bind(sub_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(IngestMcpOccurrenceOutcome::SubscriptionInactive);
+        };
+        let sub = Self::decode_mcp_subscription_row(&row)?;
+        if sub.status != "ACTIVE" {
+            return Ok(IngestMcpOccurrenceOutcome::SubscriptionInactive);
+        }
+
+        let envelope = UntrustedMcpEventEnvelope::from_occurrence(
+            &sub.plugin_id,
+            occurrence,
+            truncated,
+            sub.max_run_mode,
+        );
+        let payload_json = serde_json::to_string(&envelope)?;
+
+        // Branch B: Dynamic Run Watcher (`wake_run_id IS SOME`)
+        if let Some(ref wake_run_id) = sub.wake_run_id {
+            let wake_tool_use_id = sub
+                .wake_tool_use_id
+                .as_deref()
+                .unwrap_or("events.watch_and_sleep");
+            let idem_key = format!("watch_wake:{wake_run_id}:{wake_tool_use_id}");
+
+            let step = Self::commit_watch_tool_result_in_tx(
+                tx,
+                wake_run_id,
+                wake_tool_use_id,
+                &idem_key,
+                &payload_json,
+                false,
+                now,
+            )
+            .await?;
+
+            if sub.one_shot {
+                sqlx::query(
+                    "UPDATE mcp_event_subscriptions
+                     SET cursor = COALESCE(?1, cursor),
+                         status = 'EXPIRED',
+                         next_action_at = NULL,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                )
+                .bind(occurrence.cursor.as_deref())
+                .bind(now)
+                .bind(&sub.id)
+                .execute(&mut **tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE mcp_event_subscriptions
+                     SET cursor = COALESCE(?1, cursor),
+                         updated_at = ?2
+                     WHERE id = ?3",
+                )
+                .bind(occurrence.cursor.as_deref())
+                .bind(now)
+                .bind(&sub.id)
+                .execute(&mut **tx)
+                .await?;
+            }
+
+            sqlx::query(
+                "UPDATE runs
+                 SET state = CASE WHEN state = 'SLEEPING' THEN 'QUEUED' ELSE state END,
+                     updated_at = ?1
+                 WHERE id = ?2",
+            )
+            .bind(now)
+            .bind(wake_run_id)
+            .execute(&mut **tx)
+            .await?;
+
+            let unsub_info = if sub.one_shot
+                && sub.delivery_mode == McpEventDeliveryMode::Webhook
+                && let Some(ref remote_id) = sub.remote_sub_id
+            {
+                Some((
+                    sub.plugin_id.clone(),
+                    sub.event_name.clone(),
+                    remote_id.clone(),
+                ))
+            } else {
+                None
+            };
+
+            return Ok(IngestMcpOccurrenceOutcome::WokeWatchRun {
+                run_id: wake_run_id.clone(),
+                step,
+                subscription_expired: sub.one_shot,
+                unsub_info,
+            });
+        }
+
+        // Branch A: Static Agent Trigger (`wake_run_id IS NULL`)
+        let dedupe_key = format!("mcp:{}:{}:{}", sub.plugin_id, sub.id, occurrence.event_id);
+        let candidate_event_id = next_monotonic_ulid();
+        let (triage_status, inferred_mode, triage_reason) = if sub.bypass_triage {
+            (
+                "ACCEPTED",
+                Some(sub.max_run_mode.as_str()),
+                Some("bypass_triage_gate enabled on mcp_events source"),
+            )
+        } else {
+            ("PENDING", None, None)
+        };
+
+        let ins = sqlx::query(
+            "INSERT OR IGNORE INTO events
+                (id, agent_id, source, dedupe_key, payload_json, triage_status,
+                 inferred_mode, triage_reason, created_at)
+             VALUES (?1, ?2, 'mcp_event', ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(&candidate_event_id)
+        .bind(&sub.agent_id)
+        .bind(&dedupe_key)
+        .bind(&payload_json)
+        .bind(triage_status)
+        .bind(inferred_mode)
+        .bind(triage_reason)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE mcp_event_subscriptions
+             SET cursor = COALESCE(?1, cursor),
+                 updated_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(occurrence.cursor.as_deref())
+        .bind(now)
+        .bind(&sub.id)
+        .execute(&mut **tx)
+        .await?;
+
+        if ins.rows_affected() == 0 {
+            let existing_id: String =
+                sqlx::query_scalar("SELECT id FROM events WHERE dedupe_key = ?1")
+                    .bind(&dedupe_key)
+                    .fetch_one(&mut **tx)
+                    .await?;
+            return Ok(IngestMcpOccurrenceOutcome::StaticEvent {
+                event_id: existing_id,
+                deduplicated: true,
+                bypassed_run_id: None,
+            });
+        }
+
+        let bypassed_run_id = if sub.bypass_triage {
+            let run_id = next_monotonic_ulid();
+            let goal_summary = format!(
+                "MCP event {}:{} ({})",
+                sub.plugin_id, occurrence.name, occurrence.event_id
+            );
+            let initial_prompt = format!(
+                "Event Trigger (mcp_event, mode={})\nGoal: {goal_summary}\nPayload:\n{}",
+                sub.max_run_mode,
+                serde_json::to_string_pretty(&envelope).unwrap_or_else(|_| payload_json.clone())
+            );
+            let init_turn = CanonicalTurn::user_text(initial_prompt);
+            let content_json = serde_json::to_string(&init_turn)?;
+            let init_idem = format!("init:{run_id}");
+
+            sqlx::query(
+                "INSERT INTO runs
+                    (id, agent_id, trigger_event_id, mode, state, goal_summary, repo_id, step_count, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'QUEUED', ?5, ?6, 1, ?7)",
+            )
+            .bind(&run_id)
+            .bind(&sub.agent_id)
+            .bind(&candidate_event_id)
+            .bind(sub.max_run_mode.as_str())
+            .bind(&goal_summary)
+            .bind(default_repo_id)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO run_steps
+                    (run_id, seq, kind, idempotency_key, model_id, content_json, duration_ms, created_at)
+                 VALUES (?1, 1, 'SYSTEM_EVENT', ?2, NULL, ?3, 0, ?4)",
+            )
+            .bind(&run_id)
+            .bind(&init_idem)
+            .bind(&content_json)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+
+            Some(run_id)
+        } else {
+            None
+        };
+
+        Ok(IngestMcpOccurrenceOutcome::StaticEvent {
+            event_id: candidate_event_id,
+            deduplicated: false,
+            bypassed_run_id,
+        })
+    }
+
+    /// Expires any `ACTIVE` `wake_run_id` watcher subscriptions with `expires_at <= now_ms`,
+    /// atomically committing a `"WATCH_TIMEOUT_EXPIRED"` `TOOL_RESULT` (`is_error: false`),
+    /// marking `status = 'EXPIRED'`, and flipping `runs.state` `'SLEEPING' -> 'QUEUED'`
+    /// (`WP-9` Section 6.2).
+    pub async fn expire_due_watch_subscriptions(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<ExpiredWatchOutcome>> {
+        let mut tx = self.writer.begin().await?;
+
+        let rows = sqlx::query(
+            "SELECT id, agent_id, plugin_id, event_name, args_json, config_hash,
+                    delivery_mode, max_run_mode, bypass_triage, remote_sub_id,
+                    webhook_secret, cursor, max_age_ms, wake_run_id, wake_tool_use_id,
+                    one_shot, status, last_error, next_action_at, expires_at, updated_at
+             FROM mcp_event_subscriptions
+             WHERE status = 'ACTIVE'
+               AND wake_run_id IS NOT NULL
+               AND expires_at IS NOT NULL
+               AND expires_at <= ?1
+             ORDER BY expires_at ASC, id ASC",
+        )
+        .bind(now_ms)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut expired_list = Vec::with_capacity(rows.len());
+        for r in rows {
+            let sub = Self::decode_mcp_subscription_row(&r)?;
+            let Some(ref run_id) = sub.wake_run_id else {
+                continue;
+            };
+            let wake_tool_use_id = sub
+                .wake_tool_use_id
+                .as_deref()
+                .unwrap_or("events.watch_and_sleep");
+            let idem_key = format!("watch_wake:{run_id}:{wake_tool_use_id}");
+
+            let step = Self::commit_watch_tool_result_in_tx(
+                &mut tx,
+                run_id,
+                wake_tool_use_id,
+                &idem_key,
+                "WATCH_TIMEOUT_EXPIRED",
+                false,
+                now_ms,
+            )
+            .await?;
+
+            sqlx::query(
+                "UPDATE mcp_event_subscriptions
+                 SET status = 'EXPIRED', next_action_at = NULL, updated_at = ?1
+                 WHERE id = ?2",
+            )
+            .bind(now_ms)
+            .bind(&sub.id)
+            .execute(&mut *tx)
+            .await?;
+
+            let upd = sqlx::query(
+                "UPDATE runs
+                 SET state = 'QUEUED', updated_at = ?1
+                 WHERE id = ?2 AND state = 'SLEEPING'",
+            )
+            .bind(now_ms)
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+
+            expired_list.push(ExpiredWatchOutcome {
+                run_id: run_id.clone(),
+                subscription: sub,
+                step,
+                woke_run: upd.rows_affected() > 0,
+            });
+        }
+
+        tx.commit().await?;
+        Ok(expired_list)
+    }
+
+    async fn interrupt_active_watches_on_steering_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run_id: &str,
+        now: i64,
+    ) -> Result<()> {
+        let rows = sqlx::query(
+            "SELECT id, wake_tool_use_id
+             FROM mcp_event_subscriptions
+             WHERE wake_run_id = ?1 AND status = 'ACTIVE'
+             ORDER BY id ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        if rows.is_empty() {
+            return Ok(());
+        }
+
+        for r in rows {
+            let sub_id: String = r.get("id");
+            let wake_tool_use_id: Option<String> = r.get("wake_tool_use_id");
+            let tool_id = wake_tool_use_id
+                .as_deref()
+                .unwrap_or("events.watch_and_sleep");
+            let idem_key = format!("watch_wake:{run_id}:{tool_id}");
+
+            let _ = Self::commit_watch_tool_result_in_tx(
+                tx,
+                run_id,
+                tool_id,
+                &idem_key,
+                "WATCH_INTERRUPTED_BY_USER_STEERING",
+                false,
+                now,
+            )
+            .await?;
+
+            sqlx::query(
+                "UPDATE mcp_event_subscriptions
+                 SET status = 'EXPIRED', next_action_at = NULL, updated_at = ?1
+                 WHERE id = ?2",
+            )
+            .bind(now)
+            .bind(&sub_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Commits a `TOOL_RESULT` step pairing `wake_tool_use_id` AND any sibling `ToolUse` blocks
+    /// from the run's last Assistant turn (using their recorded `tool_receipts`) plus pending
+    /// `run_steering`, guaranteeing Hard Invariant #5 (Zero Orphaned Tool Calls).
+    async fn commit_watch_tool_result_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run_id: &str,
+        wake_tool_use_id: &str,
+        idempotency_key: &str,
+        watch_result_content: &str,
+        watch_is_error: bool,
+        now: i64,
+    ) -> Result<Option<RunStepDto>> {
+        if let Some(existing) = sqlx::query(
+            "SELECT run_id, seq, kind, model_id, content_json, duration_ms, created_at
+             FROM run_steps
+             WHERE idempotency_key = ?1",
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&mut **tx)
+        .await?
+        {
+            return Ok(Some(Self::decode_run_step_dto(&existing)?));
+        }
+
+        let last_step_row = sqlx::query(
+            "SELECT seq, kind, content_json
+             FROM run_steps
+             WHERE run_id = ?1 AND compacted_by_seq IS NULL
+             ORDER BY CASE WHEN kind = 'COMPACTION' THEN 0 ELSE 1 END ASC, seq DESC
+             LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        // Note: fetch the highest-seq non-COMPACTION active step to inspect unanswered ToolUse blocks.
+        let latest_non_compaction = sqlx::query(
+            "SELECT seq, kind, content_json
+             FROM run_steps
+             WHERE run_id = ?1 AND compacted_by_seq IS NULL AND kind != 'COMPACTION'
+             ORDER BY seq DESC
+             LIMIT 1",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .or(last_step_row);
+
+        let mut blocks = Vec::new();
+        if let Some(step_row) = latest_non_compaction {
+            let content_json: String = step_row.get("content_json");
+            let turn: CanonicalTurn = serde_json::from_str(&content_json)?;
+            if turn.role == Role::Assistant {
+                for b in &turn.blocks {
+                    if let ContentBlock::ToolUse { id, .. } = b {
+                        if id == wake_tool_use_id {
+                            blocks.push(ContentBlock::ToolResult {
+                                tool_use_id: id.clone(),
+                                content: watch_result_content.to_string(),
+                                is_error: watch_is_error,
+                            });
+                        } else if let Some(rec) = sqlx::query(
+                            "SELECT output_text, is_error
+                             FROM tool_receipts
+                             WHERE run_id = ?1 AND tool_use_id = ?2",
+                        )
+                        .bind(run_id)
+                        .bind(id)
+                        .fetch_optional(&mut **tx)
+                        .await?
+                        {
+                            let out: String = rec.get("output_text");
+                            let is_err: i64 = rec.get("is_error");
+                            blocks.push(ContentBlock::ToolResult {
+                                tool_use_id: id.clone(),
+                                content: out,
+                                is_error: is_err != 0,
+                            });
+                        } else {
+                            blocks.push(ContentBlock::ToolResult {
+                                tool_use_id: id.clone(),
+                                content: "TOOL_SKIPPED_DUE_TO_WATCH_AND_SLEEP".to_string(),
+                                is_error: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if blocks.is_empty() {
+            // If the Assistant turn was already answered by an earlier step, do not emit an orphan ToolResult.
+            return Ok(None);
+        }
+
+        sqlx::query(
+            "INSERT INTO tool_receipts
+                (run_id, tool_use_id, tool_name, output_text, is_error, created_at)
+             VALUES (?1, ?2, 'events.watch_and_sleep', ?3, ?4, ?5)
+             ON CONFLICT(run_id, tool_use_id) DO UPDATE SET
+                output_text = excluded.output_text,
+                is_error = excluded.is_error",
+        )
+        .bind(run_id)
+        .bind(wake_tool_use_id)
+        .bind(watch_result_content)
+        .bind(i64::from(watch_is_error))
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_steps WHERE run_id = ?1",
+        )
+        .bind(run_id)
+        .fetch_one(&mut **tx)
+        .await?;
+
+        let steering_rows = sqlx::query(
+            "SELECT rs.id, rs.author, rs.message, csm.plugin_id, csm.channel_id, csm.message_id
+             FROM run_steering rs
+             LEFT JOIN chat_steering_messages csm ON csm.steering_id = rs.id
+             WHERE rs.run_id = ?1 AND rs.consumed_by_seq IS NULL
+             ORDER BY rs.created_at ASC, rs.id ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        if !steering_rows.is_empty() {
+            let run_agent_id: Option<String> =
+                sqlx::query_scalar("SELECT agent_id FROM runs WHERE id = ?1")
+                    .bind(run_id)
+                    .fetch_optional(&mut **tx)
+                    .await?;
+
+            for srow in steering_rows {
+                let sid: String = srow.get("id");
+                let author: String = srow.get("author");
+                let msg: String = srow.get("message");
+                let chat_plugin: Option<String> = srow.get("plugin_id");
+                let chat_channel: Option<String> = srow.get("channel_id");
+                let chat_msg_id: Option<String> = srow.get("message_id");
+
+                blocks.push(ContentBlock::Text {
+                    text: format!("[USER STEERING ({author})]: {msg}"),
+                });
+                sqlx::query("UPDATE run_steering SET consumed_by_seq = ?1 WHERE id = ?2")
+                    .bind(next_seq)
+                    .bind(&sid)
+                    .execute(&mut **tx)
+                    .await?;
+
+                if let (Some(agent_id), Some(plugin_id), Some(channel_id), Some(message_id)) =
+                    (run_agent_id.as_deref(), chat_plugin, chat_channel, chat_msg_id)
+                {
+                    let payload_json = serde_json::to_string(&json!({
+                        "steering_id": sid,
+                        "plugin_id": plugin_id,
+                        "channel_id": channel_id,
+                        "message_id": message_id,
+                        "consumed_by_seq": next_seq,
+                    }))?;
+                    sqlx::query(
+                        "INSERT INTO notification_outbox
+                            (run_id, agent_id, kind, payload_json, next_attempt_at, created_at)
+                         VALUES (?1, ?2, 'STEERING_CONSUMED', ?3, 0, ?4)",
+                    )
+                    .bind(run_id)
+                    .bind(agent_id)
+                    .bind(&payload_json)
+                    .bind(now)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+            }
+        }
+
+        let turn = CanonicalTurn {
+            role: Role::User,
+            blocks,
+        };
+        let content_json = serde_json::to_string(&turn)?;
+
+        sqlx::query(
+            "INSERT INTO run_steps
+                (run_id, seq, kind, idempotency_key, model_id, content_json, duration_ms, created_at)
+             VALUES (?1, ?2, 'TOOL_RESULT', ?3, NULL, ?4, 0, ?5)",
+        )
+        .bind(run_id)
+        .bind(next_seq)
+        .bind(idempotency_key)
+        .bind(&content_json)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE runs
+             SET step_count = step_count + 1, updated_at = ?1
+             WHERE id = ?2",
+        )
+        .bind(now)
+        .bind(run_id)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(Some(RunStepDto {
+            run_id: run_id.to_string(),
+            seq: next_seq,
+            kind: "TOOL_RESULT".to_string(),
+            model_id: None,
+            turn,
+            duration_ms: Some(0),
+            created_at: now,
+        }))
     }
 }
 

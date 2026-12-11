@@ -1,3 +1,4 @@
+pub mod mcp_events;
 pub mod schedulers;
 pub mod webhooks;
 
@@ -5,7 +6,7 @@ use crate::{ModelProvider, store::StateStore};
 use anyhow::{Context, Result, anyhow, bail};
 use hob_protocol::{
     AgentConfig, CanonicalTurn, ChatOriginMetadata, ContentBlock, ContextPayload, HobConfig,
-    PostEventRequest, PostEventResponse, RunMode, TriageVerdict, expand_path,
+    PostEventRequest, PostEventResponse, RunMode, TriageVerdict, clamp_run_mode, expand_path,
 };
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
@@ -163,7 +164,8 @@ impl IngressEngine {
         }
 
         // Fast-path: Direct CLI/API trigger with explicit RunMode bypasses the Triage Gate.
-        if let Some(mode) = req.mode {
+        if let Some(requested_mode) = req.mode {
+            let mode = enforce_event_mode_ceiling(&source, &req.payload, requested_mode);
             self.store
                 .mark_event_triaged(
                     &event_id,
@@ -251,6 +253,29 @@ impl IngressEngine {
         Ok(processed)
     }
 
+    /// Triages a single `PENDING` event by `event_id` (used by `McpEventSupervisor` after
+    /// atomically committing an `events` row + `mcp_event_subscriptions.cursor` watermark).
+    pub async fn triage_event_by_id(&self, event_id: &str) -> Result<Option<String>> {
+        let Some(ev) = self.store.get_event(event_id).await? else {
+            return Ok(None);
+        };
+        if ev.triage_status != "PENDING" {
+            return Ok(None);
+        }
+        let Some(slot) = self.agents.get(&ev.agent_id) else {
+            warn!(
+                event_id = %ev.id,
+                agent_id = %ev.agent_id,
+                "Skipping pending event for unconfigured agent"
+            );
+            return Ok(None);
+        };
+        let payload: Value =
+            serde_json::from_str(&ev.payload_json).unwrap_or(Value::String(ev.payload_json));
+        self.triage_stored_event(slot, &ev.id, &ev.source, None, &payload)
+            .await
+    }
+
     async fn triage_stored_event(
         &self,
         slot: &AgentIngressSlot,
@@ -308,7 +333,7 @@ impl IngressEngine {
             .collect::<Vec<_>>()
             .join("\n");
 
-        let verdict = parse_triage_verdict(&raw_text).with_context(|| {
+        let mut verdict = parse_triage_verdict(&raw_text).with_context(|| {
             format!("failed parsing TriageVerdict JSON from gate_model output: {raw_text}")
         })?;
 
@@ -330,6 +355,9 @@ impl IngressEngine {
             );
             return Ok(None);
         }
+
+        // WP-9 Hard Invariant #3: Enforce `max_run_mode` privilege ceiling on untrusted MCP events.
+        verdict.mode = enforce_event_mode_ceiling(source, payload, verdict.mode);
 
         let reason = if verdict.reason.trim().is_empty() {
             "accepted by triage gate"
@@ -368,6 +396,18 @@ impl IngressEngine {
         self.wake_signal.notify_waiters();
 
         Ok(Some(run_id))
+    }
+}
+
+fn enforce_event_mode_ceiling(source: &str, payload: &Value, requested: RunMode) -> RunMode {
+    if source == "mcp_event" {
+        let ceiling = payload
+            .get("max_run_mode")
+            .and_then(|v| serde_json::from_value::<RunMode>(v.clone()).ok())
+            .unwrap_or(RunMode::Readonly);
+        clamp_run_mode(requested, ceiling)
+    } else {
+        requested
     }
 }
 
@@ -549,6 +589,7 @@ mod tests {
             },
             repos: vec![],
             mcp: vec![],
+            mcp_events: vec![],
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into()],

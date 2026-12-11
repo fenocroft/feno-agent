@@ -1,5 +1,7 @@
+use crate::canonical::RunMode;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     net::{IpAddr, SocketAddr},
@@ -37,6 +39,8 @@ pub struct DaemonConfig {
     pub control_bearer_token_env: Option<String>,
     #[serde(default)]
     pub webhook_secret_env: Option<String>,
+    #[serde(default)]
+    pub public_webhook_base_url: Option<String>,
 }
 
 fn default_socket_dir() -> String {
@@ -119,6 +123,8 @@ pub struct AgentConfig {
     pub repos: Vec<RepoConfig>,
     #[serde(default)]
     pub mcp: Vec<AgentMcpAttachment>,
+    #[serde(default)]
+    pub mcp_events: Vec<AgentMcpEventSourceConfig>,
     #[serde(default)]
     pub chat: AgentChatRouteConfig,
     pub policy: PolicyConfig,
@@ -418,6 +424,44 @@ pub struct AgentMcpAttachment {
     pub trust_readonly_annotations: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpEventDeliveryPreference {
+    #[default]
+    Auto,
+    Push,
+    Poll,
+    Webhook,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentMcpEventSourceConfig {
+    pub plugin: String,
+    pub event: String,
+    #[serde(default = "default_empty_event_args")]
+    pub arguments: Value,
+    #[serde(default)]
+    pub delivery: McpEventDeliveryPreference,
+    #[serde(default = "default_max_replay_age_ms")]
+    pub max_replay_age_ms: i64,
+    #[serde(default = "default_mcp_event_max_run_mode")]
+    pub max_run_mode: RunMode,
+    #[serde(default)]
+    pub bypass_triage_gate: bool,
+}
+
+fn default_empty_event_args() -> Value {
+    json!({})
+}
+
+fn default_max_replay_age_ms() -> i64 {
+    300_000
+}
+
+fn default_mcp_event_max_run_mode() -> RunMode {
+    RunMode::Readonly
+}
+
 /// Expands leading `~/` and `$XDG_RUNTIME_DIR` / `$HOME` tokens in config paths.
 pub fn expand_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
@@ -509,6 +553,18 @@ impl HobConfig {
                         );
                     }
                 }
+            }
+        }
+
+        if let Some(pub_url) = &self.daemon.public_webhook_base_url {
+            let trimmed = pub_url.trim();
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("http://")
+                && !trimmed.starts_with("https://")
+            {
+                bail!(
+                    "daemon.public_webhook_base_url '{trimmed}' must start with http:// or https://"
+                );
             }
         }
 
@@ -711,6 +767,51 @@ impl HobConfig {
                         agent.id,
                         att.plugin
                     );
+                }
+            }
+
+            for ev_src in &agent.mcp_events {
+                if !self.mcp_plugins.contains_key(&ev_src.plugin) {
+                    bail!(
+                        "agent '{}' mcp_events references unknown mcp plugin '{}'",
+                        agent.id,
+                        ev_src.plugin
+                    );
+                }
+                if ev_src.event.trim().is_empty() {
+                    bail!(
+                        "agent '{}' mcp_events entry for plugin '{}' has empty event name",
+                        agent.id,
+                        ev_src.plugin
+                    );
+                }
+                if !ev_src.arguments.is_object() {
+                    bail!(
+                        "agent '{}' mcp_events '{}' arguments must be a JSON/TOML table",
+                        agent.id,
+                        ev_src.event
+                    );
+                }
+                if ev_src.max_replay_age_ms < 0 {
+                    bail!(
+                        "agent '{}' mcp_events '{}' max_replay_age_ms must be >= 0",
+                        agent.id,
+                        ev_src.event
+                    );
+                }
+                if ev_src.delivery == McpEventDeliveryPreference::Webhook {
+                    let has_pub = self
+                        .daemon
+                        .public_webhook_base_url
+                        .as_deref()
+                        .is_some_and(|u| !u.trim().is_empty());
+                    if !has_pub {
+                        bail!(
+                            "agent '{}' mcp_events '{}' specifies delivery = 'webhook', which requires daemon.public_webhook_base_url",
+                            agent.id,
+                            ev_src.event
+                        );
+                    }
                 }
             }
 

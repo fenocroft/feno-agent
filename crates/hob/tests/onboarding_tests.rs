@@ -310,17 +310,76 @@ fn example_hobd_toml_parses_cleanly_for_default_and_native_hearth() {
         .expect("config/hobd.example.toml must parse and validate cleanly");
     assert_eq!(cfg.agents.len(), 1);
     assert_eq!(cfg.agents[0].hearth.kind, HearthKind::Podman);
+    assert_eq!(cfg.daemon.public_webhook_base_url.as_deref(), Some(""));
+
+    // Verify full serde round-trip & re-validation of config/hobd.example.toml.
+    let serialized = serde_json::to_string(&cfg).expect("serialize config/hobd.example.toml");
+    let reparsed: HobConfig =
+        serde_json::from_str(&serialized).expect("reparse serialized example");
+    reparsed.validate().expect("reparsed example config valid");
+    assert_eq!(cfg, reparsed);
 
     let raw = fs::read_to_string(&example_path).unwrap();
+    assert!(raw.contains("public_webhook_base_url = \"\""));
     assert!(raw.contains("[mcp_plugins.linear]"));
     assert!(raw.contains("[mcp_plugins.jira]"));
+    assert!(raw.contains("[mcp_plugins.slack_chat]"));
+    assert!(raw.contains("chat_platform = \"slack\""));
+    assert!(raw.contains("supports_live_edits = true"));
+    assert!(raw.contains("[chat]"));
+    assert!(raw.contains("[chat.rbac]"));
     assert!(raw.contains("[[agents.mcp]]"));
+    assert!(raw.contains("[agents.chat]"));
+    assert!(raw.contains("announce_channels"));
+    assert!(raw.contains("[[agents.mcp_events]]"));
+    assert!(raw.contains("delivery = \"auto\""));
+    assert!(raw.contains("max_replay_age_ms ="));
+    assert!(raw.contains("max_run_mode = \"readonly\""));
+    assert!(raw.contains("bypass_triage_gate = false"));
     assert!(raw.contains("\"mcp.linear.*\""));
 
     let native_raw = raw.replace("kind = \"podman\"", "kind = \"native\"");
     let native_cfg =
         HobConfig::from_toml_str(&native_raw).expect("native hearth variant must validate");
     assert_eq!(native_cfg.agents[0].hearth.kind, HearthKind::Native);
+
+    // Uncomment the WP-7/WP-8/WP-9 example lines (lines starting with `# ` that are not `# ---`
+    // or `# Format:` / `# Host` prose comments) and verify the full uncommented example validates!
+    let uncommented: String = raw
+        .lines()
+        .map(|line| {
+            if let Some(rest) = line.strip_prefix("# ")
+                && !rest.starts_with('#')
+                && !rest.starts_with("---")
+                && !rest.starts_with("Format:")
+                && !rest.starts_with("Host ")
+                && !rest.starts_with("\"mcp.linear")
+                && !rest.starts_with("Stateless ")
+                && !rest.starts_with("Strictly ")
+                && !rest.starts_with("webhook_secret_env")
+                && !rest.starts_with("scm_")
+            {
+                return rest.to_string();
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let full_cfg = HobConfig::from_toml_str(&uncommented)
+        .expect("uncommented WP-7/WP-8/WP-9 blocks in hobd.example.toml must validate");
+    assert_eq!(
+        full_cfg.mcp_plugins["slack_chat"].chat_platform.as_deref(),
+        Some("slack")
+    );
+    assert!(full_cfg.mcp_plugins["slack_chat"].supports_live_edits);
+    assert_eq!(full_cfg.chat.rbac.approvers.len(), 2);
+    assert_eq!(
+        full_cfg.agents[0].chat.announce_channels,
+        vec!["slack_chat:C06ABC123"]
+    );
+    assert_eq!(full_cfg.agents[0].mcp_events.len(), 1);
+    assert_eq!(full_cfg.agents[0].mcp_events[0].plugin, "linear");
+    assert_eq!(full_cfg.agents[0].mcp_events[0].event, "issue.labeled");
 }
 
 fn write_executable_script(path: &std::path::Path, body: &str) {
@@ -613,4 +672,261 @@ deny = ["mcp.linear.delete_*"]
     daemon_task.abort();
     provider_task.abort();
     mcp_http_task.abort();
+}
+
+#[tokio::test]
+async fn hob_doctor_reports_chat_channels_rbac_warning_and_mcp_event_sources() {
+    let tmp = TempDir::new().unwrap();
+
+    // Start mock Unix-socket `hobd` health server and local TCP provider listener.
+    let sock_path = tmp.path().join("control.sock");
+    let unix_listener = UnixListener::bind(&sock_path).unwrap();
+    let app = Router::new().route("/v1/health", get(mock_health));
+    let daemon_task = tokio::spawn(async move {
+        axum::serve(unix_listener, app).await.unwrap();
+    });
+
+    let provider_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider_port = provider_listener.local_addr().unwrap().port();
+    let provider_task = tokio::spawn(async move {
+        loop {
+            let _ = provider_listener.accept().await;
+        }
+    });
+
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    write_executable_script(
+        &bin_dir.join("git"),
+        "#!/bin/sh\necho 'git version 2.49.0'\n",
+    );
+    write_executable_script(
+        &bin_dir.join("rg"),
+        "#!/bin/sh\necho 'ripgrep 14.1.1'\n",
+    );
+    write_executable_script(
+        &bin_dir.join("bwrap"),
+        "#!/bin/sh\necho 'bubblewrap 0.13.1'\n",
+    );
+    let fake_hearth_bin = tmp.path().join("hob-hearth");
+    write_executable_script(&fake_hearth_bin, "#!/bin/sh\nexit 0\n");
+
+    let fake_slack_mcp = tmp.path().join("fake-slack-mcp");
+    write_executable_script(&fake_slack_mcp, "#!/bin/sh\nexit 0\n");
+    let fake_whatsapp_mcp = tmp.path().join("fake-whatsapp-mcp");
+    write_executable_script(&fake_whatsapp_mcp, "#!/bin/sh\nexit 0\n");
+    let fake_github_mcp = tmp.path().join("fake-github-mcp");
+    write_executable_script(&fake_github_mcp, "#!/bin/sh\nexit 0\n");
+
+    let prompt_path = tmp.path().join("core-maintainer.md");
+    fs::write(&prompt_path, "# ChatOps + MCP Events Prompt\n").unwrap();
+
+    // 1. Empty `[chat.rbac].approvers` + NAT-first MCP events (`public_webhook_base_url = ""`) ->
+    //    `mcp_plugins` displays `chat=slack`, `chat=whatsapp`, warns about empty `[chat.rbac] approvers`,
+    //    and summarizes 2 additive MCP event subscriptions in NAT-first push/poll mode.
+    let warn_cfg_path = tmp.path().join("hobd-chat-warn.toml");
+    let make_toml = |pub_url: &str, approvers_toml: &str| {
+        format!(
+            r#"[daemon]
+state_db = "{dir}/state.db"
+mirror_dir = "{dir}/mirrors"
+worktree_dir = "{dir}/worktrees"
+socket_dir = "{dir}"
+control_unix_socket = "{sock}"
+public_webhook_base_url = "{pub_url}"
+
+[providers.local_vllm]
+protocol = "openai_chat"
+base_url = "http://127.0.0.1:{prov_port}/v1"
+api_key_env = ""
+max_concurrency = 2
+
+[models.local_primary]
+provider = "local_vllm"
+model = "Qwen3-30B-A3B"
+max_context_tokens = 32768
+max_output_tokens = 4096
+
+[mcp_plugins.slack_chat]
+transport = "stdio"
+command = "{slack_cmd}"
+chat_platform = "slack"
+supports_live_edits = true
+
+[mcp_plugins.whatsapp_chat]
+transport = "stdio"
+command = "{wa_cmd}"
+chat_platform = "whatsapp"
+supports_live_edits = false
+
+[mcp_plugins.github]
+transport = "stdio"
+command = "{gh_cmd}"
+
+[chat]
+status_edit_interval_ms = 3000
+diff_preview_max_chars = 1800
+
+[chat.rbac]
+approvers = {approvers_toml}
+steerers = ["slack:U051TEAMMATE"]
+viewers = ["*"]
+
+[[agents]]
+id = "core-maintainer"
+system_prompt_file = "{prompt}"
+gate_model = "local_primary"
+worker_model = "local_primary"
+
+[agents.hearth]
+kind = "native"
+network_mode = "none"
+
+[agents.chat]
+announce_channels = ["slack_chat:C06ABC123"]
+mention_approvers_on_gate = true
+
+[[agents.mcp_events]]
+plugin = "github"
+event = "issue.labeled"
+arguments = {{ owner = "org", repo = "core-repo", label = "hob-investigate" }}
+delivery = "auto"
+max_replay_age_ms = 600000
+max_run_mode = "readonly"
+bypass_triage_gate = false
+
+[[agents.mcp_events]]
+plugin = "github"
+event = "workflow_run.completed"
+arguments = {{ owner = "org", repo = "core-repo" }}
+delivery = "poll"
+max_replay_age_ms = 300000
+max_run_mode = "readonly"
+bypass_triage_gate = false
+
+[agents.policy]
+autonomous = ["fs.*", "search.*", "shell.*"]
+"#,
+            dir = tmp.path().display(),
+            sock = sock_path.display(),
+            prov_port = provider_port,
+            slack_cmd = fake_slack_mcp.display(),
+            wa_cmd = fake_whatsapp_mcp.display(),
+            gh_cmd = fake_github_mcp.display(),
+            prompt = prompt_path.display(),
+        )
+    };
+
+    fs::write(&warn_cfg_path, make_toml("", "[]")).unwrap();
+    let hob_bin = env!("CARGO_BIN_EXE_hob");
+
+    let warn_out = Command::new(hob_bin)
+        .args([
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--json",
+            "doctor",
+            "--config",
+            warn_cfg_path.to_str().unwrap(),
+        ])
+        .env("PATH", &bin_dir)
+        .env("HOB_HEARTH_BIN", &fake_hearth_bin)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        warn_out.status.success(),
+        "doctor should pass with warning when [chat.rbac].approvers is empty: stderr={}, stdout={}",
+        String::from_utf8_lossy(&warn_out.stderr),
+        String::from_utf8_lossy(&warn_out.stdout),
+    );
+
+    let warn_report: DoctorReport = serde_json::from_slice(&warn_out.stdout).unwrap();
+    assert!(warn_report.ok);
+    let warn_mcp = warn_report
+        .checks
+        .iter()
+        .find(|c| c.name == "mcp_plugins")
+        .unwrap();
+    assert_eq!(warn_mcp.status, "warn", "got {warn_mcp:?}");
+    assert!(warn_mcp.detail.contains("chat=slack"), "got {warn_mcp:?}");
+    assert!(
+        warn_mcp.detail.contains("live_edits=true"),
+        "got {warn_mcp:?}"
+    );
+    assert!(
+        warn_mcp.detail.contains("chat=whatsapp"),
+        "got {warn_mcp:?}"
+    );
+    assert!(
+        warn_mcp.detail.contains("live_edits=false"),
+        "got {warn_mcp:?}"
+    );
+    assert!(
+        warn_mcp.detail.contains("[chat.rbac] approvers is empty"),
+        "got {warn_mcp:?}"
+    );
+    assert!(
+        warn_mcp
+            .detail
+            .contains("mcp_events=2 subscription(s) (NAT-first push/poll mode)"),
+        "got {warn_mcp:?}"
+    );
+
+    // 2. Populated `[chat.rbac].approvers` + `public_webhook_base_url` configured ->
+    //    `mcp_plugins` transitions to `ok` and reports both RBAC approver count and public webhook URL.
+    let ok_cfg_path = tmp.path().join("hobd-chat-ok.toml");
+    fs::write(
+        &ok_cfg_path,
+        make_toml(
+            "https://hob.tailnet.ts.net",
+            r#"["slack:U049XYZ123", "whatsapp:+16035550199"]"#,
+        ),
+    )
+    .unwrap();
+
+    let ok_out = Command::new(hob_bin)
+        .args([
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--json",
+            "doctor",
+            "--config",
+            ok_cfg_path.to_str().unwrap(),
+        ])
+        .env("PATH", &bin_dir)
+        .env("HOB_HEARTH_BIN", &fake_hearth_bin)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "doctor should succeed cleanly when [chat.rbac].approvers is populated: stderr={}, stdout={}",
+        String::from_utf8_lossy(&ok_out.stderr),
+        String::from_utf8_lossy(&ok_out.stdout),
+    );
+
+    let ok_report: DoctorReport = serde_json::from_slice(&ok_out.stdout).unwrap();
+    assert!(ok_report.ok);
+    let ok_mcp = ok_report
+        .checks
+        .iter()
+        .find(|c| c.name == "mcp_plugins")
+        .unwrap();
+    assert_eq!(ok_mcp.status, "ok", "got {ok_mcp:?}");
+    assert!(
+        ok_mcp
+            .detail
+            .contains("chat_rbac(2 approver(s), 1 announce_channel(s))"),
+        "got {ok_mcp:?}"
+    );
+    assert!(
+        ok_mcp.detail.contains(
+            "mcp_events=2 subscription(s) (public_webhook_base_url=https://hob.tailnet.ts.net enabled)"
+        ),
+        "got {ok_mcp:?}"
+    );
+
+    daemon_task.abort();
+    provider_task.abort();
 }

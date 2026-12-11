@@ -7,6 +7,7 @@ control_unix_socket = "/run/user/1000/hob/control.sock"
 control_tcp_bind = "127.0.0.1:8420"          # Optional; requires control_bearer_token_env if non-loopback
 control_bearer_token_env = "HOBD_CONTROL_TOKEN"
 # webhook_secret_env = "HOBD_WEBHOOK_SECRET" # Optional HMAC/token secret for POST /v1/webhooks/{github|forgejo|gitea|gitlab}
+public_webhook_base_url = ""                 # Optional public HTTPS URL (e.g. Tailscale Funnel / Cloudflare Tunnel) for SEP-3415 /v1/mcp-webhooks/*; empty = NAT-first outbound push/poll
 
 # --- External / Self-Hosted Inference Providers ---
 [providers.local_vllm]
@@ -68,23 +69,25 @@ compaction_trigger_ratio = 0.75
 # schema_cache_ttl_sec = 3600
 # max_output_bytes = 16384
 #
-# # --- Chat Channel MCP Plugins (WP-8: Slack / Discord / WhatsApp / Matrix) ---
+# # --- Chat Channel MCP Plugins (WP-8: Slack / Discord / WhatsApp / Telegram / Matrix) ---
+# # Stateless polyglot MCP plugins; `hob_chat.*` tools are invoked deterministically by hobd and stripped from LLM prompts.
 # [mcp_plugins.slack_chat]
 # transport = "stdio"
 # command = "node"
 # args = ["/opt/hob-plugins/mcp-slack/dist/index.js"]
-# chat_platform = "slack"                    # Pins actor identities to 'slack:<actor_id>'
-# supports_live_edits = true                 # Coalesced 3s live status card edits
+# chat_platform = "slack"                    # Pins inbound actor identities to 'slack:<actor_id>' (anti-spoofing)
+# supports_live_edits = true                 # true = coalesced 3s live status card edits; false = milestones + [#XXXX] short-codes (WhatsApp)
 # env_passthrough = ["PATH"]
 # [mcp_plugins.slack_chat.env_from_host]
-# SLACK_APP_TOKEN = "HOB_SLACK_APP_TOKEN"
+# SLACK_APP_TOKEN = "HOB_SLACK_APP_TOKEN"    # Socket Mode: zero open firewall ports
 # SLACK_BOT_TOKEN = "HOB_SLACK_BOT_TOKEN"
 #
 # [chat]
-# status_edit_interval_ms = 3000
-# diff_preview_max_chars = 1800
+# status_edit_interval_ms = 3000             # Per-thread token bucket for hob_chat.upsert_status
+# diff_preview_max_chars = 1800              # Truncate unified git diff previews inside chat approval cards
 #
 # [chat.rbac]
+# # Format: "<chat_platform>:<immutable_actor_id>"
 # approvers = ["slack:U049XYZ123", "whatsapp:+16035550199"]
 # steerers = ["slack:U051TEAMMATE"]
 # viewers = ["*"]
@@ -98,7 +101,7 @@ worker_model = "local_primary"
 compactor_model = "local_primary"            # Optional; defaults to worker_model
 escalation_model = "cloud_frontier"          # Optional ("boggart" escalation after repeated tool errors)
 escalation_failure_threshold = 3
-heartbeat_interval = "20m"
+heartbeat_interval = "20m"                   # Built-in heartbeat scheduler (runs natively alongside any [[agents.mcp_events]])
 max_steps_per_wake = 25
 lease_ms = 180000
 
@@ -123,7 +126,7 @@ allowed_domains = [
 [[agents.repos]]
 id = "core-repo"
 remote = "git@github.com:org/core-repo.git"
-poll_interval = "5m"
+poll_interval = "5m"                         # Built-in git ls-remote poller (runs natively alongside any [[agents.mcp_events]])
 watch_branches = ["main"]
 repomap_token_budget = 3072
 docs_globs = ["README.md", "docs/**/*.md", "ARCHITECTURE.md"]
@@ -138,9 +141,21 @@ docs_globs = ["README.md", "docs/**/*.md", "ARCHITECTURE.md"]
 # expose_tools = ["get_*", "list_*", "search_*", "create_comment", "update_issue"]
 # trust_readonly_annotations = false         # Require explicit `readonly_tools` allowlist unless opted in
 #
+# # --- Per-Agent Chat Routing (WP-8) ---
 # [agents.chat]
-# announce_channels = ["slack_chat:C06ABC123"]
+# announce_channels = ["slack_chat:C06ABC123"] # "<plugin_id>:<channel_id>" notified for non-chat triggers
 # mention_approvers_on_gate = true
+#
+# # --- Additive MCP Event Sources (WP-9: SEP-3415 `io.modelcontextprotocol/events`) ---
+# # Strictly additive alongside built-in `heartbeat_interval`, `[[agents.repos]]` `poll_interval`, `watch_dirs`, and `/v1/webhooks/*`:
+# [[agents.mcp_events]]
+# plugin = "linear"                          # Key in [mcp_plugins.<id>] advertising io.modelcontextprotocol/events
+# event = "issue.labeled"
+# arguments = { team = "CORE", label = "hob-investigate" }
+# delivery = "auto"                          # "auto" (NAT-first push -> poll, or webhook if public_webhook_base_url set) | "push" | "poll" | "webhook"
+# max_replay_age_ms = 300000                 # Bounded reconnect replay window (5m) using SQLite cursor watermarks
+# max_run_mode = "readonly"                  # Privilege ceiling clamp ("readonly" | "mutating") on untrusted external payloads
+# bypass_triage_gate = false
 
 [agents.policy]
 # Host MCP plugin tools use `mcp.<plugin_id>.<tool>` globs (e.g. "mcp.linear.*", "mcp.linear.get_*",

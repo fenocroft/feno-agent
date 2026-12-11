@@ -1,9 +1,13 @@
-use super::{HOST_MCP_PROTOCOL_VERSION, McpTransport};
+use super::{HOST_MCP_PROTOCOL_VERSION, McpPushFrame, McpRpcError, McpTransport};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use hob_protocol::McpPluginConfig;
+use hob_protocol::{
+    EventsActiveNotificationParams, EventsOccurrenceNotificationParams, EventsStreamParams,
+    HEADER_MCP_NAME, MCP_EVENTS_EXTENSION_ID, METHOD_EVENTS_STREAM, McpPluginConfig,
+    NOTIFICATION_EVENTS_ACTIVE, NOTIFICATION_EVENTS_EVENT, inject_events_extension_meta,
+};
 use reqwest::{Client, Response, StatusCode, header::CONTENT_TYPE};
 use serde_json::{Value, json};
 use std::{
@@ -13,7 +17,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{Mutex as TokioMutex, mpsc};
 
 const MCP_SESSION_ID_HEADER: &str = "Mcp-Session-Id";
 
@@ -21,6 +25,7 @@ const MCP_SESSION_ID_HEADER: &str = "Mcp-Session-Id";
 struct HttpSessionState {
     initialized: bool,
     session_id: Option<String>,
+    events_supported: Option<bool>,
 }
 
 pub struct HttpMcpTransport {
@@ -98,21 +103,33 @@ impl HttpMcpTransport {
         &self,
         payload: &Value,
         session_id: Option<&str>,
-        timeout_dur: Duration,
+        extra_headers: &[(&str, &str)],
+        body_timeout: Option<Duration>,
+        connect_header_timeout: Duration,
     ) -> Result<Response> {
         let bearer = self.resolve_bearer_token()?;
 
         let mut req = self
             .client
             .post(&self.url)
-            .timeout(timeout_dur)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream");
+
+        if let Some(dur) = body_timeout {
+            req = req.timeout(dur);
+        }
 
         for (k, v) in &self.cfg.extra_headers {
             let key = k.trim();
             if !key.is_empty() {
                 req = req.header(key, v);
+            }
+        }
+
+        for (k, v) in extra_headers {
+            let key = k.trim();
+            if !key.is_empty() {
+                req = req.header(key, *v);
             }
         }
 
@@ -130,12 +147,21 @@ impl HttpMcpTransport {
                 .header("X-Hob-Plugin-Token", inbound_tok);
         }
 
-        req.json(payload).send().await.with_context(|| {
-            format!(
-                "failed sending HTTP MCP request to '{}' (plugin '{}')",
-                self.url, self.plugin_id
-            )
-        })
+        let send_fut = req.json(payload).send();
+        match tokio::time::timeout(connect_header_timeout, send_fut).await {
+            Ok(res) => res.with_context(|| {
+                format!(
+                    "failed sending HTTP MCP request to '{}' (plugin '{}')",
+                    self.url, self.plugin_id
+                )
+            }),
+            Err(_) => bail!(
+                "timed out after {}ms waiting for HTTP MCP response headers from '{}' (plugin '{}')",
+                connect_header_timeout.as_millis(),
+                self.url,
+                self.plugin_id
+            ),
+        }
     }
 
     fn extract_session_header(resp: &Response) -> Option<String> {
@@ -178,7 +204,11 @@ impl HttpMcpTransport {
             "method": "initialize",
             "params": {
                 "protocolVersion": HOST_MCP_PROTOCOL_VERSION,
-                "capabilities": {},
+                "capabilities": {
+                    "extensions": {
+                        MCP_EVENTS_EXTENSION_ID: {}
+                    }
+                },
                 "clientInfo": {
                     "name": "hobd",
                     "version": "0.1.0"
@@ -187,7 +217,13 @@ impl HttpMcpTransport {
         });
 
         let init_resp = self
-            .post_jsonrpc(&init_payload, None, startup_timeout)
+            .post_jsonrpc(
+                &init_payload,
+                None,
+                &[],
+                Some(startup_timeout),
+                startup_timeout,
+            )
             .await?;
         let status = init_resp.status();
         if !status.is_success() {
@@ -201,14 +237,25 @@ impl HttpMcpTransport {
         }
 
         let captured_sid = Self::extract_session_header(&init_resp);
-        let _server_caps = self.decode_jsonrpc_response(init_resp, init_req_id).await?;
+        let server_caps = self.decode_jsonrpc_response(init_resp, init_req_id).await?;
+        let has_events = server_caps
+            .get("capabilities")
+            .and_then(|c| c.get("extensions"))
+            .and_then(|e| e.get(MCP_EVENTS_EXTENSION_ID))
+            .is_some();
 
         let notif_payload = json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         });
         let notif_resp = self
-            .post_jsonrpc(&notif_payload, captured_sid.as_deref(), startup_timeout)
+            .post_jsonrpc(
+                &notif_payload,
+                captured_sid.as_deref(),
+                &[],
+                Some(startup_timeout),
+                startup_timeout,
+            )
             .await?;
         let notif_status = notif_resp.status();
         if !notif_status.is_success() {
@@ -226,6 +273,7 @@ impl HttpMcpTransport {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.initialized = true;
             st.session_id = final_sid.clone();
+            st.events_supported = Some(has_events);
         }
 
         Ok(final_sid)
@@ -353,20 +401,122 @@ impl HttpMcpTransport {
             let message = err_obj
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("unknown JSON-RPC error");
-            bail!(
-                "MCP HTTP plugin '{}' JSON-RPC error ({code}): {message}",
-                self.plugin_id
-            );
+                .unwrap_or("unknown JSON-RPC error")
+                .to_string();
+            return Err(anyhow::Error::new(McpRpcError {
+                transport_label: "HTTP",
+                plugin_id: self.plugin_id.clone(),
+                code,
+                message,
+            }));
         }
 
         Ok(Some(obj.get("result").cloned().unwrap_or(Value::Null)))
+    }
+
+    fn dispatch_push_jsonrpc_object(
+        plugin_id: &str,
+        expected_id: u64,
+        obj: &Value,
+        out_frames: &mut Vec<Result<McpPushFrame>>,
+    ) -> bool {
+        if let Some(method) = obj.get("method").and_then(Value::as_str) {
+            if method == NOTIFICATION_EVENTS_ACTIVE {
+                if let Some(params_val) = obj.get("params")
+                    && let Ok(p) =
+                        serde_json::from_value::<EventsActiveNotificationParams>(params_val.clone())
+                {
+                    out_frames.push(Ok(McpPushFrame::Active(p)));
+                }
+            } else if method == NOTIFICATION_EVENTS_EVENT
+                && let Some(params_val) = obj.get("params")
+                && let Ok(p) =
+                    serde_json::from_value::<EventsOccurrenceNotificationParams>(params_val.clone())
+            {
+                out_frames.push(Ok(McpPushFrame::Occurrence(p)));
+            }
+            return false;
+        }
+
+        let id_matches = obj
+            .get("id")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .is_some_and(|id| id == expected_id);
+
+        if id_matches
+            && let Some(err_obj) = obj.get("error")
+            && !err_obj.is_null()
+        {
+            let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            let message = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown JSON-RPC error")
+                .to_string();
+            out_frames.push(Err(anyhow::Error::new(McpRpcError {
+                transport_label: "HTTP",
+                plugin_id: plugin_id.to_string(),
+                code,
+                message,
+            })));
+            return true;
+        }
+
+        false
+    }
+
+    fn parse_push_frames_from_value(
+        plugin_id: &str,
+        expected_id: u64,
+        val: &Value,
+    ) -> (Vec<Result<McpPushFrame>>, bool) {
+        let mut out = Vec::new();
+        let mut stop = false;
+        match val {
+            Value::Array(items) => {
+                for item in items {
+                    if Self::dispatch_push_jsonrpc_object(plugin_id, expected_id, item, &mut out) {
+                        stop = true;
+                        break;
+                    }
+                }
+            }
+            Value::Object(_) => {
+                stop = Self::dispatch_push_jsonrpc_object(plugin_id, expected_id, val, &mut out);
+            }
+            _ => {}
+        }
+        (out, stop)
     }
 }
 
 #[async_trait]
 impl McpTransport for HttpMcpTransport {
+    async fn ensure_connected(&self) -> Result<()> {
+        let _ = self.ensure_initialized().await?;
+        Ok(())
+    }
+
+    fn advertises_events_extension(&self) -> Option<bool> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .events_supported
+    }
+
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_with_headers(method, params, &[]).await
+    }
+
+    async fn request_with_headers(
+        &self,
+        method: &str,
+        params: Value,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Value> {
         let timeout_dur = Duration::from_millis(self.cfg.call_timeout_ms);
 
         for attempt in 0..2 {
@@ -380,7 +530,13 @@ impl McpTransport for HttpMcpTransport {
             });
 
             let resp = self
-                .post_jsonrpc(&payload, session_id.as_deref(), timeout_dur)
+                .post_jsonrpc(
+                    &payload,
+                    session_id.as_deref(),
+                    extra_headers,
+                    Some(timeout_dur),
+                    timeout_dur,
+                )
                 .await?;
             let status = resp.status();
 
@@ -424,10 +580,165 @@ impl McpTransport for HttpMcpTransport {
         )
     }
 
+    async fn open_events_stream(
+        &self,
+        params: EventsStreamParams,
+    ) -> Result<mpsc::Receiver<Result<McpPushFrame>>> {
+        let connect_timeout = Duration::from_millis(self.cfg.call_timeout_ms);
+        let event_name = params.name.clone();
+        let params_val = inject_events_extension_meta(
+            serde_json::to_value(&params).context("failed serializing EventsStreamParams")?,
+        );
+
+        for attempt in 0..2 {
+            let session_id = self.ensure_initialized().await?;
+            let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+            let payload = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": METHOD_EVENTS_STREAM,
+                "params": params_val,
+            });
+
+            let resp = self
+                .post_jsonrpc(
+                    &payload,
+                    session_id.as_deref(),
+                    &[(HEADER_MCP_NAME, event_name.as_str())],
+                    None,
+                    connect_timeout,
+                )
+                .await?;
+            let status = resp.status();
+
+            if status == StatusCode::NOT_FOUND
+                && attempt == 0
+                && let Some(ref used_sid) = session_id
+            {
+                self.invalidate_expired_session(used_sid).await;
+                continue;
+            }
+
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                bail!(
+                    "MCP HTTP plugin '{}' 'events/stream' failed with HTTP {}: {}",
+                    self.plugin_id,
+                    status.as_u16(),
+                    body.trim()
+                );
+            }
+
+            if session_id.is_none()
+                && let Some(new_sid) = Self::extract_session_header(&resp)
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.session_id.is_none() {
+                    st.session_id = Some(new_sid);
+                }
+            }
+
+            if !Self::is_event_stream(&resp) {
+                let raw = resp.text().await.with_context(|| {
+                    format!(
+                        "failed reading events/stream JSON response from MCP plugin '{}'",
+                        self.plugin_id
+                    )
+                })?;
+                let parsed: Value = serde_json::from_str(&raw).with_context(|| {
+                    format!(
+                        "MCP HTTP plugin '{}' returned invalid JSON for events/stream",
+                        self.plugin_id
+                    )
+                })?;
+                // Check for immediate JSON-RPC error (e.g. -32023 InvalidCursor or -32020 HeaderMismatch)
+                let _ = self.extract_matching_result(&parsed, req_id)?;
+
+                let (frames, _) =
+                    Self::parse_push_frames_from_value(&self.plugin_id, req_id, &parsed);
+                let (tx, rx) = mpsc::channel(frames.len().max(1));
+                for frame in frames {
+                    let _ = tx.send(frame).await;
+                }
+                return Ok(rx);
+            }
+
+            let (tx, rx) = mpsc::channel::<Result<McpPushFrame>>(256);
+            let plugin_id = self.plugin_id.clone();
+
+            tokio::spawn(async move {
+                let mut stream = resp.bytes_stream();
+                let mut parser = SseStreamAccumulator::default();
+
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = tx.closed() => break,
+                        chunk_opt = stream.next() => {
+                            let Some(chunk_res) = chunk_opt else {
+                                for data in parser.push_chunk(&[], true) {
+                                    let trimmed = data.trim();
+                                    if trimmed.is_empty() || trimmed == "[DONE]" {
+                                        continue;
+                                    }
+                                    if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                                        let (frames, _) = Self::parse_push_frames_from_value(&plugin_id, req_id, &parsed);
+                                        for frame in frames {
+                                            if tx.send(frame).await.is_err() {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                break;
+                            };
+
+                            match chunk_res {
+                                Ok(chunk) => {
+                                    for data in parser.push_chunk(&chunk, false) {
+                                        let trimmed = data.trim();
+                                        if trimmed.is_empty() || trimmed == "[DONE]" {
+                                            continue;
+                                        }
+                                        if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                                            let (frames, stop) = Self::parse_push_frames_from_value(&plugin_id, req_id, &parsed);
+                                            for frame in frames {
+                                                if tx.send(frame).await.is_err() {
+                                                    return;
+                                                }
+                                            }
+                                            if stop {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    let _ = tx.send(Err(anyhow!(
+                                        "SSE events/stream read error from MCP HTTP plugin '{plugin_id}': {err}"
+                                    ))).await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            return Ok(rx);
+        }
+
+        bail!(
+            "MCP HTTP plugin '{}' failed 'events/stream' after session re-initialization retry",
+            self.plugin_id
+        )
+    }
+
     async fn shutdown(&self) -> Result<()> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.initialized = false;
         st.session_id = None;
+        st.events_supported = None;
         Ok(())
     }
 }

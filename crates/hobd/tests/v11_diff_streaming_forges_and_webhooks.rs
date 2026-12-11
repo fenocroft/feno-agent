@@ -362,6 +362,7 @@ async fn pending_approval_populates_real_git_diff_preview_in_rest_and_sse_and_up
             webhook_secret_env: None,
         }],
         mcp: vec![],
+        mcp_events: vec![],
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["fs.*".into()],
@@ -630,6 +631,7 @@ async fn orchestrator_broadcasts_live_model_deltas_over_sse_prior_to_step_commit
         },
         repos: vec![],
         mcp: vec![],
+        mcp_events: vec![],
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["*".into()],
@@ -981,6 +983,7 @@ async fn signed_webhooks_verify_hmac_and_gitlab_tokens_dedupe_deliveries_and_byp
         control_tcp_bind: Some("127.0.0.1:0".into()),
         control_bearer_token_env: Some(cli_bearer_env.into()),
         webhook_secret_env: Some(daemon_wh_env.into()),
+        public_webhook_base_url: None,
     };
 
     let store = StateStore::open(Path::new(&daemon_cfg.state_db))
@@ -1058,6 +1061,7 @@ async fn signed_webhooks_verify_hmac_and_gitlab_tokens_dedupe_deliveries_and_byp
             },
         ],
         mcp: vec![],
+        mcp_events: vec![],
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["*".into()],

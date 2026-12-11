@@ -1,3 +1,4 @@
+pub mod events_client;
 pub mod http;
 pub mod stdio;
 
@@ -8,9 +9,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use hob_protocol::{
-    AgentMcpAttachment, McpPluginConfig, McpPluginTransportKind, RunMode, ToolSpec,
-    VerifiedInboundChatEvent, canonicalize_json, canonicalize_tool_specs, is_reserved_chat_tool,
-    parse_chat_tool_result,
+    AgentMcpAttachment, EventDescriptor, EventsActiveNotificationParams,
+    EventsOccurrenceNotificationParams, EventsStreamParams, JSONRPC_INVALID_CURSOR,
+    McpPluginConfig, McpPluginTransportKind, RunMode, ToolSpec, VerifiedInboundChatEvent,
+    canonicalize_json, canonicalize_tool_specs, is_reserved_chat_tool, parse_chat_tool_result,
 };
 use reqwest::Client;
 use serde::{Serialize, de::DeserializeOwned};
@@ -18,6 +20,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
+    fmt,
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
@@ -28,6 +31,45 @@ pub const HOST_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_TOOLS_LIST_PAGES: usize = 32;
 
 pub type InboundChatSink = Arc<StdMutex<Option<mpsc::Sender<VerifiedInboundChatEvent>>>>;
+
+/// Structured JSON-RPC 2.0 error returned by a host MCP plugin transport so callers can inspect
+/// SEP-3415 codes such as `-32023` (`InvalidCursor`) and `-32020` (`HeaderMismatch`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpRpcError {
+    pub transport_label: &'static str,
+    pub plugin_id: String,
+    pub code: i64,
+    pub message: String,
+}
+
+impl fmt::Display for McpRpcError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "MCP {} plugin '{}' JSON-RPC error ({}): {}",
+            self.transport_label, self.plugin_id, self.code, self.message
+        )
+    }
+}
+
+impl std::error::Error for McpRpcError {}
+
+/// Walks an `anyhow::Error` causal chain to extract an underlying `McpRpcError`, if any.
+pub fn extract_mcp_rpc_error(err: &anyhow::Error) -> Option<&McpRpcError> {
+    err.chain().find_map(|cause| cause.downcast_ref::<McpRpcError>())
+}
+
+/// Returns `true` if `err` was caused by SEP-3415 `InvalidCursor (-32023)`.
+pub fn is_invalid_cursor_error(err: &anyhow::Error) -> bool {
+    extract_mcp_rpc_error(err).is_some_and(|e| e.code == i64::from(JSONRPC_INVALID_CURSOR))
+}
+
+/// Streaming frame emitted by SEP-3415 `events/stream` over `stdio` or Streamable HTTP SSE.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpPushFrame {
+    Active(EventsActiveNotificationParams),
+    Occurrence(EventsOccurrenceNotificationParams),
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredMcpTool {
@@ -48,25 +90,50 @@ pub trait McpTransport: Send + Sync {
     async fn ensure_connected(&self) -> Result<()> {
         Ok(())
     }
+    fn advertises_events_extension(&self) -> Option<bool> {
+        None
+    }
     async fn request(&self, method: &str, params: Value) -> Result<Value>;
+    async fn request_with_headers(
+        &self,
+        method: &str,
+        params: Value,
+        _extra_headers: &[(&str, &str)],
+    ) -> Result<Value> {
+        self.request(method, params).await
+    }
+    async fn open_events_stream(
+        &self,
+        _params: EventsStreamParams,
+    ) -> Result<mpsc::Receiver<Result<McpPushFrame>>> {
+        bail!("MCP transport does not support push events/stream")
+    }
     async fn shutdown(&self) -> Result<()>;
 }
 
-struct CachedToolsEntry {
+pub(crate) struct CachedToolsEntry {
     tools: Vec<DiscoveredMcpTool>,
     expires_at: Instant,
 }
 
-struct RegisteredPlugin {
-    cfg: McpPluginConfig,
-    transport: Arc<dyn McpTransport>,
-    inbound_token: StdMutex<Option<String>>,
-    discovery_lock: TokioMutex<()>,
-    cache: StdMutex<Option<CachedToolsEntry>>,
+pub(crate) struct CachedEventsEntry {
+    pub(crate) events: Vec<EventDescriptor>,
+    pub(crate) expires_at: Instant,
+}
+
+pub(crate) struct RegisteredPlugin {
+    pub(crate) cfg: McpPluginConfig,
+    pub(crate) transport: Arc<dyn McpTransport>,
+    pub(crate) inbound_token: StdMutex<Option<String>>,
+    pub(crate) discovery_lock: TokioMutex<()>,
+    pub(crate) cache: StdMutex<Option<CachedToolsEntry>>,
+    pub(crate) events_discovery_lock: TokioMutex<()>,
+    pub(crate) events_cache: StdMutex<Option<CachedEventsEntry>>,
+    pub(crate) events_supported: StdMutex<Option<bool>>,
 }
 
 pub struct McpPluginManager {
-    plugins: HashMap<String, Arc<RegisteredPlugin>>,
+    pub(crate) plugins: HashMap<String, Arc<RegisteredPlugin>>,
     inbound_chat_sink: InboundChatSink,
 }
 
@@ -161,6 +228,9 @@ impl McpPluginManager {
                 inbound_token: StdMutex::new(inbound_token),
                 discovery_lock: TokioMutex::new(()),
                 cache: StdMutex::new(None),
+                events_discovery_lock: TokioMutex::new(()),
+                events_cache: StdMutex::new(None),
+                events_supported: StdMutex::new(None),
             }),
         );
     }
@@ -217,8 +287,12 @@ impl McpPluginManager {
 
     pub fn invalidate_cache(&self, plugin_id: &str) {
         if let Some(plugin) = self.plugins.get(plugin_id) {
-            let mut guard = plugin.cache.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = None;
+            *plugin.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *plugin.events_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *plugin
+                .events_supported
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
         }
     }
 

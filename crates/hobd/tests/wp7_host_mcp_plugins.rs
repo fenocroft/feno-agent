@@ -831,6 +831,7 @@ async fn mcp_approval_park_and_resume_test() {
             expose_tools: vec!["get_*".into(), "create_comment".into()],
             trust_readonly_annotations: false,
         }],
+        mcp_events: vec![],
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["fs.*".into(), "mcp.mock.get_*".into()],
@@ -1817,6 +1818,7 @@ for raw in sys.stdin:
         },
         repos: vec![],
         mcp: attachments,
+        mcp_events: vec![],
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["*".into()],

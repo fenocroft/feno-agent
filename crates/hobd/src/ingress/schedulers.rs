@@ -580,6 +580,7 @@ mod tests {
             },
             repos: vec![repo.clone()],
             mcp: vec![],
+            mcp_events: vec![],
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["*".into()],

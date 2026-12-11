@@ -198,8 +198,11 @@ hob tui --refresh-ms 1000 --agent core-maintainer
 ## Development & Verification
 
 ```bash
-# Run all unit, crash-recovery, CLI, and rootless Podman full-stack E2E tests
+# Run all unit, crash-recovery, CLI, rootless Podman, and live KVM MicroVM (`krun`) E2E tests
 cargo test --workspace
+
+# Run live hardware-isolated KVM MicroVM (`hearth.kind = "microvm"`, `podman --runtime=krun`) E2E suite directly
+cargo test -p hobd --test wp7_microvm_krun_e2e
 
 # Enforce zero lint warnings across all targets
 cargo clippy --workspace --all-targets -- -D warnings

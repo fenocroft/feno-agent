@@ -25,6 +25,10 @@ pub const GUEST_LOCAL_PROXY_URL: &str = "http://127.0.0.1:8118";
 pub const DEFAULT_VSOCK_RPC_PORT: u32 = 5050;
 pub const DEFAULT_VSOCK_PROXY_PORT: u32 = 5051;
 
+/// Default guest TCP ports inside `HearthKind::Microvm` (`libkrun` TSI / `passt`).
+pub const MICROVM_GUEST_RPC_PORT: u16 = 15050;
+pub const MICROVM_GUEST_PROXY_PORT: u16 = 15051;
+
 /// Non-global IPv4 destination CIDRs dropped in `NetworkMode::PublicOnly` host-netns firewall rules.
 pub const NON_GLOBAL_IPV4_CIDRS: &[&str] = &[
     "0.0.0.0/8",
@@ -871,6 +875,7 @@ pub fn build_public_only_nft_ruleset() -> String {
          \tchain output {{\n\
          \t\ttype filter hook output priority 0; policy accept;\n\
          \t\toifname \"lo\" accept\n\
+         \t\tct state established,related accept\n\
          \t\tip daddr 169.254.1.1 udp dport 53 accept\n\
          \t\tip daddr 169.254.1.1 tcp dport 53 accept\n\
          \t\tip daddr {{ {v4_set} }} drop\n\

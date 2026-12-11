@@ -3,13 +3,13 @@ pub mod proxy;
 
 pub use crate::HearthManager;
 pub use podman::{
-    CommandOutput, CommandRunner, MicrovmIpcMode, MicrovmPreflightConfig, PodmanHearthManager,
-    PodmanRunSpec, SystemCommandRunner,
+    CommandOutput, CommandRunner, MicrovmIpcMode, MicrovmPreflightConfig, NetnsBridgeSpec,
+    NetnsProxyBridgeSpec, PodmanHearthManager, PodmanRunSpec, SystemCommandRunner,
 };
 pub use proxy::{
-    ConnectAllowlistProxy, DirectTcpDialer, DnsResolver, NetworkPlan, ProxyEndpointSpec,
-    SystemDnsResolver, UpstreamDialer, build_network_args, is_domain_allowed,
-    is_globally_routable_ip,
+    ConnectAllowlistProxy, DirectTcpDialer, DnsResolver, MICROVM_GUEST_PROXY_PORT,
+    MICROVM_GUEST_RPC_PORT, NetworkPlan, ProxyEndpointSpec, SystemDnsResolver, UpstreamDialer,
+    build_network_args, is_domain_allowed, is_globally_routable_ip,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -27,7 +27,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    net::{TcpStream, UnixStream},
+    net::{TcpListener, TcpStream, UnixListener, UnixStream},
     sync::RwLock,
     time::Instant,
 };
@@ -349,6 +349,234 @@ async fn read_matching_response<R: AsyncRead + Unpin>(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedNetnsBridgeArgs {
+    rpc_unix: PathBuf,
+    rpc_tcp: SocketAddr,
+    proxy: Option<(SocketAddr, PathBuf)>,
+}
+
+fn parse_netns_bridge_args(raw_args: &[String]) -> Result<ParsedNetnsBridgeArgs> {
+    let args = if raw_args.first().map(String::as_str) == Some("__netns-bridge") {
+        &raw_args[1..]
+    } else {
+        raw_args
+    };
+
+    let mut rpc_unix: Option<PathBuf> = None;
+    let mut rpc_tcp: Option<SocketAddr> = None;
+    let mut proxy_tcp_listen: Option<SocketAddr> = None;
+    let mut proxy_unix: Option<PathBuf> = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        let val = args
+            .get(idx + 1)
+            .ok_or_else(|| anyhow!("missing value for __netns-bridge flag '{flag}'"))?;
+        match flag {
+            "--rpc-unix" => rpc_unix = Some(PathBuf::from(val)),
+            "--rpc-tcp" => {
+                rpc_tcp = Some(
+                    val.parse()
+                        .with_context(|| format!("invalid --rpc-tcp SocketAddr '{val}'"))?,
+                );
+            }
+            "--proxy-tcp-listen" => {
+                proxy_tcp_listen = Some(val.parse().with_context(|| {
+                    format!("invalid --proxy-tcp-listen SocketAddr '{val}'")
+                })?);
+            }
+            "--proxy-unix" => proxy_unix = Some(PathBuf::from(val)),
+            other => bail!("unknown __netns-bridge flag '{other}'"),
+        }
+        idx += 2;
+    }
+
+    let rpc_unix = rpc_unix.ok_or_else(|| anyhow!("__netns-bridge requires --rpc-unix <PATH>"))?;
+    let rpc_tcp =
+        rpc_tcp.ok_or_else(|| anyhow!("__netns-bridge requires --rpc-tcp <HOST:PORT>"))?;
+
+    let proxy = match (proxy_tcp_listen, proxy_unix) {
+        (Some(listen), Some(unix)) => Some((listen, unix)),
+        (None, None) => None,
+        _ => bail!(
+            "__netns-bridge requires both --proxy-tcp-listen and --proxy-unix when proxy bridging is enabled"
+        ),
+    };
+
+    Ok(ParsedNetnsBridgeArgs {
+        rpc_unix,
+        rpc_tcp,
+        proxy,
+    })
+}
+
+/// Runs the cross-namespace IPC bridge inside a `libkrun` (`podman --runtime=krun --network=none`)
+/// container user + network namespace (entered via `nsenter -U --preserve-credentials -n -t <pid>`
+/// without `-m`, so both host Unix domain sockets and `krun` TSI loopback TCP ports are visible).
+pub async fn run_netns_bridge_from_args(args: &[String]) -> Result<()> {
+    let shutdown = CancellationToken::new();
+    let shutdown_signal = shutdown.clone();
+    tokio::spawn(async move {
+        wait_for_bridge_shutdown_signal().await;
+        shutdown_signal.cancel();
+    });
+    run_netns_bridge_with_shutdown(args, shutdown).await
+}
+
+pub async fn run_netns_bridge_with_shutdown(
+    args: &[String],
+    shutdown: CancellationToken,
+) -> Result<()> {
+    run_netns_bridge_inner(args, shutdown, None).await
+}
+
+async fn run_netns_bridge_inner(
+    args: &[String],
+    shutdown: CancellationToken,
+    proxy_bound_tx: Option<tokio::sync::oneshot::Sender<Option<SocketAddr>>>,
+) -> Result<()> {
+    let cfg = parse_netns_bridge_args(args)?;
+
+    if let Some(parent) = cfg.rpc_unix.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed creating rpc-unix parent {}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    if cfg.rpc_unix.exists() {
+        let _ = std::fs::remove_file(&cfg.rpc_unix);
+    }
+
+    let rpc_listener = UnixListener::bind(&cfg.rpc_unix)
+        .with_context(|| format!("failed binding __netns-bridge {}", cfg.rpc_unix.display()))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg.rpc_unix, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed chmod 0600 on {}", cfg.rpc_unix.display()))?;
+    }
+
+    let proxy_task = if let Some((proxy_listen_addr, proxy_unix_path)) = cfg.proxy {
+        let proxy_listener = TcpListener::bind(proxy_listen_addr)
+            .await
+            .with_context(|| {
+                format!("failed binding __netns-bridge proxy listener on {proxy_listen_addr}")
+            })?;
+        let bound_addr = proxy_listener.local_addr()?;
+        if let Some(tx) = proxy_bound_tx {
+            let _ = tx.send(Some(bound_addr));
+        }
+        let proxy_shutdown = shutdown.clone();
+        Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = proxy_shutdown.cancelled() => break,
+                    accepted = proxy_listener.accept() => {
+                        match accepted {
+                            Ok((mut tcp_stream, _)) => {
+                                let _ = tcp_stream.set_nodelay(true);
+                                let unix_target = proxy_unix_path.clone();
+                                tokio::spawn(async move {
+                                    if let Ok(Ok(mut unix_stream)) = tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        UnixStream::connect(&unix_target),
+                                    )
+                                    .await
+                                    {
+                                        let _ = tokio::io::copy_bidirectional(
+                                            &mut tcp_stream,
+                                            &mut unix_stream,
+                                        )
+                                        .await;
+                                    }
+                                });
+                            }
+                            Err(_) => {
+                                tokio::time::sleep(Duration::from_millis(25)).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        if let Some(tx) = proxy_bound_tx {
+            let _ = tx.send(None);
+        }
+        None
+    };
+
+    let rpc_tcp_target = cfg.rpc_tcp;
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            accepted = rpc_listener.accept() => {
+                match accepted {
+                    Ok((mut unix_stream, _)) => {
+                        tokio::spawn(async move {
+                            if let Ok(Ok(mut tcp_stream)) = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                TcpStream::connect(rpc_tcp_target),
+                            )
+                            .await
+                            {
+                                let _ = tcp_stream.set_nodelay(true);
+                                let _ = tokio::io::copy_bidirectional(
+                                    &mut unix_stream,
+                                    &mut tcp_stream,
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(task) = proxy_task {
+        task.abort();
+        let _ = task.await;
+    }
+    let _ = std::fs::remove_file(&cfg.rpc_unix);
+    Ok(())
+}
+
+async fn wait_for_bridge_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,5 +790,116 @@ mod tests {
             .unwrap();
         assert_eq!(received.reason.as_deref(), Some("tool call timed out"));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn netns_bridge_forwards_rpc_unix_to_tcp_and_proxy_tcp_to_unix() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rpc_sock = dir.path().join("rpc.sock");
+        let proxy_sock = dir.path().join("proxy.sock");
+
+        // 1. Mock guest TSI RPC TCP listener (`hob-hearth --listen tcp://127.0.0.1:<port>`).
+        let guest_rpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let guest_rpc_addr = guest_rpc_listener.local_addr().unwrap();
+        let guest_rpc_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = guest_rpc_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let req: JsonRpcRequest = serde_json::from_str(line.trim()).unwrap();
+                        line.clear();
+                        let id = req.id.unwrap();
+                        let resp = match req.method.as_str() {
+                            "ping" => JsonRpcResponse::ok(id, &PingResult { ok: true }),
+                            "tools/call" => JsonRpcResponse::ok(
+                                id,
+                                &ToolCallResult::ok_text("from-microvm-tsi", None),
+                            ),
+                            other => JsonRpcResponse::err(id, -32601, format!("unknown {other}")),
+                        };
+                        let mut out = serde_json::to_vec(&resp).unwrap();
+                        out.push(b'\n');
+                        w.write_all(&out).await.unwrap();
+                        w.flush().await.unwrap();
+                    }
+                });
+            }
+        });
+
+        // 2. Host `ConnectAllowlistProxy` listening on `proxy.sock`.
+        let proxy_cancel = CancellationToken::new();
+        let allowlist_proxy = Arc::new(ConnectAllowlistProxy::new(vec!["crates.io".to_string()]));
+        let proxy_handle = allowlist_proxy
+            .serve_unix(&proxy_sock, proxy_cancel.clone())
+            .unwrap();
+
+        // 3. Start `__netns-bridge` binding `--proxy-tcp-listen 127.0.0.1:0` atomically.
+        let bridge_cancel = CancellationToken::new();
+        let bridge_cancel_run = bridge_cancel.clone();
+        let (bound_tx, bound_rx) = oneshot::channel();
+        let bridge_args = vec![
+            "--rpc-unix".to_string(),
+            rpc_sock.display().to_string(),
+            "--rpc-tcp".to_string(),
+            guest_rpc_addr.to_string(),
+            "--proxy-tcp-listen".to_string(),
+            "127.0.0.1:0".to_string(),
+            "--proxy-unix".to_string(),
+            proxy_sock.display().to_string(),
+        ];
+        let bridge_task = tokio::spawn(async move {
+            run_netns_bridge_inner(&bridge_args, bridge_cancel_run, Some(bound_tx))
+                .await
+                .unwrap();
+        });
+
+        let proxy_tcp_addr = bound_rx
+            .await
+            .expect("bridge bound notification")
+            .expect("proxy listener addr");
+        let transport = HearthTransport::new(HearthEndpoint::Unix(rpc_sock.clone()));
+        transport.ping(Duration::from_secs(2)).await.unwrap();
+
+        let call_res = transport
+            .call_tool(
+                "shell.exec",
+                "c-tsi",
+                &json!({"command": "uname -r"}),
+                Duration::from_secs(2),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(call_res.combined_text(), "from-microvm-tsi");
+
+        // Verify guest -> TSI `--proxy-tcp-listen` -> host `proxy.sock` rejects unallowed domain with 403!
+        let mut guest_proxy_conn = TcpStream::connect(proxy_tcp_addr).await.unwrap();
+        guest_proxy_conn
+            .write_all(b"CONNECT evil.invalid:443 HTTP/1.1\r\nHost: evil.invalid:443\r\n\r\n")
+            .await
+            .unwrap();
+        guest_proxy_conn.flush().await.unwrap();
+        let mut resp_buf = [0_u8; 256];
+        let n = guest_proxy_conn.read(&mut resp_buf).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 403"),
+            "expected 403 Forbidden across bridge, got: {resp_str}"
+        );
+
+        bridge_cancel.cancel();
+        bridge_task.await.unwrap();
+        assert!(!rpc_sock.exists(), "bridge cleanup must unlink rpc.sock");
+
+        proxy_cancel.cancel();
+        proxy_handle.await.unwrap();
+        guest_rpc_srv.abort();
     }
 }

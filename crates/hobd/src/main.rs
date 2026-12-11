@@ -38,6 +38,15 @@ struct Cli {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("__netns-bridge") {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+        }
+        return hobd::hearth::run_netns_bridge_from_args(&raw_args[2..]).await;
+    }
+
     let cli = Cli::parse();
 
     let env_filter =

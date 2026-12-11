@@ -1,0 +1,746 @@
+use super::{HOST_MCP_PROTOCOL_VERSION, McpTransport};
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use hob_protocol::McpPluginConfig;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    process::Stdio,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    sync::{Mutex as TokioMutex, oneshot},
+    task::JoinHandle,
+};
+use tracing::warn;
+
+const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_millis(300);
+
+/// Computes the crash supervision restart backoff delay (`1s -> 2s -> 5s -> 30s` cap),
+/// honoring an optional fast override duration for unit and integration tests.
+pub fn backoff_delay_for_failure(failure_count: u32, override_delay: Option<Duration>) -> Duration {
+    if failure_count == 0 {
+        return Duration::ZERO;
+    }
+    if let Some(d) = override_delay {
+        return d;
+    }
+    match failure_count {
+        1 => Duration::from_secs(1),
+        2 => Duration::from_secs(2),
+        3 => Duration::from_secs(5),
+        _ => Duration::from_secs(30),
+    }
+}
+
+#[derive(Debug, Default)]
+struct CrashState {
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
+}
+
+impl CrashState {
+    fn record_failure(&mut self, override_delay: Option<Duration>) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let delay = backoff_delay_for_failure(self.consecutive_failures, override_delay);
+        self.next_retry_at = Some(Instant::now() + delay);
+    }
+
+    fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+    }
+}
+
+type InFlightMap = HashMap<u64, oneshot::Sender<Result<Value>>>;
+
+struct StdioSession {
+    plugin_id: String,
+    pgid: Option<i32>,
+    alive: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+    stdin: Arc<TokioMutex<Option<ChildStdin>>>,
+    child: TokioMutex<Child>,
+    in_flight: Arc<StdMutex<InFlightMap>>,
+    stdout_task: TokioMutex<Option<JoinHandle<()>>>,
+    stderr_task: TokioMutex<Option<JoinHandle<()>>>,
+}
+
+impl StdioSession {
+    fn mark_dead_and_fail_pending(
+        plugin_id: &str,
+        alive: &AtomicBool,
+        shutting_down: &AtomicBool,
+        in_flight: &StdMutex<InFlightMap>,
+        crash_tracker: &StdMutex<CrashState>,
+        backoff_override: Option<Duration>,
+        reason: &str,
+    ) {
+        if alive
+            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+            && !shutting_down.load(Ordering::SeqCst)
+        {
+            let mut tracker = crash_tracker.lock().unwrap_or_else(|e| e.into_inner());
+            tracker.record_failure(backoff_override);
+        }
+
+        let pending: Vec<(u64, oneshot::Sender<Result<Value>>)> = {
+            let mut map = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().collect()
+        };
+        for (_id, tx) in pending {
+            let _ = tx.send(Err(anyhow!(
+                "TOOL_EXEC_ERROR: MCP stdio plugin '{plugin_id}' terminated unexpectedly ({reason})"
+            )));
+        }
+    }
+
+    async fn write_json_line(&self, msg: &Value) -> Result<()> {
+        let mut line = serde_json::to_vec(msg).context("failed serializing JSON-RPC message")?;
+        line.push(b'\n');
+
+        let mut guard = self.stdin.lock().await;
+        let stdin = guard.as_mut().ok_or_else(|| {
+            anyhow!(
+                "MCP stdio plugin '{}' stdin pipe is closed",
+                self.plugin_id
+            )
+        })?;
+        stdin.write_all(&line).await.with_context(|| {
+            format!(
+                "failed writing JSON-RPC line to MCP stdio plugin '{}'",
+                self.plugin_id
+            )
+        })?;
+        stdin.flush().await.with_context(|| {
+            format!(
+                "failed flushing stdin for MCP stdio plugin '{}'",
+                self.plugin_id
+            )
+        })?;
+        Ok(())
+    }
+
+    async fn send_request(
+        &self,
+        req_id: u64,
+        method: &str,
+        params: Value,
+        timeout_dur: Duration,
+        crash_tracker: &StdMutex<CrashState>,
+        backoff_override: Option<Duration>,
+    ) -> Result<Value> {
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(req_id, tx);
+        }
+
+        if !self.alive.load(Ordering::SeqCst) {
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&req_id);
+            bail!(
+                "TOOL_EXEC_ERROR: MCP stdio plugin '{}' session is no longer alive",
+                self.plugin_id
+            );
+        }
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        });
+
+        if let Err(err) = self.write_json_line(&req).await {
+            {
+                let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                map.remove(&req_id);
+            }
+            Self::mark_dead_and_fail_pending(
+                &self.plugin_id,
+                &self.alive,
+                &self.shutting_down,
+                &self.in_flight,
+                crash_tracker,
+                backoff_override,
+                "stdin write error",
+            );
+            return Err(err);
+        }
+
+        match tokio::time::timeout(timeout_dur, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_closed)) => bail!(
+                "TOOL_EXEC_ERROR: MCP stdio plugin '{}' closed response channel for '{}'",
+                self.plugin_id,
+                method
+            ),
+            Err(_) => {
+                {
+                    let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                    map.remove(&req_id);
+                }
+                let cancel_notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": {
+                        "requestId": req_id,
+                        "reason": "request timed out"
+                    }
+                });
+                let _ = self.write_json_line(&cancel_notif).await;
+                bail!(
+                    "MCP stdio plugin '{}' timed out after {}ms waiting for '{}'",
+                    self.plugin_id,
+                    timeout_dur.as_millis(),
+                    method
+                )
+            }
+        }
+    }
+
+    async fn terminate(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.alive.store(false, Ordering::SeqCst);
+
+        // Close stdin first so well-behaved stdio servers exit cleanly on EOF.
+        {
+            let mut stdin_guard = self.stdin.lock().await;
+            if let Some(mut stdin) = stdin_guard.take() {
+                let _ = stdin.shutdown().await;
+            }
+        }
+
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid
+            && pgid > 0
+        {
+            // SAFETY: child was spawned with `process_group(0)`, so its PGID equals its PID.
+            unsafe {
+                let _ = libc::kill(-pgid, libc::SIGTERM);
+            }
+        }
+
+        {
+            let mut child = self.child.lock().await;
+            if tokio::time::timeout(SHUTDOWN_GRACE_PERIOD, child.wait())
+                .await
+                .is_err()
+            {
+                #[cfg(unix)]
+                if let Some(pgid) = self.pgid
+                    && pgid > 0
+                {
+                    // SAFETY: force-kill remaining descendants in the plugin's isolated process group.
+                    unsafe {
+                        let _ = libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
+        }
+
+        let pending: Vec<(u64, oneshot::Sender<Result<Value>>)> = {
+            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().collect()
+        };
+        for (_id, tx) in pending {
+            let _ = tx.send(Err(anyhow!(
+                "MCP stdio plugin '{}' shut down",
+                self.plugin_id
+            )));
+        }
+
+        if let Some(handle) = self.stdout_task.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+        }
+        if let Some(handle) = self.stderr_task.lock().await.take() {
+            handle.abort();
+        }
+    }
+}
+
+pub struct StdioMcpTransport {
+    plugin_id: String,
+    cfg: McpPluginConfig,
+    backoff_override: Option<Duration>,
+    next_req_id: AtomicU64,
+    crash_tracker: Arc<StdMutex<CrashState>>,
+    session: TokioMutex<Option<Arc<StdioSession>>>,
+}
+
+impl StdioMcpTransport {
+    pub fn new(plugin_id: impl Into<String>, cfg: McpPluginConfig) -> Result<Self> {
+        let plugin_id = plugin_id.into();
+        let has_cmd = cfg
+            .command
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty());
+        if !has_cmd {
+            bail!(
+                "MCP stdio plugin '{plugin_id}' requires a non-empty 'command'"
+            );
+        }
+        Ok(Self {
+            plugin_id,
+            cfg,
+            backoff_override: None,
+            next_req_id: AtomicU64::new(10),
+            crash_tracker: Arc::new(StdMutex::new(CrashState::default())),
+            session: TokioMutex::new(None),
+        })
+    }
+
+    pub fn with_backoff_override(mut self, delay: Duration) -> Self {
+        self.backoff_override = Some(delay);
+        self
+    }
+
+    pub fn consecutive_failures(&self) -> u32 {
+        self.crash_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .consecutive_failures
+    }
+
+    fn build_scrubbed_environment(&self) -> Result<Vec<(String, String)>> {
+        let mut env_pairs = Vec::new();
+
+        for key in &self.cfg.env_passthrough {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(val) = std::env::var(trimmed) {
+                env_pairs.push((trimmed.to_string(), val));
+            }
+        }
+
+        for (child_key, host_env_key) in &self.cfg.env_from_host {
+            let child_trimmed = child_key.trim();
+            let host_trimmed = host_env_key.trim();
+            if child_trimmed.is_empty() || host_trimmed.is_empty() {
+                bail!(
+                    "MCP stdio plugin '{}' has empty key in env_from_host mapping ('{child_key}' = '{host_env_key}')",
+                    self.plugin_id
+                );
+            }
+            let val = std::env::var(host_trimmed).ok().filter(|v| !v.trim().is_empty());
+            let Some(resolved) = val else {
+                bail!(
+                    "MCP stdio plugin '{}' requires host environment variable '{}' (mapped to '{}'), which is missing or empty",
+                    self.plugin_id,
+                    host_trimmed,
+                    child_trimmed
+                );
+            };
+            env_pairs.push((child_trimmed.to_string(), resolved));
+        }
+
+        Ok(env_pairs)
+    }
+
+    async fn spawn_and_initialize(&self) -> Result<Arc<StdioSession>> {
+        let command_str = self
+            .cfg
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow!(
+                    "MCP stdio plugin '{}' missing non-empty command",
+                    self.plugin_id
+                )
+            })?;
+
+        let scrubbed_env = self.build_scrubbed_environment()?;
+
+        let mut cmd = Command::new(command_str);
+        // Hard Invariant #1: Immediately scrub all ambient host environment variables
+        // (LLM keys, control tokens, SSH sockets, etc.) before re-injecting explicit allowlists.
+        cmd.env_clear();
+        cmd.args(&self.cfg.args);
+        for (k, v) in scrubbed_env {
+            cmd.env(k, v);
+        }
+        cmd.kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let mut tracker = self
+                    .crash_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tracker.record_failure(self.backoff_override);
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed spawning MCP stdio plugin '{}' command '{}'",
+                        self.plugin_id, command_str
+                    )
+                });
+            }
+        };
+
+        let pgid = child.id().and_then(|pid| i32::try_from(pid).ok());
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("failed capturing stdin for MCP plugin '{}'", self.plugin_id))?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            anyhow!(
+                "failed capturing stdout for MCP plugin '{}'",
+                self.plugin_id
+            )
+        })?;
+        let stderr = child.stderr.take().ok_or_else(|| {
+            anyhow!(
+                "failed capturing stderr for MCP plugin '{}'",
+                self.plugin_id
+            )
+        })?;
+
+        let alive = Arc::new(AtomicBool::new(true));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let in_flight: Arc<StdMutex<InFlightMap>> = Arc::new(StdMutex::new(HashMap::new()));
+        let stdin_shared = Arc::new(TokioMutex::new(Some(stdin)));
+
+        let stderr_plugin_id = self.plugin_id.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let trimmed = line.trim_end();
+                if !trimmed.is_empty() {
+                    warn!(plugin = %stderr_plugin_id, "{trimmed}");
+                }
+            }
+        });
+
+        let stdout_task = Self::spawn_stdout_reader(
+            self.plugin_id.clone(),
+            stdout,
+            Arc::clone(&stdin_shared),
+            Arc::clone(&alive),
+            Arc::clone(&shutting_down),
+            Arc::clone(&in_flight),
+            Arc::clone(&self.crash_tracker),
+            self.backoff_override,
+        );
+
+        let session = Arc::new(StdioSession {
+            plugin_id: self.plugin_id.clone(),
+            pgid,
+            alive,
+            shutting_down,
+            stdin: stdin_shared,
+            child: TokioMutex::new(child),
+            in_flight,
+            stdout_task: TokioMutex::new(Some(stdout_task)),
+            stderr_task: TokioMutex::new(Some(stderr_task)),
+        });
+
+        let startup_timeout = Duration::from_millis(self.cfg.startup_timeout_ms);
+        let init_params = json!({
+            "protocolVersion": HOST_MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {
+                "name": "hobd",
+                "version": "0.1.0"
+            }
+        });
+
+        let init_res: Result<()> = async {
+            let _server_caps = session
+                .send_request(
+                    1,
+                    "initialize",
+                    init_params,
+                    startup_timeout,
+                    &self.crash_tracker,
+                    self.backoff_override,
+                )
+                .await
+                .with_context(|| {
+                    format!(
+                        "MCP stdio plugin '{}' failed 'initialize' handshake",
+                        self.plugin_id
+                    )
+                })?;
+
+            let initialized_notif = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            });
+            session
+                .write_json_line(&initialized_notif)
+                .await
+                .with_context(|| {
+                    format!(
+                        "MCP stdio plugin '{}' failed sending 'notifications/initialized'",
+                        self.plugin_id
+                    )
+                })?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = init_res {
+            // Ensure failure count is recorded if not already recorded by stdout EOF.
+            StdioSession::mark_dead_and_fail_pending(
+                &self.plugin_id,
+                &session.alive,
+                &session.shutting_down,
+                &session.in_flight,
+                &self.crash_tracker,
+                self.backoff_override,
+                "initialize handshake failed",
+            );
+            session.terminate().await;
+            return Err(err);
+        }
+
+        Ok(session)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_stdout_reader(
+        plugin_id: String,
+        stdout: ChildStdout,
+        stdin: Arc<TokioMutex<Option<ChildStdin>>>,
+        alive: Arc<AtomicBool>,
+        shutting_down: Arc<AtomicBool>,
+        in_flight: Arc<StdMutex<InFlightMap>>,
+        crash_tracker: Arc<StdMutex<CrashState>>,
+        backoff_override: Option<Duration>,
+    ) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            let exit_reason = loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) => break "stdout EOF",
+                    Ok(_) => {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                            warn!(
+                                plugin = %plugin_id,
+                                "Ignoring non-JSON stdout line from MCP stdio plugin"
+                            );
+                            continue;
+                        };
+                        Self::handle_inbound_message(&plugin_id, &msg, &stdin, &in_flight).await;
+                    }
+                    Err(err) => {
+                        warn!(
+                            plugin = %plugin_id,
+                            error = %err,
+                            "Error reading stdout from MCP stdio plugin"
+                        );
+                        break "stdout read error";
+                    }
+                }
+            };
+
+            StdioSession::mark_dead_and_fail_pending(
+                &plugin_id,
+                &alive,
+                &shutting_down,
+                &in_flight,
+                &crash_tracker,
+                backoff_override,
+                exit_reason,
+            );
+        })
+    }
+
+    async fn handle_inbound_message(
+        plugin_id: &str,
+        msg: &Value,
+        stdin: &TokioMutex<Option<ChildStdin>>,
+        in_flight: &StdMutex<InFlightMap>,
+    ) {
+        // Handle server-initiated requests (e.g. `ping`) so strict MCP servers never block.
+        if let Some(method) = msg.get("method").and_then(Value::as_str) {
+            if let Some(id_val) = msg.get("id")
+                && !id_val.is_null()
+            {
+                let reply = if method == "ping" {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "result": {}
+                    })
+                } else {
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id_val,
+                        "error": {
+                            "code": -32601,
+                            "message": format!("Method '{method}' not supported by hobd host client")
+                        }
+                    })
+                };
+                if let Ok(mut raw) = serde_json::to_vec(&reply) {
+                    raw.push(b'\n');
+                    let mut guard = stdin.lock().await;
+                    if let Some(w) = guard.as_mut() {
+                        let _ = w.write_all(&raw).await;
+                        let _ = w.flush().await;
+                    }
+                }
+            }
+            return;
+        }
+
+        let Some(req_id) = msg.get("id").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        }) else {
+            return;
+        };
+
+        let tx = {
+            let mut map = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&req_id)
+        };
+        let Some(tx) = tx else {
+            return;
+        };
+
+        if let Some(err_obj) = msg.get("error")
+            && !err_obj.is_null()
+        {
+            let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            let message = err_obj
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown JSON-RPC error");
+            let _ = tx.send(Err(anyhow!(
+                "MCP stdio plugin '{plugin_id}' JSON-RPC error ({code}): {message}"
+            )));
+            return;
+        }
+
+        let result = msg.get("result").cloned().unwrap_or(Value::Null);
+        let _ = tx.send(Ok(result));
+    }
+
+    async fn ensure_session(&self) -> Result<Arc<StdioSession>> {
+        let mut guard = self.session.lock().await;
+
+        if let Some(existing) = guard.as_ref() {
+            let mut still_alive = existing.alive.load(Ordering::SeqCst);
+            if still_alive {
+                let no_pending = existing
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if no_pending
+                    && let Ok(Some(_status)) = existing.child.lock().await.try_wait()
+                {
+                    StdioSession::mark_dead_and_fail_pending(
+                        &self.plugin_id,
+                        &existing.alive,
+                        &existing.shutting_down,
+                        &existing.in_flight,
+                        &self.crash_tracker,
+                        self.backoff_override,
+                        "child process exited",
+                    );
+                    still_alive = false;
+                }
+            }
+
+            if still_alive {
+                return Ok(Arc::clone(existing));
+            }
+
+            if let Some(dead) = guard.take() {
+                dead.terminate().await;
+            }
+        }
+
+        let wait_until = {
+            let tracker = self
+                .crash_tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            tracker.next_retry_at
+        };
+        if let Some(deadline) = wait_until {
+            let now = Instant::now();
+            if deadline > now {
+                let remaining = deadline - now;
+                let call_timeout = Duration::from_millis(self.cfg.call_timeout_ms);
+                if remaining > call_timeout {
+                    bail!(
+                        "MCP stdio plugin '{}' is in crash backoff for {:?} (exceeds call_timeout_ms={}ms)",
+                        self.plugin_id,
+                        remaining,
+                        self.cfg.call_timeout_ms
+                    );
+                }
+                tokio::time::sleep(remaining).await;
+            }
+        }
+
+        let session = self.spawn_and_initialize().await?;
+        *guard = Some(Arc::clone(&session));
+        Ok(session)
+    }
+}
+
+#[async_trait]
+impl McpTransport for StdioMcpTransport {
+    async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        let session = self.ensure_session().await?;
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let timeout_dur = Duration::from_millis(self.cfg.call_timeout_ms);
+        let res = session
+            .send_request(
+                req_id,
+                method,
+                params,
+                timeout_dur,
+                &self.crash_tracker,
+                self.backoff_override,
+            )
+            .await?;
+
+        self.crash_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
+
+        Ok(res)
+    }
+
+    async fn shutdown(&self) -> Result<()> {
+        let active = self.session.lock().await.take();
+        if let Some(session) = active {
+            session.terminate().await;
+        }
+        Ok(())
+    }
+}

@@ -1,9 +1,12 @@
 use axum::{Json, Router, routing::get};
 use hob::{DoctorReport, InitReport, run_from_args};
-use hob_protocol::{HealthResponse, HobConfig};
-use std::fs;
+use hob_protocol::{HealthResponse, HearthKind, HobConfig};
+use std::{fs, path::PathBuf};
 use tempfile::TempDir;
-use tokio::net::{TcpListener, UnixListener};
+use tokio::{
+    net::{TcpListener, UnixListener},
+    process::Command,
+};
 
 async fn mock_health() -> Json<HealthResponse> {
     Json(HealthResponse {
@@ -297,4 +300,317 @@ autonomous = ["fs.*", "search.*", "shell.*"]
 
     daemon_task.abort();
     provider_task.abort();
+}
+
+#[test]
+fn example_hobd_toml_parses_cleanly_for_default_and_native_hearth() {
+    let example_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/hobd.example.toml");
+    let cfg = HobConfig::load_from_path(&example_path)
+        .expect("config/hobd.example.toml must parse and validate cleanly");
+    assert_eq!(cfg.agents.len(), 1);
+    assert_eq!(cfg.agents[0].hearth.kind, HearthKind::Podman);
+
+    let raw = fs::read_to_string(&example_path).unwrap();
+    assert!(raw.contains("[mcp_plugins.linear]"));
+    assert!(raw.contains("[mcp_plugins.jira]"));
+    assert!(raw.contains("[[agents.mcp]]"));
+    assert!(raw.contains("\"mcp.linear.*\""));
+
+    let native_raw = raw.replace("kind = \"podman\"", "kind = \"native\"");
+    let native_cfg =
+        HobConfig::from_toml_str(&native_raw).expect("native hearth variant must validate");
+    assert_eq!(native_cfg.agents[0].hearth.kind, HearthKind::Native);
+}
+
+fn write_executable_script(path: &std::path::Path, body: &str) {
+    fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn hob_doctor_supports_native_sandbox_downgrades_podman_and_checks_mcp_plugins() {
+    let tmp = TempDir::new().unwrap();
+
+    // Start mock Unix-socket `hobd` health server.
+    let sock_path = tmp.path().join("control.sock");
+    let unix_listener = UnixListener::bind(&sock_path).unwrap();
+    let app = Router::new().route("/v1/health", get(mock_health));
+    let daemon_task = tokio::spawn(async move {
+        axum::serve(unix_listener, app).await.unwrap();
+    });
+
+    // Start local TCP listeners for the LLM provider and HTTP MCP plugin.
+    let provider_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider_port = provider_listener.local_addr().unwrap().port();
+    let provider_task = tokio::spawn(async move {
+        loop {
+            let _ = provider_listener.accept().await;
+        }
+    });
+
+    let mcp_http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mcp_http_port = mcp_http_listener.local_addr().unwrap().port();
+    let mcp_http_task = tokio::spawn(async move {
+        loop {
+            let _ = mcp_http_listener.accept().await;
+        }
+    });
+
+    // Prepare an isolated PATH directory WITHOUT `podman`, containing `git`, `rg`, `bwrap`,
+    // and a stdio MCP server binary (`fake-linear-mcp`), plus a separate `hob-hearth` binary.
+    let bin_with_bwrap = tmp.path().join("bin-with-bwrap");
+    fs::create_dir_all(&bin_with_bwrap).unwrap();
+    write_executable_script(
+        &bin_with_bwrap.join("git"),
+        "#!/bin/sh\necho 'git version 2.49.0'\n",
+    );
+    write_executable_script(
+        &bin_with_bwrap.join("rg"),
+        "#!/bin/sh\necho 'ripgrep 14.1.1'\n",
+    );
+    write_executable_script(
+        &bin_with_bwrap.join("bwrap"),
+        "#!/bin/sh\necho 'bubblewrap 0.13.1'\n",
+    );
+    write_executable_script(
+        &bin_with_bwrap.join("fake-linear-mcp"),
+        "#!/bin/sh\nexit 0\n",
+    );
+
+    let fake_hearth_bin = tmp.path().join("hob-hearth-custom");
+    write_executable_script(&fake_hearth_bin, "#!/bin/sh\nexit 0\n");
+
+    let abs_forgejo_mcp = tmp.path().join("forgejo-mcp");
+    write_executable_script(&abs_forgejo_mcp, "#!/bin/sh\nexit 0\n");
+
+    let prompt_path = tmp.path().join("core-maintainer.md");
+    fs::write(&prompt_path, "# Native + MCP Maintainer Prompt\n").unwrap();
+
+    let cfg_path = tmp.path().join("hobd-native-mcp.toml");
+    let cfg_toml = format!(
+        r#"[daemon]
+state_db = "{dir}/state.db"
+mirror_dir = "{dir}/mirrors"
+worktree_dir = "{dir}/worktrees"
+socket_dir = "{dir}"
+control_unix_socket = "{sock}"
+
+[providers.local_vllm]
+protocol = "openai_chat"
+base_url = "http://127.0.0.1:{prov_port}/v1"
+api_key_env = ""
+max_concurrency = 2
+
+[models.local_primary]
+provider = "local_vllm"
+model = "Qwen3-30B-A3B"
+max_context_tokens = 32768
+max_output_tokens = 4096
+
+[mcp_plugins.linear]
+transport = "stdio"
+command = "fake-linear-mcp"
+args = ["--stdio"]
+env_passthrough = ["PATH"]
+[mcp_plugins.linear.env_from_host]
+LINEAR_API_KEY = "HOB_TEST_LINEAR_API_KEY"
+
+[mcp_plugins.forgejo]
+transport = "stdio"
+command = "{forgejo_cmd}"
+env_passthrough = ["PATH"]
+[mcp_plugins.forgejo.env_from_host]
+FORGEJO_TOKEN = "HOB_TEST_FORGEJO_TOKEN"
+
+[mcp_plugins.jira]
+transport = "http"
+url = "http://127.0.0.1:{mcp_port}/mcp"
+bearer_token_env = "HOB_TEST_JIRA_TOKEN"
+
+[[agents]]
+id = "core-maintainer"
+system_prompt_file = "{prompt}"
+gate_model = "local_primary"
+worker_model = "local_primary"
+
+[agents.hearth]
+kind = "native"
+network_mode = "none"
+
+[[agents.mcp]]
+plugin = "linear"
+readonly_tools = ["get_*", "list_*"]
+expose_tools = ["get_*", "list_*", "update_issue"]
+trust_readonly_annotations = false
+
+[[agents.mcp]]
+plugin = "jira"
+readonly_tools = ["search_*"]
+
+[agents.policy]
+autonomous = ["fs.*", "search.*", "shell.*", "mcp.linear.get_*", "mcp.jira.search_*"]
+require_approval = ["mcp.linear.update_issue"]
+deny = ["mcp.linear.delete_*"]
+"#,
+        dir = tmp.path().display(),
+        sock = sock_path.display(),
+        prov_port = provider_port,
+        forgejo_cmd = abs_forgejo_mcp.display(),
+        mcp_port = mcp_http_port,
+        prompt = prompt_path.display(),
+    );
+    fs::write(&cfg_path, cfg_toml).unwrap();
+
+    let hob_bin = env!("CARGO_BIN_EXE_hob");
+
+    // 1. All native sandbox & MCP plugin dependencies satisfied (even with `podman` absent!).
+    let healthy_out = Command::new(hob_bin)
+        .args([
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--json",
+            "doctor",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("PATH", &bin_with_bwrap)
+        .env("HOB_HEARTH_BIN", &fake_hearth_bin)
+        .env("HOB_TEST_LINEAR_API_KEY", "lin_test_token")
+        .env("HOB_TEST_FORGEJO_TOKEN", "fg_test_token")
+        .env("HOB_TEST_JIRA_TOKEN", "jira_test_token")
+        .output()
+        .await
+        .unwrap();
+
+    assert!(
+        healthy_out.status.success(),
+        "expected exit 0, stderr={}, stdout={}",
+        String::from_utf8_lossy(&healthy_out.stderr),
+        String::from_utf8_lossy(&healthy_out.stdout),
+    );
+    let report: DoctorReport = serde_json::from_slice(&healthy_out.stdout).unwrap();
+    assert!(report.ok, "expected ok=true, got {report:?}");
+
+    let get_check = |name: &str| {
+        report
+            .checks
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("missing check '{name}' in {report:?}"))
+    };
+
+    let native_chk = get_check("native_sandbox");
+    assert_eq!(native_chk.status, "ok", "got {native_chk:?}");
+    assert!(native_chk.detail.contains("hob-hearth="));
+
+    // Missing `podman` and container image are downgraded to `warn` when all agents use `native`.
+    let podman_chk = get_check("podman");
+    assert_eq!(podman_chk.status, "warn", "got {podman_chk:?}");
+    assert!(
+        podman_chk
+            .detail
+            .contains("optional: all configured agents use hearth.kind = \"native\""),
+        "got {podman_chk:?}"
+    );
+
+    let img_chk = get_check("hearth_image");
+    assert_eq!(img_chk.status, "warn", "got {img_chk:?}");
+    assert!(
+        img_chk
+            .detail
+            .contains("optional: all configured agents use hearth.kind = \"native\""),
+        "got {img_chk:?}"
+    );
+
+    let mcp_chk = get_check("mcp_plugins");
+    assert_eq!(mcp_chk.status, "ok", "got {mcp_chk:?}");
+    assert!(mcp_chk.detail.contains("linear (stdio)"));
+    assert!(mcp_chk.detail.contains("forgejo (stdio)"));
+    assert!(mcp_chk.detail.contains("jira (http)"));
+    assert!(mcp_chk.detail.contains("reachable"));
+
+    // 2. Missing MCP plugin env vars -> `mcp_plugins` downgrades to `warn` (without failing overall doctor).
+    let warn_out = Command::new(hob_bin)
+        .args([
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--json",
+            "doctor",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .env("PATH", &bin_with_bwrap)
+        .env("HOB_HEARTH_BIN", &fake_hearth_bin)
+        .env_remove("HOB_TEST_LINEAR_API_KEY")
+        .env_remove("HOB_TEST_JIRA_TOKEN")
+        .env("HOB_TEST_FORGEJO_TOKEN", "fg_test_token")
+        .output()
+        .await
+        .unwrap();
+
+    assert!(warn_out.status.success());
+    let warn_report: DoctorReport = serde_json::from_slice(&warn_out.stdout).unwrap();
+    assert!(warn_report.ok);
+    let warn_mcp = warn_report
+        .checks
+        .iter()
+        .find(|c| c.name == "mcp_plugins")
+        .unwrap();
+    assert_eq!(warn_mcp.status, "warn", "got {warn_mcp:?}");
+    assert!(warn_mcp.detail.contains("HOB_TEST_LINEAR_API_KEY missing"));
+    assert!(warn_mcp.detail.contains("HOB_TEST_JIRA_TOKEN missing"));
+
+    // 3. On Linux, when an agent uses `hearth.kind = "native"` and `bwrap` is missing, `native_sandbox` fails.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let bin_without_bwrap = tmp.path().join("bin-without-bwrap");
+        fs::create_dir_all(&bin_without_bwrap).unwrap();
+        write_executable_script(
+            &bin_without_bwrap.join("git"),
+            "#!/bin/sh\necho 'git version 2.49.0'\n",
+        );
+        write_executable_script(
+            &bin_without_bwrap.join("rg"),
+            "#!/bin/sh\necho 'ripgrep 14.1.1'\n",
+        );
+
+        let fail_out = Command::new(hob_bin)
+            .args([
+                "--socket",
+                sock_path.to_str().unwrap(),
+                "--json",
+                "doctor",
+                "--config",
+                cfg_path.to_str().unwrap(),
+            ])
+            .env("PATH", &bin_without_bwrap)
+            .env("HOB_HEARTH_BIN", &fake_hearth_bin)
+            .output()
+            .await
+            .unwrap();
+
+        assert!(
+            !fail_out.status.success(),
+            "doctor must exit non-zero when required bwrap is missing"
+        );
+        let fail_report: DoctorReport = serde_json::from_slice(&fail_out.stdout).unwrap();
+        assert!(!fail_report.ok);
+        let fail_native = fail_report
+            .checks
+            .iter()
+            .find(|c| c.name == "native_sandbox")
+            .unwrap();
+        assert_eq!(fail_native.status, "fail", "got {fail_native:?}");
+    }
+
+    daemon_task.abort();
+    provider_task.abort();
+    mcp_http_task.abort();
 }

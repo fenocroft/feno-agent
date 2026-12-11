@@ -15,6 +15,8 @@ pub struct HobConfig {
     #[serde(default)]
     pub models: BTreeMap<String, ModelProfileConfig>,
     #[serde(default)]
+    pub mcp_plugins: BTreeMap<String, McpPluginConfig>,
+    #[serde(default)]
     pub agents: Vec<AgentConfig>,
 }
 
@@ -113,6 +115,8 @@ pub struct AgentConfig {
     pub hearth: HearthConfig,
     #[serde(default)]
     pub repos: Vec<RepoConfig>,
+    #[serde(default)]
+    pub mcp: Vec<AgentMcpAttachment>,
     pub policy: PolicyConfig,
 }
 
@@ -143,6 +147,8 @@ fn default_lease_ms() -> i64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HearthKind {
+    /// Zero-image OS-native process sandbox (`bubblewrap` on Linux; Seatbelt `sandbox-exec` seam on macOS).
+    Native,
     Podman,
     Microvm,
     Kvm,
@@ -151,6 +157,7 @@ pub enum HearthKind {
 impl HearthKind {
     pub fn as_str(&self) -> &'static str {
         match self {
+            Self::Native => "native",
             Self::Podman => "podman",
             Self::Microvm => "microvm",
             Self::Kvm => "kvm",
@@ -159,6 +166,7 @@ impl HearthKind {
 
     pub fn default_oci_runtime(&self) -> Option<&'static str> {
         match self {
+            Self::Native => None,
             Self::Podman => Some("crun"),
             Self::Microvm => Some("krun"),
             Self::Kvm => None,
@@ -180,6 +188,9 @@ pub struct HearthConfig {
     pub kind: HearthKind,
     #[serde(default)]
     pub oci_runtime: Option<String>,
+    /// Container image for `podman` / `microvm` hearths; optional custom `hob-hearth` binary path
+    /// override when `kind = "native"` (defaults to auto-discovering `hob-hearth`).
+    #[serde(default)]
     pub image: String,
     #[serde(default = "default_cpus")]
     pub cpus: u32,
@@ -268,6 +279,67 @@ pub struct PolicyConfig {
 
 fn default_approval_ttl_ms() -> i64 {
     86_400_000
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPluginTransportKind {
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpPluginConfig {
+    pub transport: McpPluginTransportKind,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
+    #[serde(default)]
+    pub env_from_host: BTreeMap<String, String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+    #[serde(default = "default_mcp_startup_timeout_ms")]
+    pub startup_timeout_ms: u64,
+    #[serde(default = "default_mcp_call_timeout_ms")]
+    pub call_timeout_ms: u64,
+    #[serde(default = "default_mcp_schema_cache_ttl_sec")]
+    pub schema_cache_ttl_sec: u64,
+    #[serde(default = "default_mcp_max_output_bytes")]
+    pub max_output_bytes: usize,
+}
+
+fn default_mcp_startup_timeout_ms() -> u64 {
+    15_000
+}
+
+fn default_mcp_call_timeout_ms() -> u64 {
+    30_000
+}
+
+fn default_mcp_schema_cache_ttl_sec() -> u64 {
+    3_600
+}
+
+fn default_mcp_max_output_bytes() -> usize {
+    16_384
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMcpAttachment {
+    pub plugin: String,
+    #[serde(default)]
+    pub readonly_tools: Vec<String>,
+    #[serde(default)]
+    pub expose_tools: Vec<String>,
+    #[serde(default)]
+    pub trust_readonly_annotations: bool,
 }
 
 /// Expands leading `~/` and `$XDG_RUNTIME_DIR` / `$HOME` tokens in config paths.
@@ -393,6 +465,53 @@ impl HobConfig {
             }
         }
 
+        for (plugin_id, plugin) in &self.mcp_plugins {
+            let trimmed = plugin_id.trim();
+            if trimmed.is_empty()
+                || trimmed != plugin_id
+                || plugin_id.contains("__")
+                || !plugin_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                bail!(
+                    "mcp_plugins id '{plugin_id}' must match [a-zA-Z0-9_-]+ and must not contain '__'"
+                );
+            }
+            if plugin.startup_timeout_ms == 0 || plugin.call_timeout_ms == 0 {
+                bail!("mcp_plugins '{plugin_id}' timeouts must be > 0");
+            }
+            if plugin.max_output_bytes < 256 {
+                bail!("mcp_plugins '{plugin_id}' max_output_bytes must be >= 256");
+            }
+            match plugin.transport {
+                McpPluginTransportKind::Stdio => {
+                    if !plugin
+                        .command
+                        .as_deref()
+                        .is_some_and(|c| !c.trim().is_empty())
+                    {
+                        bail!(
+                            "mcp_plugins '{plugin_id}' transport = 'stdio' requires a non-empty 'command'"
+                        );
+                    }
+                }
+                McpPluginTransportKind::Http => {
+                    let Some(url) = plugin.url.as_deref().map(str::trim).filter(|u| !u.is_empty())
+                    else {
+                        bail!(
+                            "mcp_plugins '{plugin_id}' transport = 'http' requires a non-empty 'url'"
+                        );
+                    };
+                    if !url.starts_with("http://") && !url.starts_with("https://") {
+                        bail!(
+                            "mcp_plugins '{plugin_id}' url '{url}' must start with http:// or https://"
+                        );
+                    }
+                }
+            }
+        }
+
         let mut seen_agents = HashSet::new();
         for agent in &self.agents {
             if agent.id.trim().is_empty() {
@@ -432,11 +551,13 @@ impl HobConfig {
 
             if agent.hearth.kind == HearthKind::Kvm {
                 bail!(
-                    "agent '{}' uses hearth.kind = 'kvm': standalone full-system kvm backend is reserved for v2; use 'microvm' (libkrun) or 'podman'",
+                    "agent '{}' uses hearth.kind = 'kvm': standalone full-system kvm backend is reserved for v2; use 'native', 'microvm' (libkrun), or 'podman'",
                     agent.id
                 );
             }
-            if agent.hearth.image.trim().is_empty() {
+            if matches!(agent.hearth.kind, HearthKind::Podman | HearthKind::Microvm)
+                && agent.hearth.image.trim().is_empty()
+            {
                 bail!("agent '{}' hearth.image cannot be empty", agent.id);
             }
             if agent.hearth.cpus == 0 || agent.hearth.memory_mb == 0 {
@@ -484,6 +605,24 @@ impl HobConfig {
                         agent.id, repo.id
                     )
                 })?;
+            }
+
+            let mut seen_mcp = HashSet::new();
+            for att in &agent.mcp {
+                if !self.mcp_plugins.contains_key(&att.plugin) {
+                    bail!(
+                        "agent '{}' attaches unknown mcp plugin '{}'",
+                        agent.id,
+                        att.plugin
+                    );
+                }
+                if !seen_mcp.insert(&att.plugin) {
+                    bail!(
+                        "agent '{}' attaches duplicate mcp plugin '{}'",
+                        agent.id,
+                        att.plugin
+                    );
+                }
             }
         }
 

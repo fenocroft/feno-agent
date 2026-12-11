@@ -361,6 +361,7 @@ async fn pending_approval_populates_real_git_diff_preview_in_rest_and_sse_and_up
             scm_api_base_url: None,
             webhook_secret_env: None,
         }],
+        mcp: vec![],
         policy: PolicyConfig {
             autonomous: vec!["fs.*".into()],
             require_approval: vec!["git.remote.push_branch".into()],
@@ -627,6 +628,7 @@ async fn orchestrator_broadcasts_live_model_deltas_over_sse_prior_to_step_commit
             allowed_domains: vec![],
         },
         repos: vec![],
+        mcp: vec![],
         policy: PolicyConfig {
             autonomous: vec!["*".into()],
             require_approval: vec![],
@@ -1053,6 +1055,7 @@ async fn signed_webhooks_verify_hmac_and_gitlab_tokens_dedupe_deliveries_and_byp
                 webhook_secret_env: Some(gitlab_wh_env.into()),
             },
         ],
+        mcp: vec![],
         policy: PolicyConfig {
             autonomous: vec!["*".into()],
             require_approval: vec![],

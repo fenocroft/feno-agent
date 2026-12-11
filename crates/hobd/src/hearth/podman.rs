@@ -2,6 +2,10 @@ use crate::{
     HearthManager,
     hearth::{
         HearthEndpoint, HearthTransport,
+        native::{
+            NativePlatformKind, NativeRunSpec, build_native_run_spec, resolve_hob_hearth_binary,
+            spawn_native_sandbox, stop_native_child, verify_native_preflight,
+        },
         proxy::{
             ConnectAllowlistProxy, DEFAULT_VSOCK_PROXY_PORT, DEFAULT_VSOCK_RPC_PORT, DnsResolver,
             MICROVM_GUEST_PROXY_PORT, MICROVM_GUEST_RPC_PORT, NetworkPlan, ProxyEndpointSpec,
@@ -354,6 +358,7 @@ struct PrimaryHearthInstance {
     transport: Arc<HearthTransport>,
     ipc_dir: Option<PathBuf>,
     netns_bridge: Option<Child>,
+    native_child: Option<Child>,
     spawned_container: bool,
 }
 
@@ -362,6 +367,7 @@ struct EphemeralWorkerInstance {
     transport: Arc<HearthTransport>,
     ipc_dir: Option<PathBuf>,
     netns_bridge: Mutex<Option<Child>>,
+    native_child: Mutex<Option<Child>>,
     spawned_container: bool,
     _permit: OwnedSemaphorePermit,
 }
@@ -386,13 +392,15 @@ struct AgentHearthSlot {
 }
 
 /// Manages persistent primary hearths (`Mutating`) and ephemeral read-only worker hearths (`Readonly`)
-/// across rootless Podman (`crun`) containers and `libkrun` (`krun`) KVM MicroVMs.
+/// across zero-image OS-native sandboxes (`bwrap` / Seatbelt), rootless Podman (`crun`) containers,
+/// and `libkrun` (`krun`) KVM MicroVMs.
 pub struct PodmanHearthManager {
     workspace_root: PathBuf,
     socket_dir: PathBuf,
     agents: HashMap<String, Arc<AgentHearthSlot>>,
     runner: Arc<dyn CommandRunner>,
     dns_resolver: Arc<dyn DnsResolver>,
+    native_platform: Option<NativePlatformKind>,
     microvm_ipc_mode: MicrovmIpcMode,
     preflight_cfg: MicrovmPreflightConfig,
     skip_preflight: bool,
@@ -453,6 +461,7 @@ impl PodmanHearthManager {
             agents,
             runner: Arc::new(SystemCommandRunner),
             dns_resolver: Arc::new(SystemDnsResolver),
+            native_platform: None,
             microvm_ipc_mode: default_ipc,
             preflight_cfg: MicrovmPreflightConfig::default(),
             skip_preflight: false,
@@ -472,6 +481,11 @@ impl PodmanHearthManager {
 
     pub fn with_dns_resolver(mut self, resolver: Arc<dyn DnsResolver>) -> Self {
         self.dns_resolver = resolver;
+        self
+    }
+
+    pub fn with_native_platform(mut self, platform: NativePlatformKind) -> Self {
+        self.native_platform = Some(platform);
         self
     }
 
@@ -570,12 +584,99 @@ impl PodmanHearthManager {
         )
     }
 
+    /// Builds the complete OS-native (`bwrap` / Seatbelt) sandbox specification for an agent's
+    /// persistent `Mutating` primary hearth (`hearth.kind = "native"`).
+    pub fn build_primary_native_run_spec(&self, agent_id: &str) -> Result<NativeRunSpec> {
+        let slot = self.agent_slot(agent_id)?;
+        let proxy_ep = self.default_proxy_spec_for(&slot);
+        self.build_primary_native_run_spec_with_proxy(&slot, proxy_ep.as_ref())
+    }
+
+    /// Builds the complete OS-native (`bwrap` / Seatbelt) sandbox specification for an agent's
+    /// ephemeral `Readonly` worker hearth (`hearth.kind = "native"`).
+    pub fn build_ephemeral_native_run_spec(
+        &self,
+        agent_id: &str,
+        run_id: &str,
+        readonly_worktree: &Path,
+    ) -> Result<NativeRunSpec> {
+        let slot = self.agent_slot(agent_id)?;
+        let proxy_ep = self.default_proxy_spec_for(&slot);
+        self.build_ephemeral_native_run_spec_with_proxy(
+            &slot,
+            run_id,
+            readonly_worktree,
+            proxy_ep.as_ref(),
+        )
+    }
+
+    fn effective_native_platform(&self) -> Result<NativePlatformKind> {
+        match self.native_platform {
+            Some(p) => Ok(p),
+            None => NativePlatformKind::current_host(),
+        }
+    }
+
+    fn build_primary_native_run_spec_with_proxy(
+        &self,
+        slot: &AgentHearthSlot,
+        proxy_endpoint: Option<&ProxyEndpointSpec>,
+    ) -> Result<NativeRunSpec> {
+        let platform = self.effective_native_platform()?;
+        let hob_hearth_bin = resolve_hob_hearth_binary(&slot.config)?;
+        let safe_agent = sanitize_identifier(&slot.agent_id);
+        let instance_name = format!("hob-{safe_agent}-primary");
+        let workspace_dir = self.primary_workspace_dir(&slot.agent_id);
+        let cache_dir = self.agent_cache_dir(&slot.agent_id);
+        let ipc_dir = self.primary_ipc_dir(&slot.agent_id);
+
+        build_native_run_spec(
+            platform,
+            instance_name,
+            &slot.config,
+            RunMode::Mutating,
+            &hob_hearth_bin,
+            &workspace_dir,
+            &cache_dir,
+            &ipc_dir,
+            proxy_endpoint,
+        )
+    }
+
+    fn build_ephemeral_native_run_spec_with_proxy(
+        &self,
+        slot: &AgentHearthSlot,
+        run_id: &str,
+        readonly_worktree: &Path,
+        proxy_endpoint: Option<&ProxyEndpointSpec>,
+    ) -> Result<NativeRunSpec> {
+        let platform = self.effective_native_platform()?;
+        let hob_hearth_bin = resolve_hob_hearth_binary(&slot.config)?;
+        let safe_agent = sanitize_identifier(&slot.agent_id);
+        let safe_run = sanitize_identifier(run_id);
+        let instance_name = format!("hob-{safe_agent}-ro-{safe_run}");
+        let cache_dir = self.agent_cache_dir(&slot.agent_id);
+        let ipc_dir = self.ephemeral_ipc_dir(&slot.agent_id, run_id);
+
+        build_native_run_spec(
+            platform,
+            instance_name,
+            &slot.config,
+            RunMode::Readonly,
+            &hob_hearth_bin,
+            readonly_worktree,
+            &cache_dir,
+            &ipc_dir,
+            proxy_endpoint,
+        )
+    }
+
     fn default_proxy_spec_for(&self, slot: &AgentHearthSlot) -> Option<ProxyEndpointSpec> {
         if slot.config.network_mode != NetworkMode::Allowlist {
             return None;
         }
         match slot.config.kind {
-            HearthKind::Podman => Some(ProxyEndpointSpec::Unix {
+            HearthKind::Podman | HearthKind::Native => Some(ProxyEndpointSpec::Unix {
                 host_path: self.agent_proxy_socket_path(&slot.agent_id),
             }),
             HearthKind::Microvm => match self.microvm_ipc_mode {
@@ -603,6 +704,7 @@ impl PodmanHearthManager {
                 MicrovmIpcMode::Vsock { .. } => false,
             },
             HearthKind::Kvm => false,
+            HearthKind::Native => true,
         }
     }
 
@@ -697,6 +799,7 @@ impl PodmanHearthManager {
                 },
             },
             HearthKind::Kvm => unreachable!("validated at construction"),
+            HearthKind::Native => unreachable!("handled by native hearth driver"),
         }
     }
 
@@ -832,7 +935,7 @@ impl PodmanHearthManager {
         let cancel = CancellationToken::new();
 
         let (guest_endpoint, handle) = match slot.config.kind {
-            HearthKind::Podman => {
+            HearthKind::Podman | HearthKind::Native => {
                 let sock_path = self.agent_proxy_socket_path(&slot.agent_id);
                 let h = proxy.serve_unix(&sock_path, cancel.clone())?;
                 (
@@ -877,12 +980,51 @@ impl PodmanHearthManager {
         Ok(Some(guest_endpoint))
     }
 
-    fn check_runtime_preflight(&self, config: &HearthConfig) -> Result<()> {
-        if self.skip_preflight || config.kind != HearthKind::Microvm {
+    async fn check_runtime_preflight(&self, config: &HearthConfig) -> Result<()> {
+        if self.skip_preflight {
             return Ok(());
         }
-        let runtime = config.effective_oci_runtime().unwrap_or("krun");
-        verify_microvm_preflight(runtime, &self.preflight_cfg)
+        match config.kind {
+            HearthKind::Podman => Ok(()),
+            HearthKind::Microvm => {
+                let runtime = config.effective_oci_runtime().unwrap_or("krun");
+                verify_microvm_preflight(runtime, &self.preflight_cfg)
+            }
+            HearthKind::Native => {
+                let platform = self.effective_native_platform()?;
+                verify_native_preflight(
+                    platform,
+                    config.network_mode,
+                    self.runner.as_ref(),
+                    self.cmd_timeout,
+                )
+                .await
+            }
+            HearthKind::Kvm => bail!("HearthKind::Kvm is reserved for v2"),
+        }
+    }
+
+    async fn spawn_native_and_wait_ready(
+        &self,
+        spec: &NativeRunSpec,
+    ) -> Result<(Arc<HearthTransport>, Child)> {
+        let child = spawn_native_sandbox(spec)?;
+        let transport = Arc::new(HearthTransport::new(spec.rpc_endpoint.clone()));
+        let mut child_opt = Some(child);
+        if let Err(err) = self
+            .wait_until_ping_ready(&transport, &mut child_opt, "native sandbox")
+            .await
+        {
+            if let Some(mut c) = child_opt {
+                stop_native_child(&mut c).await;
+            }
+            return Err(err.context(format!(
+                "native hearth '{}' failed readiness check",
+                spec.instance_name
+            )));
+        }
+        let child = child_opt.expect("native sandbox child present after readiness check");
+        Ok((transport, child))
     }
 
     async fn spawn_and_wait_ready(
@@ -932,7 +1074,7 @@ impl PodmanHearthManager {
 
         let transport = Arc::new(HearthTransport::new(spec.rpc_endpoint.clone()));
         if let Err(err) = self
-            .wait_until_ping_ready(&transport, &mut bridge_child)
+            .wait_until_ping_ready(&transport, &mut bridge_child, "__netns-bridge")
             .await
         {
             if let Some(mut child) = bridge_child {
@@ -1096,13 +1238,14 @@ impl PodmanHearthManager {
     async fn wait_until_ping_ready(
         &self,
         transport: &HearthTransport,
-        bridge_child: &mut Option<Child>,
+        watched_child: &mut Option<Child>,
+        child_label: &str,
     ) -> Result<()> {
         let deadline = Instant::now() + self.startup_timeout;
         let mut last_err = None;
 
         while Instant::now() < deadline {
-            if let Some(child) = bridge_child.as_mut()
+            if let Some(child) = watched_child.as_mut()
                 && let Ok(Some(status)) = child.try_wait()
             {
                 let mut stderr_buf = String::new();
@@ -1110,7 +1253,7 @@ impl PodmanHearthManager {
                     let _ = pipe.read_to_string(&mut stderr_buf).await;
                 }
                 bail!(
-                    "__netns-bridge exited prematurely ({status}): {}",
+                    "{child_label} exited prematurely ({status}): {}",
                     stderr_buf.trim()
                 );
             }
@@ -1165,7 +1308,12 @@ impl PodmanHearthManager {
                 .netns_bridge
                 .as_mut()
                 .is_none_or(|c| matches!(c.try_wait(), Ok(None)));
+            let native_alive = existing
+                .native_child
+                .as_mut()
+                .is_none_or(|c| matches!(c.try_wait(), Ok(None)));
             if bridge_alive
+                && native_alive
                 && existing
                     .transport
                     .ping(Duration::from_secs(2).min(self.startup_timeout))
@@ -1176,7 +1324,10 @@ impl PodmanHearthManager {
                 *inst_guard = Some(existing);
                 return Ok(transport);
             }
-            // Existing primary container or bridge became unhealthy; tear down and respawn cleanly.
+            // Existing primary sandbox/container or bridge became unhealthy; tear down and respawn cleanly.
+            if let Some(mut native) = existing.native_child.take() {
+                stop_native_child(&mut native).await;
+            }
             if let Some(mut bridge) = existing.netns_bridge.take() {
                 stop_bridge_child(&mut bridge).await;
             }
@@ -1201,13 +1352,14 @@ impl PodmanHearthManager {
                 transport: Arc::clone(&transport),
                 ipc_dir: None,
                 netns_bridge: None,
+                native_child: None,
                 spawned_container: false,
             });
             self.active_primary.fetch_add(1, Ordering::AcqRel);
             return Ok(transport);
         }
 
-        self.check_runtime_preflight(&slot.config)?;
+        self.check_runtime_preflight(&slot.config).await?;
 
         let workspace_dir = self.primary_workspace_dir(&slot.agent_id);
         let cache_dir = self.agent_cache_dir(&slot.agent_id);
@@ -1227,6 +1379,23 @@ impl PodmanHearthManager {
         };
 
         let proxy_ep = self.ensure_allowlist_proxy(slot).await?;
+
+        if slot.config.kind == HearthKind::Native {
+            let native_spec =
+                self.build_primary_native_run_spec_with_proxy(slot, proxy_ep.as_ref())?;
+            let (transport, native_child) = self.spawn_native_and_wait_ready(&native_spec).await?;
+            *inst_guard = Some(PrimaryHearthInstance {
+                container_name: native_spec.instance_name,
+                transport: Arc::clone(&transport),
+                ipc_dir: host_ipc_dir,
+                netns_bridge: None,
+                native_child: Some(native_child),
+                spawned_container: false,
+            });
+            self.active_primary.fetch_add(1, Ordering::AcqRel);
+            return Ok(transport);
+        }
+
         let spec = self.build_primary_run_spec_with_proxy(slot, proxy_ep.as_ref())?;
 
         // Remove any leftover container with the same deterministic name from a previous crashed daemon.
@@ -1238,13 +1407,14 @@ impl PodmanHearthManager {
             transport: Arc::clone(&transport),
             ipc_dir: host_ipc_dir,
             netns_bridge,
+            native_child: None,
             spawned_container: true,
         });
         self.active_primary.fetch_add(1, Ordering::AcqRel);
         Ok(transport)
     }
 
-    /// Looks up or spawns the ephemeral read-only worker container for `(slot, run_id)`.
+    /// Looks up or spawns the ephemeral read-only worker sandbox/container for `(slot, run_id)`.
     async fn ensure_ephemeral_worker(
         &self,
         slot: &AgentHearthSlot,
@@ -1287,6 +1457,7 @@ impl PodmanHearthManager {
                 transport,
                 ipc_dir: None,
                 netns_bridge: Mutex::new(None),
+                native_child: Mutex::new(None),
                 spawned_container: false,
                 _permit: permit,
             });
@@ -1298,7 +1469,7 @@ impl PodmanHearthManager {
             return Ok(worker);
         }
 
-        self.check_runtime_preflight(&slot.config)?;
+        self.check_runtime_preflight(&slot.config).await?;
 
         let worktree_path = match readonly_worktree {
             Some(p) => {
@@ -1338,6 +1509,42 @@ impl PodmanHearthManager {
         };
 
         let proxy_ep = self.ensure_allowlist_proxy(slot).await?;
+
+        if slot.config.kind == HearthKind::Native {
+            let native_spec = self.build_ephemeral_native_run_spec_with_proxy(
+                slot,
+                run_id,
+                &worktree_path,
+                proxy_ep.as_ref(),
+            )?;
+            let (transport, native_child) =
+                match self.spawn_native_and_wait_ready(&native_spec).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if let Some(dir) = &ipc_dir {
+                            let _ = std::fs::remove_dir_all(dir);
+                        }
+                        return Err(err);
+                    }
+                };
+
+            let worker = Arc::new(EphemeralWorkerInstance {
+                container_name: native_spec.instance_name,
+                transport,
+                ipc_dir,
+                netns_bridge: Mutex::new(None),
+                native_child: Mutex::new(Some(native_child)),
+                spawned_container: false,
+                _permit: permit,
+            });
+            slot.ephemeral_workers
+                .lock()
+                .await
+                .insert(run_id.to_string(), Arc::clone(&worker));
+            self.active_ephemeral.fetch_add(1, Ordering::AcqRel);
+            return Ok(worker);
+        }
+
         let spec = self.build_ephemeral_run_spec_with_proxy(
             slot,
             run_id,
@@ -1360,6 +1567,7 @@ impl PodmanHearthManager {
             transport,
             ipc_dir,
             netns_bridge: Mutex::new(netns_bridge),
+            native_child: Mutex::new(None),
             spawned_container: true,
             _permit: permit,
         });
@@ -1446,7 +1654,7 @@ impl PodmanHearthManager {
         false
     }
 
-    /// Gracefully stops all active ephemeral workers, primary containers, and allowlist proxies.
+    /// Gracefully stops all active ephemeral workers, primary sandboxes/containers, and allowlist proxies.
     pub async fn shutdown(&self) -> Result<()> {
         for slot in self.agents.values() {
             let drained_workers: Vec<Arc<EphemeralWorkerInstance>> = {
@@ -1454,6 +1662,9 @@ impl PodmanHearthManager {
                 workers.drain().map(|(_, w)| w).collect()
             };
             for worker in drained_workers {
+                if let Some(mut native) = worker.native_child.lock().await.take() {
+                    stop_native_child(&mut native).await;
+                }
                 if let Some(mut bridge) = worker.netns_bridge.lock().await.take() {
                     stop_bridge_child(&mut bridge).await;
                 }
@@ -1470,6 +1681,9 @@ impl PodmanHearthManager {
                 let _guard = slot.primary_mutex.lock().await;
                 let mut prim = slot.primary_instance.lock().await;
                 if let Some(mut instance) = prim.take() {
+                    if let Some(mut native) = instance.native_child.take() {
+                        stop_native_child(&mut native).await;
+                    }
                     if let Some(mut bridge) = instance.netns_bridge.take() {
                         stop_bridge_child(&mut bridge).await;
                     }
@@ -1557,12 +1771,15 @@ impl HearthManager for PodmanHearthManager {
         let slot = self.agent_slot(agent_id)?;
         match mode {
             RunMode::Mutating => {
-                // Persistent primary container stays running across mutating runs by design.
+                // Persistent primary sandbox/container stays running across mutating runs by design.
                 Ok(())
             }
             RunMode::Readonly => {
                 let removed = slot.ephemeral_workers.lock().await.remove(run_id);
                 if let Some(worker) = removed {
+                    if let Some(mut native) = worker.native_child.lock().await.take() {
+                        stop_native_child(&mut native).await;
+                    }
                     if let Some(mut bridge) = worker.netns_bridge.lock().await.take() {
                         stop_bridge_child(&mut bridge).await;
                     }
@@ -1617,6 +1834,7 @@ fn append_common_sandbox_args(
             argv.push(format!("--annotation=krun.ram_mib={}", config.memory_mb));
         }
         HearthKind::Kvm => unreachable!("validated before argv generation"),
+        HearthKind::Native => unreachable!("handled by native hearth driver"),
     }
 
     argv.extend(network_plan.podman_args.iter().cloned());
@@ -1798,6 +2016,7 @@ mod tests {
                 },
             },
             repos: vec![],
+            mcp: vec![],
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into(), "search.*".into(), "shell.*".into()],
                 require_approval: vec![],
@@ -1939,6 +2158,7 @@ mod tests {
                             }
                         }
                         HearthKind::Kvm => unreachable!(),
+                        HearthKind::Native => unreachable!(),
                     }
 
                     // Network mode checks

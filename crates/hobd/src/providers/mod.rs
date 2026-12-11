@@ -18,8 +18,79 @@ use hob_protocol::{
 };
 use reqwest::Client;
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 use tokio::sync::Semaphore;
+
+/// Validates that a provider wire tool name strictly satisfies OpenAI & Anthropic's
+/// `^[a-zA-Z0-9_-]{1,64}$` constraint.
+pub fn is_valid_wire_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Deterministically encodes a canonical `hob` tool name (e.g. `fs.read_range`,
+/// `mcp.linear.get_issue`) into a provider-safe `^[a-zA-Z0-9_-]{1,64}$` wire tool name.
+///
+/// - Every `.` is replaced with `"__"`, and any byte outside `[a-zA-Z0-9_-]` is sanitized to `'_'`
+///   (an empty input returns `"_tool"`).
+/// - Names `<= 64` bytes are returned directly.
+/// - Names `> 64` bytes are deterministically shortened to `format!("{}_{}", &encoded[..55], hash8)`
+///   (64 ASCII chars total), where `hash8` is the first 8 lowercase hex chars of `SHA-256(canonical)`.
+pub fn encode_wire_tool_name(canonical: &str) -> String {
+    if canonical.is_empty() {
+        return "_tool".to_string();
+    }
+    let mut encoded = String::with_capacity(canonical.len() + 4);
+    for b in canonical.bytes() {
+        if b == b'.' {
+            encoded.push_str("__");
+        } else if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            encoded.push(b as char);
+        } else {
+            encoded.push('_');
+        }
+    }
+    if encoded.len() <= 64 {
+        return encoded;
+    }
+    let digest_hex = hex::encode(Sha256::digest(canonical.as_bytes()));
+    let hash8 = &digest_hex[..8];
+    format!("{}_{}", &encoded[..55], hash8)
+}
+
+/// Lossless lookup table mapping encoded `^[a-zA-Z0-9_-]{1,64}$` wire tool names back to their
+/// exact canonical `ToolSpec.name` values (including `>64`-char SHA-256-shortened names and
+/// remote MCP tools whose original names already contained `__`).
+#[derive(Debug, Clone, Default)]
+pub struct ToolWireNameMap {
+    wire_to_canonical: BTreeMap<String, String>,
+}
+
+impl ToolWireNameMap {
+    pub fn new(tools: &[ToolSpec]) -> Self {
+        let mut wire_to_canonical = BTreeMap::new();
+        for spec in tools {
+            wire_to_canonical.insert(encode_wire_tool_name(&spec.name), spec.name.clone());
+        }
+        Self { wire_to_canonical }
+    }
+
+    pub fn decode(&self, wire_or_canonical: &str) -> String {
+        if let Some(canonical) = self.wire_to_canonical.get(wire_or_canonical) {
+            return canonical.clone();
+        }
+        if wire_or_canonical.contains('.') {
+            return wire_or_canonical.to_string();
+        }
+        wire_or_canonical.replace("__", ".")
+    }
+}
 
 /// Single framed Server-Sent Event (`event:` + joined `data:` lines).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,12 +493,12 @@ mod tests {
             .respond_with(|req: &Request| {
                 let body: Value = serde_json::from_slice(&req.body).unwrap();
 
-                // 1. Tools sorted alphabetically; ONLY final tool carries cache_control
+                // 1. Tools sorted alphabetically and wire-encoded (`^[a-zA-Z0-9_-]{1,64}$`); ONLY final tool carries cache_control
                 let tools = body["tools"].as_array().unwrap();
                 assert_eq!(tools.len(), 2);
-                assert_eq!(tools[0]["name"], "fs.read_range");
+                assert_eq!(tools[0]["name"], "fs__read_range");
                 assert!(tools[0].get("cache_control").is_none());
-                assert_eq!(tools[1]["name"], "shell.exec");
+                assert_eq!(tools[1]["name"], "shell__exec");
                 assert_eq!(tools[1]["cache_control"], json!({"type": "ephemeral"}));
 
                 // 2 & 3. Both system blocks (Block A & Block B) carry cache_control
@@ -449,6 +520,7 @@ mod tests {
                 );
                 assert_eq!(messages[0]["content"][1]["text"], "Now check src/store.rs");
                 assert_eq!(messages[1]["role"], "assistant");
+                assert_eq!(messages[1]["content"][0]["name"], "fs__read_range");
                 assert_eq!(messages[2]["role"], "user");
                 assert_eq!(messages[2]["content"][0]["type"], "tool_result");
                 assert_eq!(messages[2]["content"][1]["type"], "text");
@@ -466,7 +538,7 @@ mod tests {
                         {
                             "type": "tool_use",
                             "id": "toolu_01",
-                            "name": "fs.read_range",
+                            "name": "fs__read_range",
                             "input": {"path": "src/store.rs"}
                         }
                     ],
@@ -540,6 +612,10 @@ mod tests {
             &out.blocks[0],
             ContentBlock::Reasoning { signature: Some(sig), .. } if sig == "sig_abc"
         ));
+        assert!(matches!(
+            &out.blocks[1],
+            ContentBlock::ToolUse { id, name, .. } if id == "toolu_01" && name == "fs.read_range"
+        ));
     }
 
     #[tokio::test]
@@ -557,8 +633,12 @@ mod tests {
                 );
                 let body: Value = serde_json::from_slice(&req.body).unwrap();
                 assert_eq!(body["prompt_cache_key"], "hob:agent1:deadbeef");
-                assert_eq!(body["tools"][0]["function"]["name"], "fs.read_range");
-                assert_eq!(body["tools"][1]["function"]["name"], "shell.exec");
+                assert_eq!(body["tools"][0]["function"]["name"], "fs__read_range");
+                assert_eq!(body["tools"][1]["function"]["name"], "shell__exec");
+                assert_eq!(
+                    body["messages"][2]["tool_calls"][0]["function"]["name"],
+                    "shell__exec"
+                );
 
                 ResponseTemplate::new(200).set_body_json(json!({
                     "choices": [{
@@ -571,7 +651,7 @@ mod tests {
                                 "id": "call_chat_1",
                                 "type": "function",
                                 "function": {
-                                    "name": "shell.exec",
+                                    "name": "shell__exec",
                                     "arguments": "{\"cmd\":\"cargo test\"}"
                                 }
                             }]
@@ -595,10 +675,11 @@ mod tests {
                 let body: Value = serde_json::from_slice(&req.body).unwrap();
                 assert_eq!(body["prompt_cache_key"], "hob:agent1:deadbeef");
                 assert!(body["instructions"].as_str().unwrap().contains("# Repository Map"));
-                assert_eq!(body["tools"][0]["name"], "fs.read_range");
+                assert_eq!(body["tools"][0]["name"], "fs__read_range");
                 let input = body["input"].as_array().unwrap();
                 assert_eq!(input[0]["type"], "message");
                 assert_eq!(input[1]["type"], "function_call");
+                assert_eq!(input[1]["name"], "shell__exec");
                 assert_eq!(input[2]["type"], "function_call_output");
 
                 ResponseTemplate::new(200).set_body_json(json!({
@@ -612,7 +693,7 @@ mod tests {
                         {
                             "type": "function_call",
                             "call_id": "call_resp_2",
-                            "name": "fs.read_range",
+                            "name": "fs__read_range",
                             "arguments": "{\"path\":\"Cargo.toml\"}"
                         }
                     ],
@@ -671,6 +752,10 @@ mod tests {
         assert_eq!(chat_out.stop_reason, StopReason::ToolUse);
         assert_eq!(chat_out.usage.cached_tokens, 320);
         assert_eq!(chat_out.blocks.len(), 2);
+        assert!(matches!(
+            &chat_out.blocks[1],
+            ContentBlock::ToolUse { id, name, .. } if id == "call_chat_1" && name == "shell.exec"
+        ));
 
         let resp_provider = OpenAiProvider::new_responses(
             Client::new(),
@@ -776,6 +861,7 @@ mod tests {
             },
             providers,
             models,
+            mcp_plugins: BTreeMap::new(),
             agents: Vec::new(),
         };
 
@@ -882,7 +968,7 @@ mod tests {
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"workspace...\"}}]}\n\n",
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Running \"}}]}\n\n",
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tests now.\"}}]}\n\n",
-                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_stream_1\",\"type\":\"function\",\"function\":{\"name\":\"shell.exec\",\"arguments\":\"{\\\"cmd\\\":\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_stream_1\",\"type\":\"function\",\"function\":{\"name\":\"shell__exec\",\"arguments\":\"{\\\"cmd\\\":\"}}]}}]}\n\n",
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"cargo \"}}]}}]}\n\n",
                     "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"test\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
                     "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":640,\"prompt_tokens_details\":{\"cached_tokens\":512},\"completion_tokens\":48}}\n\n",
@@ -981,13 +1067,13 @@ mod tests {
                     "event: response.output_text.delta\r\n",
                     "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Cargo.toml\"}\r\n\r\n",
                     "event: response.output_item.added\r\n",
-                    "data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"id\":\"fc_01\",\"type\":\"function_call\",\"call_id\":\"call_resp_stream_1\",\"name\":\"fs.read_range\",\"arguments\":\"\"}}\r\n\r\n",
+                    "data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"id\":\"fc_01\",\"type\":\"function_call\",\"call_id\":\"call_resp_stream_1\",\"name\":\"fs__read_range\",\"arguments\":\"\"}}\r\n\r\n",
                     "event: response.function_call_arguments.delta\r\n",
                     "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_01\",\"output_index\":2,\"delta\":\"{\\\"path\\\":\"}\r\n\r\n",
                     "event: response.function_call_arguments.delta\r\n",
                     "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_01\",\"output_index\":2,\"delta\":\"\\\"Cargo.toml\\\"}\"}\r\n\r\n",
                     "event: response.completed\r\n",
-                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_1\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Plan: inspect Cargo.toml\"}],\"encrypted_content\":\"enc_sig_99\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Reading Cargo.toml\"}]},{\"type\":\"function_call\",\"id\":\"fc_01\",\"call_id\":\"call_resp_stream_1\",\"name\":\"fs.read_range\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}],\"usage\":{\"input_tokens\":900,\"input_tokens_details\":{\"cached_tokens\":768},\"output_tokens\":55}}}\r\n\r\n"
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_1\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Plan: inspect Cargo.toml\"}],\"encrypted_content\":\"enc_sig_99\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Reading Cargo.toml\"}]},{\"type\":\"function_call\",\"id\":\"fc_01\",\"call_id\":\"call_resp_stream_1\",\"name\":\"fs__read_range\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}],\"usage\":{\"input_tokens\":900,\"input_tokens_details\":{\"cached_tokens\":768},\"output_tokens\":55}}}\r\n\r\n"
                 );
                 ResponseTemplate::new(200)
                     .set_body_raw(sse.as_bytes().to_vec(), "text/event-stream")
@@ -1110,7 +1196,7 @@ mod tests {
                     "event: content_block_stop\n",
                     "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
                     "event: content_block_start\n",
-                    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s1\",\"name\":\"fs.read_range\",\"input\":{}}}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s1\",\"name\":\"fs__read_range\",\"input\":{}}}\n\n",
                     "event: content_block_delta\n",
                     "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\": \"}}\n\n",
                     "event: content_block_delta\n",
@@ -1118,7 +1204,7 @@ mod tests {
                     "event: content_block_stop\n",
                     "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
                     "event: content_block_start\n",
-                    "data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s2\",\"name\":\"shell.exec\",\"input\":{}}}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s2\",\"name\":\"shell__exec\",\"input\":{}}}\n\n",
                     "event: content_block_stop\n",
                     "data: {\"type\":\"content_block_stop\",\"index\":3}\n\n",
                     "event: message_delta\n",
@@ -1283,5 +1369,655 @@ mod tests {
         assert_eq!(fb_out.usage.prompt_tokens, 330);
         assert_eq!(fb_out.usage.cached_tokens, 300);
         assert_eq!(fb_out.usage.completion_tokens, 15);
+    }
+
+    #[tokio::test]
+    async fn wire_name_and_cache_stability_test() {
+        let canonical_standard = "mcp.linear.get_issue";
+        let canonical_double_underscore = "mcp.linear.get__team_issues";
+        let canonical_long =
+            "mcp.enterprise_jira.transition_workflow_issue_with_custom_fields_and_audit_log";
+
+        let wire_standard = encode_wire_tool_name(canonical_standard);
+        let wire_double_underscore = encode_wire_tool_name(canonical_double_underscore);
+        let wire_long = encode_wire_tool_name(canonical_long);
+
+        assert_eq!(wire_standard, "mcp__linear__get_issue");
+        assert!(is_valid_wire_tool_name(&wire_standard));
+
+        assert_eq!(wire_double_underscore, "mcp__linear__get__team_issues");
+        assert!(is_valid_wire_tool_name(&wire_double_underscore));
+
+        assert_eq!(wire_long.len(), 64);
+        assert!(is_valid_wire_tool_name(&wire_long));
+        assert!(wire_long.starts_with(
+            "mcp__enterprise_jira__transition_workflow_issue_with_cu_"
+        ));
+
+        // Edge cases on validator, encoder, and fallback decoder
+        assert_eq!(encode_wire_tool_name(""), "_tool");
+        assert!(is_valid_wire_tool_name(&encode_wire_tool_name("")));
+        assert!(is_valid_wire_tool_name(&encode_wire_tool_name(
+            "mcp.weird/server:v1.run tool!"
+        )));
+        assert!(!is_valid_wire_tool_name(""));
+        assert!(!is_valid_wire_tool_name("mcp.linear.get_issue"));
+        assert!(!is_valid_wire_tool_name(&"a".repeat(65)));
+        assert!(!is_valid_wire_tool_name("bad/name"));
+
+        let base_tools = vec![
+            ToolSpec {
+                name: canonical_long.into(),
+                description: "Transition Jira workflow with custom fields".into(),
+                json_schema: json!({
+                    "required": ["issue_key", "transition_id"],
+                    "type": "object",
+                    "properties": {
+                        "transition_id": {"type": "string"},
+                        "issue_key": {"type": "string"},
+                        "audit": {"properties": {"actor": {"type": "string"}, "reason": {"type": "string"}}, "type": "object"}
+                    }
+                }),
+            },
+            ToolSpec {
+                name: "fs.read_range".into(),
+                description: "Read lines from file".into(),
+                json_schema: json!({
+                    "properties": {"end": {"type": "integer"}, "path": {"type": "string"}, "start": {"type": "integer"}},
+                    "required": ["path"],
+                    "type": "object"
+                }),
+            },
+            ToolSpec {
+                name: canonical_double_underscore.into(),
+                description: "Get Linear team issues (remote __ tool)".into(),
+                json_schema: json!({
+                    "type": "object",
+                    "properties": {"team_key": {"type": "string"}},
+                    "required": ["team_key"]
+                }),
+            },
+            ToolSpec {
+                name: canonical_standard.into(),
+                description: "Get a Linear issue by identifier".into(),
+                json_schema: json!({
+                    "properties": {"id": {"type": "string"}},
+                    "type": "object",
+                    "required": ["id"]
+                }),
+            },
+            ToolSpec {
+                name: "git.remote.push_branch".into(),
+                description: "Push branch to remote".into(),
+                json_schema: json!({
+                    "required": ["branch"],
+                    "properties": {"branch": {"type": "string"}},
+                    "type": "object"
+                }),
+            },
+        ];
+
+        let map = ToolWireNameMap::new(&base_tools);
+        assert_eq!(map.decode(&wire_standard), canonical_standard);
+        assert_eq!(
+            map.decode(&wire_double_underscore),
+            canonical_double_underscore
+        );
+        assert_eq!(map.decode(&wire_long), canonical_long);
+        assert_eq!(map.decode("fs.read_range"), "fs.read_range");
+        assert_eq!(map.decode("unknown__fallback"), "unknown.fallback");
+
+        // 1 & 2. Full HTTP round-trip (non-streaming + streaming + historical ToolUse turns)
+        // across OpenAI Chat, OpenAI Responses, and Anthropic Messages.
+        let server = MockServer::start().await;
+        let expected_long_wire = wire_long.clone();
+        let expected_du_wire = wire_double_underscore.clone();
+
+        // OpenAI Chat (`/chat/completions`) non-streaming & streaming endpoints
+        {
+            let lw = expected_long_wire.clone();
+            let dw = expected_du_wire.clone();
+            Mock::given(method("POST"))
+                .and(path("/chat-json/v1/chat/completions"))
+                .respond_with(move |req: &Request| {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    let tools = body["tools"].as_array().unwrap();
+                    let wire_names: Vec<&str> = tools
+                        .iter()
+                        .map(|t| t["function"]["name"].as_str().unwrap())
+                        .collect();
+                    for wn in &wire_names {
+                        assert!(is_valid_wire_tool_name(wn), "invalid wire tool name: {wn}");
+                    }
+                    assert!(wire_names.contains(&"mcp__linear__get_issue"));
+                    assert!(wire_names.contains(&dw.as_str()));
+                    assert!(wire_names.contains(&lw.as_str()));
+
+                    // Multi-turn history assistant tool_calls MUST also use encoded wire names!
+                    let hist_calls = body["messages"][2]["tool_calls"].as_array().unwrap();
+                    assert_eq!(hist_calls[0]["function"]["name"], "mcp__linear__get_issue");
+                    assert_eq!(hist_calls[1]["function"]["name"], lw);
+                    assert_eq!(hist_calls[2]["function"]["name"], dw);
+
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "choices": [{
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [
+                                    {
+                                        "id": "c1",
+                                        "type": "function",
+                                        "function": { "name": "mcp__linear__get_issue", "arguments": "{\"id\":\"LIN-42\"}" }
+                                    },
+                                    {
+                                        "id": "c2",
+                                        "type": "function",
+                                        "function": { "name": lw, "arguments": "{\"issue_key\":\"JIRA-9\",\"transition_id\":\"31\"}" }
+                                    },
+                                    {
+                                        "id": "c3",
+                                        "type": "function",
+                                        "function": { "name": dw, "arguments": "{\"team_key\":\"ENG\"}" }
+                                    }
+                                ]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 100, "completion_tokens": 20 }
+                    }))
+                })
+                .mount(&server)
+                .await;
+        }
+        {
+            let lw = expected_long_wire.clone();
+            let dw = expected_du_wire.clone();
+            Mock::given(method("POST"))
+                .and(path("/chat-sse/v1/chat/completions"))
+                .respond_with(move |req: &Request| {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(body["stream"], json!(true));
+                    let hist_calls = body["messages"][2]["tool_calls"].as_array().unwrap();
+                    assert_eq!(hist_calls[0]["function"]["name"], "mcp__linear__get_issue");
+                    assert_eq!(hist_calls[1]["function"]["name"], lw);
+                    assert_eq!(hist_calls[2]["function"]["name"], dw);
+
+                    let sse = format!(
+                        concat!(
+                            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"cs1\",\"type\":\"function\",\"function\":{{\"name\":\"mcp__linear__get_issue\",\"arguments\":\"{{\\\"id\\\":\\\"LIN-42\\\"}}\"}}}}]}}}}]}}\n\n",
+                            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":1,\"id\":\"cs2\",\"type\":\"function\",\"function\":{{\"name\":\"{lw}\",\"arguments\":\"{{\\\"issue_key\\\":\\\"JIRA-9\\\",\\\"transition_id\\\":\\\"31\\\"}}\"}}}}]}}}}]}}\n\n",
+                            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":2,\"id\":\"cs3\",\"type\":\"function\",\"function\":{{\"name\":\"{dw}\",\"arguments\":\"{{\\\"team_key\\\":\\\"ENG\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n",
+                            "data: [DONE]\n\n"
+                        ),
+                        lw = lw,
+                        dw = dw
+                    );
+                    ResponseTemplate::new(200)
+                        .set_body_raw(sse.into_bytes(), "text/event-stream")
+                })
+                .mount(&server)
+                .await;
+        }
+
+        // OpenAI Responses (`/responses`) non-streaming & streaming endpoints
+        {
+            let lw = expected_long_wire.clone();
+            let dw = expected_du_wire.clone();
+            Mock::given(method("POST"))
+                .and(path("/resp-json/v1/responses"))
+                .respond_with(move |req: &Request| {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    let tools = body["tools"].as_array().unwrap();
+                    let wire_names: Vec<&str> =
+                        tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+                    for wn in &wire_names {
+                        assert!(is_valid_wire_tool_name(wn), "invalid wire tool name: {wn}");
+                    }
+                    assert!(wire_names.contains(&"mcp__linear__get_issue"));
+                    assert!(wire_names.contains(&dw.as_str()));
+                    assert!(wire_names.contains(&lw.as_str()));
+
+                    let input = body["input"].as_array().unwrap();
+                    assert_eq!(input[1]["type"], "function_call");
+                    assert_eq!(input[1]["name"], "mcp__linear__get_issue");
+                    assert_eq!(input[2]["name"], lw);
+                    assert_eq!(input[3]["name"], dw);
+
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "resp_w1",
+                        "status": "completed",
+                        "output": [
+                            { "type": "function_call", "call_id": "r1", "name": "mcp__linear__get_issue", "arguments": "{\"id\":\"LIN-42\"}" },
+                            { "type": "function_call", "call_id": "r2", "name": lw, "arguments": "{\"issue_key\":\"JIRA-9\",\"transition_id\":\"31\"}" },
+                            { "type": "function_call", "call_id": "r3", "name": dw, "arguments": "{\"team_key\":\"ENG\"}" }
+                        ],
+                        "usage": { "input_tokens": 120, "output_tokens": 30 }
+                    }))
+                })
+                .mount(&server)
+                .await;
+        }
+        {
+            let lw = expected_long_wire.clone();
+            let dw = expected_du_wire.clone();
+            Mock::given(method("POST"))
+                .and(path("/resp-sse/v1/responses"))
+                .respond_with(move |req: &Request| {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(body["stream"], json!(true));
+                    let input = body["input"].as_array().unwrap();
+                    assert_eq!(input[1]["name"], "mcp__linear__get_issue");
+                    assert_eq!(input[2]["name"], lw);
+                    assert_eq!(input[3]["name"], dw);
+
+                    let sse = format!(
+                        concat!(
+                            "event: response.output_item.added\n",
+                            "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"id\":\"i1\",\"type\":\"function_call\",\"call_id\":\"rs1\",\"name\":\"mcp__linear__get_issue\",\"arguments\":\"{{\\\"id\\\":\\\"LIN-42\\\"}}\"}}}}\n\n",
+                            "event: response.output_item.added\n",
+                            "data: {{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{{\"id\":\"i2\",\"type\":\"function_call\",\"call_id\":\"rs2\",\"name\":\"{lw}\",\"arguments\":\"{{\\\"issue_key\\\":\\\"JIRA-9\\\",\\\"transition_id\\\":\\\"31\\\"}}\"}}}}\n\n",
+                            "event: response.output_item.added\n",
+                            "data: {{\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{{\"id\":\"i3\",\"type\":\"function_call\",\"call_id\":\"rs3\",\"name\":\"{dw}\",\"arguments\":\"{{\\\"team_key\\\":\\\"ENG\\\"}}\"}}}}\n\n",
+                            "event: response.completed\n",
+                            "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_s\",\"status\":\"completed\",\"output\":[{{\"type\":\"function_call\",\"id\":\"i1\",\"call_id\":\"rs1\",\"name\":\"mcp__linear__get_issue\",\"arguments\":\"{{\\\"id\\\":\\\"LIN-42\\\"}}\"}},{{\"type\":\"function_call\",\"id\":\"i2\",\"call_id\":\"rs2\",\"name\":\"{lw}\",\"arguments\":\"{{\\\"issue_key\\\":\\\"JIRA-9\\\",\\\"transition_id\\\":\\\"31\\\"}}\"}},{{\"type\":\"function_call\",\"id\":\"i3\",\"call_id\":\"rs3\",\"name\":\"{dw}\",\"arguments\":\"{{\\\"team_key\\\":\\\"ENG\\\"}}\"}}],\"usage\":{{\"input_tokens\":120,\"output_tokens\":30}}}}}}\n\n"
+                        ),
+                        lw = lw,
+                        dw = dw
+                    );
+                    ResponseTemplate::new(200)
+                        .set_body_raw(sse.into_bytes(), "text/event-stream")
+                })
+                .mount(&server)
+                .await;
+        }
+
+        // Anthropic Messages (`/messages`) non-streaming & streaming endpoints
+        {
+            let lw = expected_long_wire.clone();
+            let dw = expected_du_wire.clone();
+            Mock::given(method("POST"))
+                .and(path("/ant-json/v1/messages"))
+                .respond_with(move |req: &Request| {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    let tools = body["tools"].as_array().unwrap();
+                    let wire_names: Vec<&str> =
+                        tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+                    for wn in &wire_names {
+                        assert!(is_valid_wire_tool_name(wn), "invalid wire tool name: {wn}");
+                    }
+                    assert!(wire_names.contains(&"mcp__linear__get_issue"));
+                    assert!(wire_names.contains(&dw.as_str()));
+                    assert!(wire_names.contains(&lw.as_str()));
+
+                    let assistant_blocks = body["messages"][1]["content"].as_array().unwrap();
+                    assert_eq!(assistant_blocks[0]["name"], "mcp__linear__get_issue");
+                    assert_eq!(assistant_blocks[1]["name"], lw);
+                    assert_eq!(assistant_blocks[2]["name"], dw);
+
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "id": "msg_w1",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [
+                            { "type": "tool_use", "id": "a1", "name": "mcp__linear__get_issue", "input": {"id": "LIN-42"} },
+                            { "type": "tool_use", "id": "a2", "name": lw, "input": {"issue_key": "JIRA-9", "transition_id": "31"} },
+                            { "type": "tool_use", "id": "a3", "name": dw, "input": {"team_key": "ENG"} }
+                        ],
+                        "stop_reason": "tool_use",
+                        "usage": { "input_tokens": 80, "output_tokens": 25 }
+                    }))
+                })
+                .mount(&server)
+                .await;
+        }
+        {
+            let lw = expected_long_wire.clone();
+            let dw = expected_du_wire.clone();
+            Mock::given(method("POST"))
+                .and(path("/ant-sse/v1/messages"))
+                .respond_with(move |req: &Request| {
+                    let body: Value = serde_json::from_slice(&req.body).unwrap();
+                    assert_eq!(body["stream"], json!(true));
+                    let assistant_blocks = body["messages"][1]["content"].as_array().unwrap();
+                    assert_eq!(assistant_blocks[0]["name"], "mcp__linear__get_issue");
+                    assert_eq!(assistant_blocks[1]["name"], lw);
+                    assert_eq!(assistant_blocks[2]["name"], dw);
+
+                    let sse = format!(
+                        concat!(
+                            "event: message_start\n",
+                            "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"ms1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{{\"input_tokens\":80,\"output_tokens\":1}}}}}}\n\n",
+                            "event: content_block_start\n",
+                            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"as1\",\"name\":\"mcp__linear__get_issue\",\"input\":{{}}}}}}\n\n",
+                            "event: content_block_delta\n",
+                            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"id\\\":\\\"LIN-42\\\"}}\"}}}}\n\n",
+                            "event: content_block_stop\n",
+                            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+                            "event: content_block_start\n",
+                            "data: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"as2\",\"name\":\"{lw}\",\"input\":{{}}}}}}\n\n",
+                            "event: content_block_delta\n",
+                            "data: {{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"issue_key\\\":\\\"JIRA-9\\\",\\\"transition_id\\\":\\\"31\\\"}}\"}}}}\n\n",
+                            "event: content_block_stop\n",
+                            "data: {{\"type\":\"content_block_stop\",\"index\":1}}\n\n",
+                            "event: content_block_start\n",
+                            "data: {{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"as3\",\"name\":\"{dw}\",\"input\":{{}}}}}}\n\n",
+                            "event: content_block_delta\n",
+                            "data: {{\"type\":\"content_block_delta\",\"index\":2,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"team_key\\\":\\\"ENG\\\"}}\"}}}}\n\n",
+                            "event: content_block_stop\n",
+                            "data: {{\"type\":\"content_block_stop\",\"index\":2}}\n\n",
+                            "event: message_delta\n",
+                            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":25}}}}\n\n",
+                            "event: message_stop\n",
+                            "data: {{\"type\":\"message_stop\"}}\n\n"
+                        ),
+                        lw = lw,
+                        dw = dw
+                    );
+                    ResponseTemplate::new(200)
+                        .set_body_raw(sse.into_bytes(), "text/event-stream")
+                })
+                .mount(&server)
+                .await;
+        }
+
+        let payload = ContextPayload {
+            system_instructions: "Host MCP integration test".into(),
+            repo_map: "src/lib.rs".into(),
+            active_goal_and_notes: "Check Linear and Jira issues".into(),
+            tools: base_tools.clone(),
+            turns: vec![
+                CanonicalTurn::user_text("Sync issue state"),
+                CanonicalTurn {
+                    role: Role::Assistant,
+                    blocks: vec![
+                        ContentBlock::ToolUse {
+                            id: "prev_1".into(),
+                            name: canonical_standard.into(),
+                            input: json!({"id": "LIN-1"}),
+                        },
+                        ContentBlock::ToolUse {
+                            id: "prev_2".into(),
+                            name: canonical_long.into(),
+                            input: json!({"transition_id": "10", "issue_key": "JIRA-1"}),
+                        },
+                        ContentBlock::ToolUse {
+                            id: "prev_3".into(),
+                            name: canonical_double_underscore.into(),
+                            input: json!({"team_key": "CORE"}),
+                        },
+                    ],
+                },
+                CanonicalTurn {
+                    role: Role::User,
+                    blocks: vec![
+                        ContentBlock::ToolResult {
+                            tool_use_id: "prev_1".into(),
+                            content: "ok".into(),
+                            is_error: false,
+                        },
+                        ContentBlock::ToolResult {
+                            tool_use_id: "prev_2".into(),
+                            content: "ok".into(),
+                            is_error: false,
+                        },
+                        ContentBlock::ToolResult {
+                            tool_use_id: "prev_3".into(),
+                            content: "ok".into(),
+                            is_error: false,
+                        },
+                    ],
+                },
+            ],
+            max_output_tokens: 1024,
+            temperature: 0.0,
+            prompt_cache_key: Some("hob:test:wire".into()),
+        };
+
+        let expected_canonical_names = vec![
+            canonical_standard.to_string(),
+            canonical_long.to_string(),
+            canonical_double_underscore.to_string(),
+        ];
+
+        let extract_tool_names = |out: &ModelOutput| -> Vec<String> {
+            out.blocks
+                .iter()
+                .filter_map(|b| match b {
+                    ContentBlock::ToolUse { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        struct ProviderPair {
+            label: &'static str,
+            non_stream: Arc<dyn ModelProvider>,
+            stream: Arc<dyn ModelProvider>,
+        }
+
+        // Verify non-streaming & streaming across all 3 protocols!
+        let providers_to_test = vec![
+            ProviderPair {
+                label: "openai_chat",
+                non_stream: Arc::new(OpenAiProvider::new_chat(
+                    Client::new(),
+                    format!("{}/chat-json/v1", server.uri()),
+                    Some("sk-test".into()),
+                    "gpt-4.1",
+                    128_000,
+                    BTreeMap::new(),
+                )),
+                stream: Arc::new(OpenAiProvider::new_chat(
+                    Client::new(),
+                    format!("{}/chat-sse/v1", server.uri()),
+                    Some("sk-test".into()),
+                    "gpt-4.1",
+                    128_000,
+                    BTreeMap::new(),
+                )),
+            },
+            ProviderPair {
+                label: "openai_responses",
+                non_stream: Arc::new(OpenAiProvider::new_responses(
+                    Client::new(),
+                    format!("{}/resp-json/v1", server.uri()),
+                    Some("sk-test".into()),
+                    "gpt-5-codex",
+                    200_000,
+                    BTreeMap::new(),
+                )),
+                stream: Arc::new(OpenAiProvider::new_responses(
+                    Client::new(),
+                    format!("{}/resp-sse/v1", server.uri()),
+                    Some("sk-test".into()),
+                    "gpt-5-codex",
+                    200_000,
+                    BTreeMap::new(),
+                )),
+            },
+            ProviderPair {
+                label: "anthropic_messages",
+                non_stream: Arc::new(AnthropicProvider::new(
+                    Client::new(),
+                    format!("{}/ant-json/v1", server.uri()),
+                    "sk-ant-test",
+                    "claude-sonnet-4-5",
+                    200_000,
+                    true,
+                    BTreeMap::new(),
+                )),
+                stream: Arc::new(AnthropicProvider::new(
+                    Client::new(),
+                    format!("{}/ant-sse/v1", server.uri()),
+                    "sk-ant-test",
+                    "claude-sonnet-4-5",
+                    200_000,
+                    true,
+                    BTreeMap::new(),
+                )),
+            },
+        ];
+
+        for pair in providers_to_test {
+            let label = pair.label;
+            let out_json = pair.non_stream.complete(&payload).await.unwrap();
+            assert_eq!(
+                extract_tool_names(&out_json),
+                expected_canonical_names,
+                "{label} non-streaming failed lossless round-trip"
+            );
+
+            let stream_deltas: Arc<std::sync::Mutex<Vec<(DeltaKind, String)>>> =
+                Arc::new(std::sync::Mutex::new(Vec::new()));
+            let deltas_clone = stream_deltas.clone();
+            let cb: crate::StreamDeltaCallback = Arc::new(move |kind, chunk| {
+                deltas_clone
+                    .lock()
+                    .unwrap()
+                    .push((kind, chunk.to_string()));
+            });
+            let out_sse = pair
+                .stream
+                .complete_streaming(&payload, Some(cb))
+                .await
+                .unwrap();
+            assert_eq!(
+                extract_tool_names(&out_sse),
+                expected_canonical_names,
+                "{label} streaming blocks failed lossless round-trip"
+            );
+            let live_tool_deltas: Vec<String> = stream_deltas
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(k, _)| *k == DeltaKind::ToolCall)
+                .map(|(_, v)| v.clone())
+                .collect();
+            assert_eq!(
+                live_tool_deltas, expected_canonical_names,
+                "{label} live streaming DeltaKind::ToolCall must emit decoded canonical names"
+            );
+        }
+
+        // 3. Verify 50 deterministic shuffled permutations of `tools/list` produce BIT-IDENTICAL
+        // JSON bytes across `canonicalize_tool_specs`, OpenAI Chat, OpenAI Responses, and Anthropic Messages!
+        let chat_serializer = OpenAiProvider::new_chat(
+            Client::new(),
+            "http://127.0.0.1:9/v1",
+            None,
+            "gpt-4.1",
+            128_000,
+            BTreeMap::new(),
+        );
+        let resp_serializer = OpenAiProvider::new_responses(
+            Client::new(),
+            "http://127.0.0.1:9/v1",
+            None,
+            "gpt-5-codex",
+            200_000,
+            BTreeMap::new(),
+        );
+        let ant_serializer = AnthropicProvider::new(
+            Client::new(),
+            "http://127.0.0.1:9/v1",
+            "sk-ant",
+            "claude-sonnet-4-5",
+            200_000,
+            true,
+            BTreeMap::new(),
+        );
+
+        let baseline_canonical_bytes =
+            serde_json::to_vec(&canonicalize_tool_specs(base_tools.clone())).unwrap();
+        let baseline_sha = compute_static_prefix_sha("sys", "repomap", &base_tools);
+        let baseline_chat_bytes =
+            serde_json::to_vec(&chat_serializer.build_chat_body(&payload, false).unwrap()).unwrap();
+        let baseline_resp_bytes = serde_json::to_vec(
+            &resp_serializer
+                .build_responses_body(&payload, false)
+                .unwrap(),
+        )
+        .unwrap();
+        let baseline_ant_bytes =
+            serde_json::to_vec(&ant_serializer.build_request_body(&payload, false)).unwrap();
+
+        let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_rand = || -> usize {
+            rng_state ^= rng_state << 13;
+            rng_state ^= rng_state >> 7;
+            rng_state ^= rng_state << 17;
+            rng_state as usize
+        };
+
+        for perm_idx in 0..50 {
+            let mut shuffled = base_tools.clone();
+            // Deterministic Fisher-Yates shuffle over tool specs
+            for i in (1..shuffled.len()).rev() {
+                let j = next_rand() % (i + 1);
+                shuffled.swap(i, j);
+            }
+            // Also scramble top-level JSON schema object key insertion order on odd/even indices
+            for (k, spec) in shuffled.iter_mut().enumerate() {
+                if let Some(obj) = spec.json_schema.as_object() {
+                    let mut entries: Vec<(String, Value)> =
+                        obj.iter().map(|(key, val)| (key.clone(), val.clone())).collect();
+                    if (perm_idx + k) % 2 == 1 {
+                        entries.reverse();
+                    }
+                    let mut rebuilt = serde_json::Map::new();
+                    for (key, val) in entries {
+                        rebuilt.insert(key, val);
+                    }
+                    spec.json_schema = Value::Object(rebuilt);
+                }
+            }
+
+            let mut perm_payload = payload.clone();
+            perm_payload.tools = shuffled.clone();
+
+            let perm_canonical_bytes =
+                serde_json::to_vec(&canonicalize_tool_specs(shuffled.clone())).unwrap();
+            assert_eq!(
+                perm_canonical_bytes, baseline_canonical_bytes,
+                "canonicalize_tool_specs bytes differed on permutation {perm_idx}"
+            );
+
+            let perm_sha = compute_static_prefix_sha("sys", "repomap", &shuffled);
+            assert_eq!(
+                perm_sha, baseline_sha,
+                "static prefix SHA differed on permutation {perm_idx}"
+            );
+
+            let perm_chat_bytes = serde_json::to_vec(
+                &chat_serializer
+                    .build_chat_body(&perm_payload, false)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                perm_chat_bytes, baseline_chat_bytes,
+                "OpenAI Chat outbound JSON bytes differed on permutation {perm_idx}"
+            );
+
+            let perm_resp_bytes = serde_json::to_vec(
+                &resp_serializer
+                    .build_responses_body(&perm_payload, false)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                perm_resp_bytes, baseline_resp_bytes,
+                "OpenAI Responses outbound JSON bytes differed on permutation {perm_idx}"
+            );
+
+            let perm_ant_bytes =
+                serde_json::to_vec(&ant_serializer.build_request_body(&perm_payload, false))
+                    .unwrap();
+            assert_eq!(
+                perm_ant_bytes, baseline_ant_bytes,
+                "Anthropic Messages outbound JSON bytes differed on permutation {perm_idx}"
+            );
+        }
     }
 }

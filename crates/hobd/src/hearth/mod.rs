@@ -1,11 +1,21 @@
+pub mod native;
 pub mod podman;
 pub mod proxy;
 
 pub use crate::HearthManager;
+pub use native::{
+    LINUX_CURATED_RO_DNS_PATHS, LINUX_CURATED_RO_SYSTEM_PATHS, NATIVE_GUEST_HEARTH_BIN,
+    NATIVE_GUEST_SAFE_HOME, NATIVE_GUEST_SAFE_PATH, NATIVE_GUEST_SAFE_USER, NativePlatformKind,
+    NativeRunSpec, append_linux_curated_ro_mount, build_linux_bwrap_run_spec,
+    build_macos_seatbelt_profile, build_macos_seatbelt_run_spec, build_native_run_spec,
+    looks_like_container_image_tag, resolve_hob_hearth_binary, spawn_native_sandbox,
+    stop_native_child, verify_native_preflight,
+};
 pub use podman::{
     CommandOutput, CommandRunner, MicrovmIpcMode, MicrovmPreflightConfig, NetnsBridgeSpec,
     NetnsProxyBridgeSpec, PodmanHearthManager, PodmanRunSpec, SystemCommandRunner,
 };
+pub type NativeHearthManager = PodmanHearthManager;
 pub use proxy::{
     ConnectAllowlistProxy, DirectTcpDialer, DnsResolver, MICROVM_GUEST_PROXY_PORT,
     MICROVM_GUEST_RPC_PORT, NetworkPlan, ProxyEndpointSpec, SystemDnsResolver, UpstreamDialer,

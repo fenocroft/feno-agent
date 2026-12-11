@@ -210,6 +210,7 @@ fn default_agent_config(lease_ms: i64, webhook_urls: Vec<String>) -> AgentConfig
             scm_api_base_url: None,
             webhook_secret_env: None,
         }],
+        mcp: vec![],
         policy: PolicyConfig {
             autonomous: vec![
                 "fs.*".into(),

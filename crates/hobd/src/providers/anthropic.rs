@@ -1,4 +1,7 @@
-use super::{SseFrameReader, emit_output_deltas, response_is_event_stream};
+use super::{
+    SseFrameReader, ToolWireNameMap, emit_output_deltas, encode_wire_tool_name,
+    response_is_event_stream,
+};
 use crate::{ModelProvider, StreamDeltaCallback};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -43,7 +46,7 @@ impl AnthropicProvider {
             extra_headers,
         }
     }
-    fn build_request_body(&self, payload: &ContextPayload, stream: bool) -> Value {
+    pub(crate) fn build_request_body(&self, payload: &ContextPayload, stream: bool) -> Value {
         let sorted_tools = canonicalize_tool_specs(payload.tools.iter().cloned());
         let total_tools = sorted_tools.len();
         let tools: Vec<Value> = sorted_tools
@@ -51,7 +54,7 @@ impl AnthropicProvider {
             .enumerate()
             .map(|(idx, t)| {
                 let mut tool_obj = json!({
-                    "name": t.name,
+                    "name": encode_wire_tool_name(&t.name),
                     "description": t.description,
                     "input_schema": t.json_schema,
                 });
@@ -106,7 +109,7 @@ impl AnthropicProvider {
                     ContentBlock::ToolUse { id, name, input } => Some(json!({
                         "type": "tool_use",
                         "id": id,
-                        "name": name,
+                        "name": encode_wire_tool_name(name),
                         "input": canonicalize_json(input.clone()),
                     })),
                     ContentBlock::ToolResult {
@@ -202,7 +205,7 @@ impl AnthropicProvider {
         Ok(http_resp)
     }
 
-    fn parse_json_response(&self, resp: &Value) -> ModelOutput {
+    fn parse_json_response(&self, resp: &Value, name_map: &ToolWireNameMap) -> ModelOutput {
         let mut blocks = Vec::new();
         if let Some(arr) = resp["content"].as_array() {
             for item in arr {
@@ -219,11 +222,14 @@ impl AnthropicProvider {
                             });
                         }
                     }
-                    "tool_use" => blocks.push(ContentBlock::ToolUse {
-                        id: item["id"].as_str().unwrap_or_default().to_string(),
-                        name: item["name"].as_str().unwrap_or_default().to_string(),
-                        input: item["input"].clone(),
-                    }),
+                    "tool_use" => {
+                        let raw_name = item["name"].as_str().unwrap_or_default();
+                        blocks.push(ContentBlock::ToolUse {
+                            id: item["id"].as_str().unwrap_or_default().to_string(),
+                            name: name_map.decode(raw_name),
+                            input: item["input"].clone(),
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -264,6 +270,7 @@ impl AnthropicProvider {
         payload: &ContextPayload,
         cb: StreamDeltaCallback,
     ) -> Result<ModelOutput> {
+        let name_map = ToolWireNameMap::new(&payload.tools);
         let body = self.build_request_body(payload, true);
         let http_resp = self.send_response(&body).await?;
 
@@ -272,7 +279,7 @@ impl AnthropicProvider {
                 .json()
                 .await
                 .context("invalid JSON response from Anthropic provider")?;
-            let out = self.parse_json_response(&resp);
+            let out = self.parse_json_response(&resp, &name_map);
             emit_output_deltas(&out, &cb);
             return Ok(out);
         }
@@ -377,7 +384,8 @@ impl AnthropicProvider {
                             let id = cb_obj["id"].as_str().unwrap_or_default().to_string();
                             let name = cb_obj["name"].as_str().unwrap_or_default().to_string();
                             if !name.is_empty() {
-                                cb(DeltaKind::ToolCall, &name);
+                                let decoded = name_map.decode(&name);
+                                cb(DeltaKind::ToolCall, &decoded);
                             }
                             let seed_input = cb_obj
                                 .get("input")
@@ -534,7 +542,11 @@ impl AnthropicProvider {
                     } else {
                         json!({})
                     };
-                    blocks.push(ContentBlock::ToolUse { id, name, input });
+                    blocks.push(ContentBlock::ToolUse {
+                        id,
+                        name: name_map.decode(&name),
+                        input,
+                    });
                 }
             }
         }
@@ -573,13 +585,14 @@ impl ModelProvider for AnthropicProvider {
     }
 
     async fn complete(&self, payload: &ContextPayload) -> Result<ModelOutput> {
+        let name_map = ToolWireNameMap::new(&payload.tools);
         let body = self.build_request_body(payload, false);
         let http_resp = self.send_response(&body).await?;
         let resp: Value = http_resp
             .json()
             .await
             .context("invalid JSON response from Anthropic provider")?;
-        Ok(self.parse_json_response(&resp))
+        Ok(self.parse_json_response(&resp, &name_map))
     }
 
     async fn complete_streaming(

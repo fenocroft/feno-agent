@@ -19,7 +19,8 @@
 │  • Forge webhooks (/v1/webhooks/*, /v1/events)     │ • Semaphore BYOM   │  │
 │                                                    │ • House-rule policy│  │
 │  • LLM HTTP APIs (vLLM / LM Studio / OpenAI /      │ • Host git push/PR │  │
-│    Ollama / llama.cpp / Anthropic) ◀────────────── │ • DNS-safe proxy   │  │
+│    Ollama / llama.cpp / Anthropic) ◀────────────── │ • Host MCP plugins │  │
+│                                                    │ • DNS-safe proxy   │  │
 │                                                    └─────────┬──────────┘  │
 └──────────────────────────────────────────────────────────────┼─────────────┘
                                                                │
@@ -27,7 +28,7 @@
                             rpc.sock / libkrun TSI / AF_VSOCK  │  proxy.sock
                                                                ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ Hearth Sandbox (Rootless Podman `crun` OR `libkrun` KVM MicroVM `krun`)    │
+│ Hearth Sandbox (`native` OS Sandbox | Rootless Podman | `libkrun` MicroVM) │
 │                                                                            │
 │  `hob-hearth` (Zero API keys, zero SSH keys/PATs, zero DB access)          │
 │  • Mutating runs: persistent primary hearth (`/workspace:rw`, `/cache:rw`) │
@@ -42,7 +43,7 @@
 | Crate | Binary / Lib | Role |
 | :--- | :--- | :--- |
 | `crates/hob-protocol` | `hob_protocol` | Pure-data shared crate: canonical turns, `BTreeMap` JSON schema canonicalization, `hobd.toml` config & validation, stateless MCP JSON-RPC 2.0 wire types, and control-plane REST/SSE DTOs. |
-| `crates/hob-hearth` | `hob-hearth` | Unprivileged guest RPC server baked into `Containerfile.hearth` (`localhost/hob-hearth:latest`). |
+| `crates/hob-hearth` | `hob-hearth` | Unprivileged guest RPC server run directly inside OS sandboxes (`hearth.kind = "native"`) or baked into `Containerfile.hearth` (`localhost/hob-hearth:latest`) for `podman` / `microvm`. |
 | `crates/hobd` | `hobd` | Privileged host orchestrator daemon (`systemd --user` service). |
 | `crates/hob` | `hob` | Thin CLI & `ratatui` TUI client (`init`, `doctor`, `tui`, `status`, `trigger`, `runs`, `logs -f`, `steer`, `approvals`, `approve`, `deny`, `cancel`) over `control.sock` or Bearer-authenticated TCP. |
 
@@ -50,40 +51,54 @@
 
 ## Six Architectural Invariants
 
-1. **Zero Secrets in the Hearth:** Sandboxes run with `--env-host=false` and never receive LLM API keys, Git SSH keys/PATs, webhook tokens, or `state.db`. Upstream git pushes and PR creation execute on the host inside `hobd` after house-rule policy checks.
+1. **Zero Secrets in the Hearth:** Sandboxes run with scrubbed environments and never receive LLM API keys, Git SSH keys/PATs, MCP plugin tokens, webhook tokens, or `state.db`. Upstream git pushes, PR creation, and external MCP plugins (`[mcp_plugins.<id>]`) execute exclusively on the host inside `hobd` after house-rule policy checks, and `stdio` MCP plugin children call `cmd.env_clear()` before re-injecting only explicit `env_passthrough` + `env_from_host` keys.
 2. **Zero Model Lifecycle Management:** `hobd` treats every model strictly as an external HTTP endpoint (`openai_chat`, `openai_responses`, or `anthropic_messages`), protected by per-provider `tokio::sync::Semaphore` concurrency limits so local GPUs are never hammered into OOM.
-3. **Byte-Identical Static Prompt Prefixes:** Tool lists, JSON schemas (`BTreeMap` recursive key sorting), and Tree-sitter repository maps (`(file_path, line_number)` ordering) serialize deterministically so vLLM/OpenAI KV prefix caches and Anthropic `cache_control` breakpoints stay warm across turns.
+3. **Byte-Identical Static Prompt Prefixes:** Tool lists (including `mcp.<id>.<tool>` plugin schemas encoded on LLM wires as `mcp__<id>__<tool>`), JSON schemas (`BTreeMap` recursive key sorting), and Tree-sitter repository maps (`(file_path, line_number)` ordering) serialize deterministically so vLLM/OpenAI KV prefix caches and Anthropic `cache_control` breakpoints stay warm across turns.
 4. **Crash-Only Single-Writer SQLite State:** All state lives in a single SQLite WAL database (`1` writer + `4` read-only connections) with idempotent `tool_receipts` so mid-turn crash recovery never double-executes external side effects.
 5. **No Orphaned Tool Calls:** Both crash recovery and context compaction preserve `ToolUse` -> `ToolResult` pairing boundaries and place `COMPACTION` checkpoints ahead of surviving turns.
 6. **Host-Enforced Network Policy:** All four sandbox network modes (`none`, `allowlist`, `public_only`, `unrestricted`) are enforced on the host boundary—including a DNS-rebinding-safe `CONNECT` proxy in `allowlist` mode that resolves DNS on the host, rejects all non-global IPv4/IPv6/IPv4-mapped addresses, and dials validated `SocketAddr`s directly.
 
 ---
 
-## Prerequisites
+## Hearth Sandbox Tiers & Prerequisites
 
-* **Linux** with rootless **Podman** (`podman` + `pasta` + `crun`), `git`, and `ripgrep` (`rg`).
+Each agent chooses one of three isolation tiers via `[agents.hearth] kind = "..."`:
+
+| Tier (`hearth.kind`) | Isolation Mechanism | Image / Binary Requirement |
+| :--- | :--- | :--- |
+| `"native"` | Zero-image OS process sandbox (`bubblewrap` / `bwrap` namespaces on Linux; Seatbelt `/usr/bin/sandbox-exec` seam on macOS) | `hob-hearth` binary (`HOB_HEARTH_BIN`, adjacent to `hobd`, `$PATH`, or `hearth.image` override) — **no Podman or OCI image required** |
+| `"podman"` | Rootless OCI containers (`podman --runtime=crun` + `pasta`) | `localhost/hob-hearth:latest` (`Containerfile.hearth`) |
+| `"microvm"` | Hardware-isolated KVM MicroVMs (`podman --runtime=krun` via `libkrun` + `/dev/kvm`) | `localhost/hob-hearth:latest` + `/dev/kvm` + `crun-krun` / `libkrun` |
+
+### Host Prerequisites
+* `git` and `ripgrep` (`rg`).
 * **Rust `1.94+`** (Edition `2024`) with a C/C++ toolchain (`gcc`, `g++`, `pkg-config`) for bundled SQLite & Tree-sitter grammars.
-* *(Optional — KVM Hardware MicroVMs)* `/dev/kvm` + `crun-krun` / `libkrun` (e.g. `sudo dnf install crun-krun libkrun` on Fedora) to run agents with `hearth.kind = "microvm"`.
+* **Sandbox runtime (one or more):**
+  * *For `hearth.kind = "native"`*: `bubblewrap` (`bwrap`) on Linux, or `/usr/bin/sandbox-exec` on macOS.
+  * *For `hearth.kind = "podman"`*: Rootless **Podman** (`podman` + `pasta` + `crun`).
+  * *For `hearth.kind = "microvm"`*: Rootless **Podman** + `/dev/kvm` + `crun-krun` / `libkrun` (e.g. `sudo dnf install crun-krun libkrun` on Fedora).
 
 ---
 
 ## Build & Install
 
-### 1. Build the Hearth Sandbox Image
-
-```bash
-podman build -f Containerfile.hearth -t localhost/hob-hearth:latest .
-```
-
-Both `hearth.kind = "podman"` (`--runtime=crun`) and `hearth.kind = "microvm"` (`--runtime=krun`) boot this same rootless image.
-
-### 2. Build & Install Host Binaries (`hobd` and `hob`)
+### 1. Build & Install Binaries (`hobd`, `hob`, and `hob-hearth`)
 
 ```bash
 cargo build --release --workspace
 cargo install --path crates/hobd
 cargo install --path crates/hob
+# Required for hearth.kind = "native" (optional for podman/microvm):
+cargo install --path crates/hob-hearth
 ```
+
+### 2. Build the Hearth Container Image (for `podman` & `microvm` tiers)
+
+```bash
+podman build -f Containerfile.hearth -t localhost/hob-hearth:latest .
+```
+
+Both `hearth.kind = "podman"` (`--runtime=crun`) and `hearth.kind = "microvm"` (`--runtime=krun`) boot this same rootless image. Agents configured with `hearth.kind = "native"` skip container images entirely.
 
 ---
 
@@ -96,11 +111,11 @@ Scaffold a validated starter `~/.config/hob/hobd.toml`, `~/.config/hob/prompts/c
 # (preserves existing files unless --force is passed; use --skip-systemd for containers/CI)
 hob init
 
-# Customize inference endpoints, repositories, and house-rule policies
+# Customize inference endpoints, repositories, MCP plugins, and house-rule policies
 $EDITOR ~/.config/hob/hobd.toml
 $EDITOR ~/.config/hob/prompts/core-maintainer.md
 
-# Verify config, git/rg, rootless Podman, hearth image, KVM/krun, provider TCP reachability & hobd health
+# Verify config, git/rg, native sandbox, Podman/hearth image, KVM/krun, MCP plugins, providers & hobd health
 hob doctor
 ```
 
@@ -108,7 +123,15 @@ Key configuration sections in `config/hobd.example.toml`:
 * **`[daemon]`** — Paths for `state.db`, bare `mirrors/`, ephemeral `worktrees/`, `control.sock` (`0600`), optional `control_tcp_bind` + `control_bearer_token_env` (for Tailscale/LAN remote CLI access), and optional `webhook_secret_env` for signed forge webhooks.
 * **`[providers.<name>]`** — `openai_chat` (vLLM, LM Studio, Ollama, `llama.cpp`, OpenAI), `openai_responses`, or `anthropic_messages` (with 3 explicit `cache_control` breakpoints) + `max_concurrency`.
 * **`[models.<profile>]`** — Context/output token budgets, temperature, and `compaction_trigger_ratio`.
-* **`[[agents]]`** — System prompt path, `gate_model` (triage), `worker_model`, optional `compactor_model`, optional `escalation_model` ("boggart" fallback after consecutive tool failures), `[agents.hearth]` (`podman` or `microvm` + `none` / `allowlist` / `public_only` / `unrestricted`), `[[agents.repos]]`, and `[agents.policy]` (`autonomous`, `require_approval`, `deny`).
+* **`[mcp_plugins.<id>]`** — Optional host-side external MCP servers (`transport = "stdio"` or `"http"`) with secret-scrubbed environment injection (`env_passthrough` + `env_from_host`) or HTTP `bearer_token_env`.
+* **`[[agents]]`** — System prompt path, `gate_model` (triage), `worker_model`, optional `compactor_model`, optional `escalation_model` ("boggart" fallback after consecutive tool failures), `[agents.hearth]` (`native`, `podman`, or `microvm` + `none` / `allowlist` / `public_only` / `unrestricted`), `[[agents.repos]]`, `[[agents.mcp]]`, and `[agents.policy]` (`autonomous`, `require_approval`, `deny`).
+
+### Host-Side MCP Plugins (`[mcp_plugins.<id>]` & `[[agents.mcp]]`)
+
+Attach external Model Context Protocol servers (Linear, Jira, GitHub, GitLab, Forgejo, Sentry, Notion, etc.) directly in `hobd.toml` while keeping credentials strictly on the host:
+* **Host-Only Execution & `cmd.env_clear()` Secret Scrubbing:** `transport = "stdio"` plugins spawn as managed child processes of `hobd` that immediately call `cmd.env_clear()` so `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `HOBD_CONTROL_TOKEN`, and SSH agent sockets never leak into third-party Node/Python MCP servers—only explicit `env_passthrough` keys and `env_from_host` mappings (`CHILD_VAR = "HOST_ENV_VAR"`) are injected. `transport = "http"` plugins connect from `hobd` using `bearer_token_env` and `extra_headers`.
+* **Canonical Namespacing & Wire Codec:** Tools from `[mcp_plugins.<id>]` are namespaced internally as `mcp.<id>.<tool>` (e.g. `mcp.linear.get_issue`) for `[agents.policy]` globs (`"mcp.linear.*"`) and `tool_receipts`, and automatically encoded/decoded on OpenAI and Anthropic wires as `mcp__<id>__<tool>` (`^[a-zA-Z0-9_-]{1,64}$`).
+* **Read-Only Run Filtering (`readonly_tools`):** Each `[[agents.mcp]]` attachment supports `expose_tools` and `readonly_tools` globs (with `trust_readonly_annotations = false` by default). During `readonly` runs, non-allowlisted plugin tools are stripped from the model's tool schema and rejected at dispatch.
 
 ### Signed Forge Webhooks & Multi-Forge PR/MR Creation
 

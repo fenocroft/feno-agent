@@ -46,6 +46,28 @@ max_output_tokens = 8192
 temperature = 0.0
 compaction_trigger_ratio = 0.75
 
+# --- Host-Side External MCP Plugins (Optional; credentials stay on host inside hobd) ---
+# [mcp_plugins.linear]
+# transport = "stdio"                        # "stdio" | "http"
+# command = "npx"
+# args = ["-y", "@linear/mcp-server"]
+# env_passthrough = ["PATH", "HOME"]         # cmd.env_clear() scrubs all other host secrets
+# startup_timeout_ms = 15000
+# call_timeout_ms = 30000
+# schema_cache_ttl_sec = 3600
+# max_output_bytes = 16384
+# [mcp_plugins.linear.env_from_host]         # Maps child_env_key = "HOST_ENV_VAR_NAME"
+# LINEAR_API_KEY = "HOB_LINEAR_API_KEY"
+#
+# [mcp_plugins.jira]
+# transport = "http"
+# url = "http://127.0.0.1:9100/mcp"
+# bearer_token_env = "HOB_JIRA_MCP_TOKEN"
+# extra_headers = {}
+# call_timeout_ms = 30000
+# schema_cache_ttl_sec = 3600
+# max_output_bytes = 16384
+
 # --- Agent (Hob) Definitions ---
 [[agents]]
 id = "core-maintainer"
@@ -60,8 +82,8 @@ max_steps_per_wake = 25
 lease_ms = 180000
 
 [agents.hearth]
-kind = "podman"                              # "podman" | "microvm" | "kvm"
-image = "localhost/hob-hearth:latest"
+kind = "podman"                              # "native" | "podman" | "microvm"
+image = "localhost/hob-hearth:latest"        # Container image ("podman"/"microvm") or optional hob-hearth path ("native")
 cpus = 4
 memory_mb = 8192
 max_ephemeral_workers = 3
@@ -89,7 +111,15 @@ docs_globs = ["README.md", "docs/**/*.md", "ARCHITECTURE.md"]
 # scm_api_base_url = "https://api.github.com" # Optional self-hosted forge API URL
 # webhook_secret_env = "HOBD_WEBHOOK_SECRET" # Optional per-repo webhook secret override
 
+# [[agents.mcp]]
+# plugin = "linear"                          # Attaches [mcp_plugins.linear] as `mcp.linear.<tool>`
+# readonly_tools = ["get_*", "list_*", "search_*"]
+# expose_tools = ["get_*", "list_*", "search_*", "create_comment", "update_issue"]
+# trust_readonly_annotations = false         # Require explicit `readonly_tools` allowlist unless opted in
+
 [agents.policy]
+# Host MCP plugin tools use `mcp.<plugin_id>.<tool>` globs (e.g. "mcp.linear.*", "mcp.linear.get_*",
+# "mcp.linear.create_comment", "mcp.linear.delete_*") across autonomous / require_approval / deny:
 autonomous = ["fs.*", "search.*", "shell.*", "git.history", "memory.*"]
 require_approval = ["git.remote.push_branch", "scm.open_pull_request"]
 deny = ["git.remote.force_push", "scm.merge_pull_request"]

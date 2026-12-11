@@ -757,26 +757,34 @@ pub struct NetworkPlan {
     pub requires_public_only_firewall: bool,
 }
 
-/// Builds host-enforced network CLI flags for all 4 `NetworkMode`s across `Podman` (`crun`) and `Microvm` (`krun`).
+/// Builds host-enforced network CLI flags for all 4 `NetworkMode`s across `Native`, `Podman` (`crun`), and `Microvm` (`krun`).
 pub fn build_network_args(
     kind: HearthKind,
     mode: NetworkMode,
     proxy_endpoint: Option<&ProxyEndpointSpec>,
 ) -> Result<NetworkPlan> {
     if kind == HearthKind::Kvm {
-        bail!("HearthKind::Kvm is reserved for v2; use Podman or Microvm");
+        bail!("HearthKind::Kvm is reserved for v2; use Native, Podman, or Microvm");
     }
 
     match mode {
         NetworkMode::None => Ok(NetworkPlan {
-            podman_args: vec!["--network=none".to_string()],
+            podman_args: if kind == HearthKind::Native {
+                vec!["--unshare-net".to_string()]
+            } else {
+                vec!["--network=none".to_string()]
+            },
             guest_env: Vec::new(),
             hearth_args: Vec::new(),
             requires_allowlist_proxy: false,
             requires_public_only_firewall: false,
         }),
         NetworkMode::Allowlist => {
-            let mut podman_args = vec!["--network=none".to_string()];
+            let mut podman_args = if kind == HearthKind::Native {
+                vec!["--unshare-net".to_string()]
+            } else {
+                vec!["--network=none".to_string()]
+            };
             let bridge_uri = match (kind, proxy_endpoint) {
                 (HearthKind::Podman, Some(ProxyEndpointSpec::Unix { host_path })) => {
                     podman_args.push("--volume".to_string());
@@ -808,6 +816,23 @@ pub fn build_network_args(
                 (HearthKind::Microvm, None) => {
                     format!("vsock://{DEFAULT_VSOCK_PROXY_PORT}")
                 }
+                (HearthKind::Native, Some(ProxyEndpointSpec::Unix { host_path })) => {
+                    podman_args.push("--bind".to_string());
+                    podman_args.push(host_path.display().to_string());
+                    podman_args.push("/run/hob/proxy.sock".to_string());
+                    "unix:///run/hob/proxy.sock".to_string()
+                }
+                (HearthKind::Native, Some(ProxyEndpointSpec::Tcp(addr))) => {
+                    format!("tcp://{addr}")
+                }
+                (HearthKind::Native, Some(ProxyEndpointSpec::Vsock { .. })) => {
+                    bail!("HearthKind::Native cannot use AF_VSOCK proxy_endpoint");
+                }
+                (HearthKind::Native, None) => {
+                    bail!(
+                        "HearthKind::Native in NetworkMode::Allowlist requires a Unix proxy_endpoint"
+                    );
+                }
                 (HearthKind::Kvm, _) => unreachable!(),
             };
 
@@ -835,8 +860,10 @@ pub fn build_network_args(
             if kind == HearthKind::Microvm {
                 podman_args.push("--annotation=krun.use_passt=1".to_string());
             }
-            podman_args
-                .push("--network=pasta:--no-map-gw,--dns-forward,169.254.1.1".to_string());
+            if kind != HearthKind::Native {
+                podman_args
+                    .push("--network=pasta:--no-map-gw,--dns-forward,169.254.1.1".to_string());
+            }
 
             Ok(NetworkPlan {
                 podman_args,
@@ -851,7 +878,9 @@ pub fn build_network_args(
             if kind == HearthKind::Microvm {
                 podman_args.push("--annotation=krun.use_passt=1".to_string());
             }
-            podman_args.push("--network=pasta".to_string());
+            if kind != HearthKind::Native {
+                podman_args.push("--network=pasta".to_string());
+            }
 
             Ok(NetworkPlan {
                 podman_args,

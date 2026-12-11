@@ -527,11 +527,11 @@ notify_webhooks = []
     // Verify mutating tools were stripped from readonly tool list.
     {
         let ro_tools = readonly_tool_names.lock().unwrap().clone();
-        assert!(ro_tools.contains(&"shell.exec".to_string()));
-        assert!(ro_tools.contains(&"search.file_outline".to_string()));
-        assert!(!ro_tools.contains(&"fs.apply_patch".to_string()));
-        assert!(!ro_tools.contains(&"git.remote.push_branch".to_string()));
-        assert!(!ro_tools.contains(&"scm.open_pull_request".to_string()));
+        assert!(ro_tools.contains(&"shell__exec".to_string()));
+        assert!(ro_tools.contains(&"search__file_outline".to_string()));
+        assert!(!ro_tools.contains(&"fs__apply_patch".to_string()));
+        assert!(!ro_tools.contains(&"git__remote__push_branch".to_string()));
+        assert!(!ro_tools.contains(&"scm__open_pull_request".to_string()));
     }
 
     // Verify separate guest kernel (`uname -r` != host `uname -r`) and `Read-only file system` on `/workspace`.
@@ -746,6 +746,7 @@ async fn live_kvm_microvm_krun_public_only_passt_rpc_and_private_egress_block() 
             allowed_domains: vec![],
         },
         repos: vec![],
+        mcp: vec![],
         policy: PolicyConfig {
             autonomous: vec!["shell.*".into(), "fs.*".into()],
             require_approval: vec![],

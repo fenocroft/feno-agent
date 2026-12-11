@@ -476,6 +476,7 @@ def summarize_all(collector: MetricsCollector) -> dict:
                 allowed_domains: Vec::new(),
             },
             repos: vec![repo_cfg.clone()],
+            mcp: Vec::new(),
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into()],
                 require_approval: Vec::new(),

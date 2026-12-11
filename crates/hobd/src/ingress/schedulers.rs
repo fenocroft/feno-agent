@@ -579,6 +579,7 @@ mod tests {
                 allowed_domains: vec![],
             },
             repos: vec![repo.clone()],
+            mcp: vec![],
             policy: PolicyConfig {
                 autonomous: vec!["*".into()],
                 require_approval: vec![],

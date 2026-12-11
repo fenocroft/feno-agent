@@ -2,13 +2,13 @@ pub use crate::{
     PolicyDecision, PolicyEvaluator, PullRequestSpec, ScmProvider, ToolCallContext, ToolRouter,
 };
 
-use crate::{ContextProvider, HearthManager, store::StateStore};
+use crate::{ContextProvider, HearthManager, mcp_host::McpPluginManager, store::StateStore};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use hob_protocol::{
-    AgentConfig, HobConfig, PolicyConfig, RepoConfig, RunMode, ScmKind, ToolSpec,
-    canonicalize_tool_specs, expand_path, is_mutating_tool_name,
+    AgentConfig, AgentMcpAttachment, HobConfig, PolicyConfig, RepoConfig, RunMode, ScmKind,
+    ToolSpec, canonicalize_tool_specs, expand_path, is_mutating_tool_name,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -134,14 +134,22 @@ pub fn summarize_tool_risk(tool_name: &str, args: &Value) -> String {
         "branch",
         "head_branch",
         "base_branch",
+        "issue_id",
+        "id",
+        "key",
+        "project",
         "title",
         "topic",
         "path",
         "cmd",
     ] {
-        if let Some(val) = args.get(key).and_then(Value::as_str) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
+        if let Some(val) = args.get(key) {
+            let scalar = match val {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+            if let Some(trimmed) = scalar.filter(|s| !s.is_empty()) {
                 let display: String = trimmed.chars().take(80).collect();
                 details.push(format!("{key}={display}"));
             }
@@ -802,7 +810,7 @@ pub fn is_host_tool(tool_name: &str) -> bool {
             | "memory.upsert_note"
             | "git.remote.push_branch"
             | "scm.open_pull_request"
-    )
+    ) || tool_name.starts_with("mcp.")
 }
 
 /// Returns the canonicalized host-only `ToolSpec` definitions for `mode`.
@@ -968,6 +976,8 @@ pub struct HostAndHearthToolRouter {
     scm: Arc<dyn ScmProvider>,
     workspace_root: PathBuf,
     agent_repos: HashMap<String, Vec<RepoConfig>>,
+    agent_mcp: HashMap<String, Vec<AgentMcpAttachment>>,
+    mcp_plugins: Option<Arc<McpPluginManager>>,
     allowed_protected_branches: HashMap<String, HashSet<String>>,
 }
 
@@ -981,8 +991,10 @@ impl HostAndHearthToolRouter {
         agents: &[AgentConfig],
     ) -> Self {
         let mut agent_repos = HashMap::with_capacity(agents.len());
+        let mut agent_mcp = HashMap::with_capacity(agents.len());
         for agent in agents {
             agent_repos.insert(agent.id.clone(), agent.repos.clone());
+            agent_mcp.insert(agent.id.clone(), agent.mcp.clone());
         }
         Self {
             store,
@@ -991,6 +1003,8 @@ impl HostAndHearthToolRouter {
             scm,
             workspace_root,
             agent_repos,
+            agent_mcp,
+            mcp_plugins: None,
             allowed_protected_branches: HashMap::new(),
         }
     }
@@ -1002,14 +1016,25 @@ impl HostAndHearthToolRouter {
         scm: Arc<dyn ScmProvider>,
         cfg: &HobConfig,
     ) -> Self {
-        Self::new(
+        let mut router = Self::new(
             store,
             context,
             hearth,
             scm,
             expand_path(&cfg.daemon.worktree_dir),
             &cfg.agents,
-        )
+        );
+        if !cfg.mcp_plugins.is_empty()
+            && let Ok(mgr) = McpPluginManager::from_configs(&cfg.mcp_plugins, Client::new())
+        {
+            router = router.with_mcp_plugins(Arc::new(mgr));
+        }
+        router
+    }
+
+    pub fn with_mcp_plugins(mut self, mcp_plugins: Arc<McpPluginManager>) -> Self {
+        self.mcp_plugins = Some(mcp_plugins);
+        self
     }
 
     /// Explicitly permits pushing directly to a specific branch for `(agent_id, branch)`.
@@ -1449,11 +1474,34 @@ impl ToolRouter for HostAndHearthToolRouter {
         let guest_specs = self.hearth.list_tools(agent_id, mode).await?;
         let host_specs = host_tool_specs(mode);
 
+        let mut mcp_specs = Vec::new();
+        if let Some(ref mgr) = self.mcp_plugins
+            && let Some(attachments) = self.agent_mcp.get(agent_id)
+        {
+            for att in attachments {
+                match mgr
+                    .tool_specs_for_agent(std::slice::from_ref(att), mode)
+                    .await
+                {
+                    Ok(mut plugin_tools) => mcp_specs.append(&mut plugin_tools),
+                    Err(err) => {
+                        warn!(
+                            agent_id = %agent_id,
+                            plugin = %att.plugin,
+                            error = ?err,
+                            "Failed discovering tools from attached host MCP plugin; omitting unavailable plugin tools"
+                        );
+                    }
+                }
+            }
+        }
+
         let host_names: HashSet<String> = host_specs.iter().map(|s| s.name.clone()).collect();
         let combined = guest_specs
             .into_iter()
             .filter(|g| !host_names.contains(&g.name))
-            .chain(host_specs);
+            .chain(host_specs)
+            .chain(mcp_specs.into_iter().filter(|m| !host_names.contains(&m.name)));
 
         Ok(canonicalize_tool_specs(combined))
     }
@@ -1489,6 +1537,30 @@ impl ToolRouter for HostAndHearthToolRouter {
             "memory.upsert_note" => self.exec_memory_upsert_note(ctx, args).await,
             "git.remote.push_branch" => self.exec_git_push_branch(ctx, args).await,
             "scm.open_pull_request" => self.exec_scm_open_pr(ctx, args).await,
+            mcp_tool if mcp_tool.starts_with("mcp.") => {
+                let mgr = self.mcp_plugins.as_ref().ok_or_else(|| {
+                    anyhow!("no host MCP plugin manager configured to dispatch '{tool_name}'")
+                })?;
+                let attachments = self
+                    .agent_mcp
+                    .get(&ctx.agent_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let out = mgr
+                    .dispatch(attachments, ctx.mode, tool_name, args)
+                    .await?;
+                if out.is_error {
+                    let err_msg = format!("MCP_TOOL_ERROR ({tool_name}): {}", out.content);
+                    self.store
+                        .record_tool_receipt(&ctx.run_id, &ctx.call_id, tool_name, &err_msg, true)
+                        .await?;
+                    bail!("{err_msg}");
+                }
+                self.store
+                    .record_tool_receipt(&ctx.run_id, &ctx.call_id, tool_name, &out.content, false)
+                    .await?;
+                Ok(out.content)
+            }
             _ => {
                 let res = self
                     .hearth
@@ -1766,6 +1838,7 @@ mod tests {
                 allowed_domains: vec![],
             },
             repos: vec![repo_cfg.clone()],
+            mcp: vec![],
             policy: PolicyConfig {
                 autonomous: vec!["*".into()],
                 require_approval: vec![],

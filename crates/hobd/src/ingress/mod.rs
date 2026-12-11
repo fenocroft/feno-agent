@@ -538,6 +538,7 @@ mod tests {
                 allowed_domains: vec![],
             },
             repos: vec![],
+            mcp: vec![],
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into()],
                 require_approval: vec![],

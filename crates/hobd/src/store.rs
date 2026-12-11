@@ -137,6 +137,73 @@ fn sanitize_fts5_query(raw: &str) -> Option<String> {
     }
 }
 
+async fn migrate_agents_hearth_kind_if_needed(writer: &SqlitePool) -> Result<()> {
+    let agents_sql: Option<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'agents'",
+    )
+    .fetch_optional(writer)
+    .await?;
+
+    let Some(ddl) = agents_sql else {
+        return Ok(());
+    };
+    if ddl.contains("'native'") {
+        return Ok(());
+    }
+
+    use sqlx::Acquire;
+    let mut conn = writer.acquire().await?;
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await?;
+
+    let migrate_res: Result<()> = async {
+        let mut tx = conn.begin().await?;
+        sqlx::query("DROP TABLE IF EXISTS agents_new")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "CREATE TABLE agents_new (
+                id                TEXT PRIMARY KEY,
+                name              TEXT NOT NULL UNIQUE,
+                hearth_kind       TEXT NOT NULL CHECK (hearth_kind IN ('native', 'podman', 'microvm', 'kvm')),
+                primary_ref       TEXT,
+                status            TEXT NOT NULL CHECK (status IN ('IDLE', 'RUNNING', 'PAUSED', 'ERROR')),
+                static_prefix_sha TEXT,
+                next_heartbeat_at INTEGER,
+                created_at        INTEGER NOT NULL
+            )",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO agents_new
+                (id, name, hearth_kind, primary_ref, status, static_prefix_sha, next_heartbeat_at, created_at)
+             SELECT id, name, hearth_kind, primary_ref, status, static_prefix_sha, next_heartbeat_at, created_at
+             FROM agents",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DROP TABLE agents")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("ALTER TABLE agents_new RENAME TO agents")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+
+    let fk_res = sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await;
+
+    migrate_res.context("failed migrating agents.hearth_kind CHECK constraint for 'native'")?;
+    fk_res.context("failed re-enabling PRAGMA foreign_keys = ON after agents migration")?;
+    Ok(())
+}
+
 impl StateStore {
     pub async fn open(db_path: &Path) -> Result<Self> {
         if let Some(parent) = db_path.parent()
@@ -167,6 +234,8 @@ impl StateStore {
             .execute(&writer)
             .await
             .context("failed to apply v1 SQLite WAL schema")?;
+
+        migrate_agents_hearth_kind_if_needed(&writer).await?;
 
         // Automatically upgrade pre-existing state.db files created before `diff_preview` existed.
         let _ = sqlx::query("ALTER TABLE approvals ADD COLUMN diff_preview TEXT")

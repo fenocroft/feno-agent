@@ -10,7 +10,7 @@
 CREATE TABLE IF NOT EXISTS agents (
     id                TEXT PRIMARY KEY,
     name              TEXT NOT NULL UNIQUE,
-    hearth_kind       TEXT NOT NULL CHECK (hearth_kind IN ('podman', 'microvm', 'kvm')),
+    hearth_kind       TEXT NOT NULL CHECK (hearth_kind IN ('native', 'podman', 'microvm', 'kvm')),
     primary_ref       TEXT,                     -- Container/VM ID of persistent primary hearth
     status            TEXT NOT NULL CHECK (status IN ('IDLE', 'RUNNING', 'PAUSED', 'ERROR')),
     static_prefix_sha TEXT,

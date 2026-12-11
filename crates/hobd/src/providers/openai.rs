@@ -1,4 +1,7 @@
-use super::{SseFrameReader, emit_output_deltas, response_is_event_stream};
+use super::{
+    SseFrameReader, ToolWireNameMap, emit_output_deltas, encode_wire_tool_name,
+    response_is_event_stream,
+};
 use crate::{ModelProvider, StreamDeltaCallback};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -164,7 +167,7 @@ impl OpenAiProvider {
         }
     }
 
-    fn build_chat_body(&self, payload: &ContextPayload, stream: bool) -> Result<Value> {
+    pub(crate) fn build_chat_body(&self, payload: &ContextPayload, stream: bool) -> Result<Value> {
         let mut messages = Vec::with_capacity(payload.turns.len() + 2);
         messages.push(json!({
             "role": "system",
@@ -233,7 +236,7 @@ impl OpenAiProvider {
                                     "id": id,
                                     "type": "function",
                                     "function": {
-                                        "name": name,
+                                        "name": encode_wire_tool_name(name),
                                         "arguments": serde_json::to_string(&canonical_input)?,
                                     }
                                 }));
@@ -264,7 +267,7 @@ impl OpenAiProvider {
                 json!({
                     "type": "function",
                     "function": {
-                        "name": t.name,
+                        "name": encode_wire_tool_name(&t.name),
                         "description": t.description,
                         "parameters": t.json_schema,
                     }
@@ -293,7 +296,7 @@ impl OpenAiProvider {
         Ok(body)
     }
 
-    fn parse_chat_response(&self, resp: &Value) -> ModelOutput {
+    fn parse_chat_response(&self, resp: &Value, name_map: &ToolWireNameMap) -> ModelOutput {
         let choice = &resp["choices"][0];
         let msg = &choice["message"];
         let mut blocks = Vec::new();
@@ -332,12 +335,10 @@ impl OpenAiProvider {
             for call in calls {
                 let raw_args = call["function"]["arguments"].as_str().unwrap_or("{}");
                 let parsed_args = Self::parse_tool_arguments(raw_args);
+                let raw_name = call["function"]["name"].as_str().unwrap_or_default();
                 blocks.push(ContentBlock::ToolUse {
                     id: call["id"].as_str().unwrap_or_default().to_string(),
-                    name: call["function"]["name"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string(),
+                    name: name_map.decode(raw_name),
                     input: parsed_args,
                 });
             }
@@ -372,11 +373,12 @@ impl OpenAiProvider {
     }
 
     async fn complete_chat(&self, payload: &ContextPayload) -> Result<ModelOutput> {
+        let name_map = ToolWireNameMap::new(&payload.tools);
         let body = self.build_chat_body(payload, false)?;
         let resp = self
             .send_json(format!("{}/chat/completions", self.base_url), &body)
             .await?;
-        Ok(self.parse_chat_response(&resp))
+        Ok(self.parse_chat_response(&resp, &name_map))
     }
 
     async fn complete_chat_streaming(
@@ -384,6 +386,7 @@ impl OpenAiProvider {
         payload: &ContextPayload,
         cb: StreamDeltaCallback,
     ) -> Result<ModelOutput> {
+        let name_map = ToolWireNameMap::new(&payload.tools);
         let body = self.build_chat_body(payload, true)?;
         let url = format!("{}/chat/completions", self.base_url);
         let http_resp = match self.try_send_response(&url, &body).await? {
@@ -405,7 +408,7 @@ impl OpenAiProvider {
                 .json()
                 .await
                 .context("invalid JSON response from OpenAI provider")?;
-            let out = self.parse_chat_response(&resp);
+            let out = self.parse_chat_response(&resp, &name_map);
             emit_output_deltas(&out, &cb);
             return Ok(out);
         }
@@ -503,7 +506,8 @@ impl OpenAiProvider {
                                 entry.name.push_str(name_part);
                                 if !entry.emitted_name {
                                     entry.emitted_name = true;
-                                    cb(DeltaKind::ToolCall, &entry.name);
+                                    let decoded = name_map.decode(&entry.name);
+                                    cb(DeltaKind::ToolCall, &decoded);
                                 }
                             }
                             if let Some(arg_part) = func["arguments"].as_str()
@@ -531,7 +535,7 @@ impl OpenAiProvider {
             let parsed_args = Self::parse_tool_arguments(&tc.arguments);
             blocks.push(ContentBlock::ToolUse {
                 id: tc.id,
-                name: tc.name,
+                name: name_map.decode(&tc.name),
                 input: parsed_args,
             });
         }
@@ -556,7 +560,11 @@ impl OpenAiProvider {
         })
     }
 
-    fn build_responses_body(&self, payload: &ContextPayload, stream: bool) -> Result<Value> {
+    pub(crate) fn build_responses_body(
+        &self,
+        payload: &ContextPayload,
+        stream: bool,
+    ) -> Result<Value> {
         let mut input_items: Vec<Value> = Vec::with_capacity(payload.turns.len() * 2);
 
         for turn in &payload.turns {
@@ -609,7 +617,7 @@ impl OpenAiProvider {
                                 call_items.push(json!({
                                     "type": "function_call",
                                     "call_id": id,
-                                    "name": name,
+                                    "name": encode_wire_tool_name(name),
                                     "arguments": serde_json::to_string(&canonical_input)?,
                                 }));
                             }
@@ -634,7 +642,7 @@ impl OpenAiProvider {
             .map(|t| {
                 json!({
                     "type": "function",
-                    "name": t.name,
+                    "name": encode_wire_tool_name(&t.name),
                     "description": t.description,
                     "parameters": t.json_schema,
                 })
@@ -662,7 +670,7 @@ impl OpenAiProvider {
         Ok(body)
     }
 
-    fn parse_responses_response(&self, resp: &Value) -> ModelOutput {
+    fn parse_responses_response(&self, resp: &Value, name_map: &ToolWireNameMap) -> ModelOutput {
         let mut blocks = Vec::new();
         if let Some(output_arr) = resp["output"].as_array() {
             for item in output_arr {
@@ -710,12 +718,12 @@ impl OpenAiProvider {
                             .or_else(|| item["id"].as_str())
                             .unwrap_or_default()
                             .to_string();
-                        let name = item["name"].as_str().unwrap_or_default().to_string();
+                        let raw_name = item["name"].as_str().unwrap_or_default();
                         let raw_args = item["arguments"].as_str().unwrap_or("{}");
                         let parsed_args = Self::parse_tool_arguments(raw_args);
                         blocks.push(ContentBlock::ToolUse {
                             id: call_id,
-                            name,
+                            name: name_map.decode(raw_name),
                             input: parsed_args,
                         });
                     }
@@ -761,11 +769,12 @@ impl OpenAiProvider {
     }
 
     async fn complete_responses(&self, payload: &ContextPayload) -> Result<ModelOutput> {
+        let name_map = ToolWireNameMap::new(&payload.tools);
         let body = self.build_responses_body(payload, false)?;
         let resp = self
             .send_json(format!("{}/responses", self.base_url), &body)
             .await?;
-        Ok(self.parse_responses_response(&resp))
+        Ok(self.parse_responses_response(&resp, &name_map))
     }
 
     async fn complete_responses_streaming(
@@ -773,6 +782,7 @@ impl OpenAiProvider {
         payload: &ContextPayload,
         cb: StreamDeltaCallback,
     ) -> Result<ModelOutput> {
+        let name_map = ToolWireNameMap::new(&payload.tools);
         let body = self.build_responses_body(payload, true)?;
         let url = format!("{}/responses", self.base_url);
         let http_resp = self.send_response(&url, &body).await?;
@@ -782,7 +792,7 @@ impl OpenAiProvider {
                 .json()
                 .await
                 .context("invalid JSON response from OpenAI provider")?;
-            let out = self.parse_responses_response(&resp);
+            let out = self.parse_responses_response(&resp, &name_map);
             emit_output_deltas(&out, &cb);
             return Ok(out);
         }
@@ -852,7 +862,8 @@ impl OpenAiProvider {
                             let initial_args =
                                 item["arguments"].as_str().unwrap_or_default().to_string();
                             let emitted_name = if !name.is_empty() {
-                                cb(DeltaKind::ToolCall, &name);
+                                let decoded = name_map.decode(&name);
+                                cb(DeltaKind::ToolCall, &decoded);
                                 true
                             } else {
                                 false
@@ -971,7 +982,8 @@ impl OpenAiProvider {
                                 }
                                 if !fc.emitted_name && !fc.name.is_empty() {
                                     fc.emitted_name = true;
-                                    cb(DeltaKind::ToolCall, &fc.name);
+                                    let decoded = name_map.decode(&fc.name);
+                                    cb(DeltaKind::ToolCall, &decoded);
                                 }
                                 if fc.arguments.is_empty()
                                     && let Some(args) = item["arguments"].as_str()
@@ -1026,7 +1038,7 @@ impl OpenAiProvider {
                 };
                 blocks.push(ContentBlock::ToolUse {
                     id,
-                    name: fc.name,
+                    name: name_map.decode(&fc.name),
                     input: Self::parse_tool_arguments(&fc.arguments),
                 });
             }
@@ -1034,7 +1046,7 @@ impl OpenAiProvider {
         };
 
         if let Some(resp_val) = completed_response {
-            let mut out = self.parse_responses_response(&resp_val);
+            let mut out = self.parse_responses_response(&resp_val, &name_map);
             if out.blocks.is_empty() {
                 out.blocks = assemble_streamed_blocks(
                     reasoning_buf,

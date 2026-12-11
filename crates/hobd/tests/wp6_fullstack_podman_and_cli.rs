@@ -416,10 +416,10 @@ notify_webhooks = []
     // Verify mutating tools were stripped from readonly tool list!
     {
         let ro_tools = readonly_tool_names.lock().unwrap().clone();
-        assert!(ro_tools.contains(&"search.file_outline".to_string()));
-        assert!(!ro_tools.contains(&"fs.apply_patch".to_string()));
-        assert!(!ro_tools.contains(&"git.remote.push_branch".to_string()));
-        assert!(!ro_tools.contains(&"scm.open_pull_request".to_string()));
+        assert!(ro_tools.contains(&"search__file_outline".to_string()));
+        assert!(!ro_tools.contains(&"fs__apply_patch".to_string()));
+        assert!(!ro_tools.contains(&"git__remote__push_branch".to_string()));
+        assert!(!ro_tools.contains(&"scm__open_pull_request".to_string()));
     }
 
     // 6. Exercise `mutating` run on persistent primary Podman container + `logs -f` + `steer` + `approve`.

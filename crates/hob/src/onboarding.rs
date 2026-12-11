@@ -1,12 +1,14 @@
 use crate::{client::ControlClient, format::format_duration_ms};
 use anyhow::{Context, Result};
 use futures_util::future::join_all;
-use hob_protocol::{HearthKind, HobConfig, ProviderConfig, expand_path};
+use hob_protocol::{
+    HearthKind, HobConfig, McpPluginConfig, McpPluginTransportKind, ProviderConfig, expand_path,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::{net::TcpStream, process::Command};
@@ -197,7 +199,7 @@ max_steps_per_wake = 25
 lease_ms = 180000
 
 [agents.hearth]
-kind = "podman"                              # "podman" (crun) | "microvm" (libkrun KVM)
+kind = "podman"                              # "native" | "podman" (crun) | "microvm" (libkrun KVM)
 image = "localhost/hob-hearth:latest"
 cpus = 2
 memory_mb = 4096
@@ -286,17 +288,28 @@ WantedBy=default.target
     )
 }
 
-/// Runs all 7 preflight checks (`config`, `host_tools`, `podman`, `hearth_image`,
-/// `microvm_krun`, `providers`, `daemon`) and returns a structured [`DoctorReport`].
+/// Runs preflight checks (`config`, `host_tools`, `native_sandbox`, `podman`, `hearth_image`,
+/// `microvm_krun`, `mcp_plugins`, `providers`, `daemon`) and returns a structured [`DoctorReport`].
 pub async fn run_doctor(client: &ControlClient, config_arg: &Path) -> DoctorReport {
     let config_path = expand_path(&config_arg.to_string_lossy());
     let (config_check, loaded_cfg) = check_config(&config_path);
 
-    let (host_tools_check, podman_check, hearth_image_check, microvm_check, providers_check, daemon_check) = tokio::join!(
+    let (
+        host_tools_check,
+        native_sandbox_check,
+        podman_check,
+        hearth_image_check,
+        microvm_check,
+        mcp_plugins_check,
+        providers_check,
+        daemon_check,
+    ) = tokio::join!(
         check_host_tools(),
-        check_podman(),
+        check_native_sandbox(loaded_cfg.as_ref()),
+        check_podman(loaded_cfg.as_ref()),
         check_hearth_images(loaded_cfg.as_ref()),
         check_microvm_krun(loaded_cfg.as_ref()),
+        check_mcp_plugins(loaded_cfg.as_ref()),
         check_providers(loaded_cfg.as_ref()),
         check_daemon(client),
     );
@@ -304,9 +317,11 @@ pub async fn run_doctor(client: &ControlClient, config_arg: &Path) -> DoctorRepo
     DoctorReport::from_checks(vec![
         config_check,
         host_tools_check,
+        native_sandbox_check,
         podman_check,
         hearth_image_check,
         microvm_check,
+        mcp_plugins_check,
         providers_check,
         daemon_check,
     ])
@@ -407,37 +422,246 @@ async fn check_host_tools() -> DoctorCheck {
     }
 }
 
-async fn check_podman() -> DoctorCheck {
+fn config_uses_container_hearth(cfg: Option<&HobConfig>) -> bool {
+    match cfg {
+        None => true,
+        Some(c) => c
+            .agents
+            .iter()
+            .any(|a| matches!(a.hearth.kind, HearthKind::Podman | HearthKind::Microvm)),
+    }
+}
+
+fn non_container_optional_reason(cfg: Option<&HobConfig>) -> &'static str {
+    match cfg {
+        Some(c)
+            if !c.agents.is_empty()
+                && c.agents.iter().all(|a| a.hearth.kind == HearthKind::Native) =>
+        {
+            "optional: all configured agents use hearth.kind = \"native\""
+        }
+        _ => "optional: no configured agents use hearth.kind = \"podman\" or \"microvm\"",
+    }
+}
+
+fn find_on_path(program: &str) -> Option<PathBuf> {
+    let path_os = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_os) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if candidate.exists() && !candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn discover_hob_hearth_bin(cfg: Option<&HobConfig>) -> Result<Option<PathBuf>, String> {
+    if let Ok(raw_env) = std::env::var("HOB_HEARTH_BIN") {
+        let trimmed = raw_env.trim();
+        if !trimmed.is_empty() {
+            let expanded = expand_path(trimmed);
+            if expanded.exists() && !expanded.is_dir() {
+                return Ok(Some(expanded));
+            }
+            return Err(format!(
+                "HOB_HEARTH_BIN={} does not exist",
+                expanded.display()
+            ));
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        let adjacent = exe_dir.join("hob-hearth");
+        if adjacent.exists() && !adjacent.is_dir() {
+            return Ok(Some(adjacent));
+        }
+        if exe_dir.file_name().is_some_and(|n| n == "deps")
+            && let Some(parent_dir) = exe_dir.parent()
+        {
+            let parent_adjacent = parent_dir.join("hob-hearth");
+            if parent_adjacent.exists() && !parent_adjacent.is_dir() {
+                return Ok(Some(parent_adjacent));
+            }
+        }
+    }
+
+    if let Some(found) = find_on_path("hob-hearth") {
+        return Ok(Some(found));
+    }
+
+    if let Some(c) = cfg {
+        for agent in &c.agents {
+            if agent.hearth.kind == HearthKind::Native {
+                let custom = agent.hearth.image.trim();
+                if !custom.is_empty() && !custom.contains(':') {
+                    let expanded = expand_path(custom);
+                    if expanded.exists() && !expanded.is_dir() {
+                        return Ok(Some(expanded));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+async fn probe_os_native_sandbox() -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let seatbelt = Path::new("/usr/bin/sandbox-exec");
+        if seatbelt.exists() && !seatbelt.is_dir() {
+            Ok("/usr/bin/sandbox-exec present".to_string())
+        } else {
+            Err("/usr/bin/sandbox-exec not found".to_string())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        command_version_first_line("bwrap", &["--version"])
+            .await
+            .map_err(|e| format!("bwrap not available ({e})"))
+    }
+}
+
+async fn check_native_sandbox(cfg: Option<&HobConfig>) -> DoctorCheck {
+    let requires_native = cfg.is_some_and(|c| {
+        c.agents
+            .iter()
+            .any(|a| a.hearth.kind == HearthKind::Native)
+    });
+
+    let sandbox_res = probe_os_native_sandbox().await;
+    let hearth_bin_res = discover_hob_hearth_bin(cfg);
+
+    match (sandbox_res, hearth_bin_res) {
+        (Ok(sandbox_ver), Ok(Some(hearth_bin))) => DoctorCheck {
+            name: "native_sandbox".to_string(),
+            status: "ok".to_string(),
+            detail: format!("{sandbox_ver}; hob-hearth={}", hearth_bin.display()),
+        },
+        (Err(sandbox_err), hearth_res) => {
+            let mut issues = vec![sandbox_err];
+            match hearth_res {
+                Ok(Some(_)) => {}
+                Ok(None) => issues.push(
+                    "hob-hearth binary not found via HOB_HEARTH_BIN, adjacent to exe, or $PATH"
+                        .to_string(),
+                ),
+                Err(env_err) => issues.push(env_err),
+            }
+            let status = if requires_native { "fail" } else { "warn" };
+            let suffix = if requires_native {
+                "required by agent with hearth.kind = \"native\""
+            } else {
+                "optional (only needed for hearth.kind = \"native\")"
+            };
+            DoctorCheck {
+                name: "native_sandbox".to_string(),
+                status: status.to_string(),
+                detail: format!("{} ({suffix})", issues.join("; ")),
+            }
+        }
+        (Ok(sandbox_ver), Ok(None)) => {
+            let suffix = if requires_native {
+                "install `hob-hearth` on $PATH or set HOB_HEARTH_BIN"
+            } else {
+                "optional (only needed for hearth.kind = \"native\")"
+            };
+            DoctorCheck {
+                name: "native_sandbox".to_string(),
+                status: "warn".to_string(),
+                detail: format!(
+                    "{sandbox_ver}; hob-hearth binary not found via HOB_HEARTH_BIN, adjacent to exe, or $PATH ({suffix})"
+                ),
+            }
+        }
+        (Ok(sandbox_ver), Err(env_err)) => {
+            let suffix = if requires_native {
+                "set HOB_HEARTH_BIN to a valid `hob-hearth` binary"
+            } else {
+                "optional (only needed for hearth.kind = \"native\")"
+            };
+            DoctorCheck {
+                name: "native_sandbox".to_string(),
+                status: "warn".to_string(),
+                detail: format!("{sandbox_ver}; {env_err} ({suffix})"),
+            }
+        }
+    }
+}
+
+async fn check_podman(cfg: Option<&HobConfig>) -> DoctorCheck {
+    let uses_container = config_uses_container_hearth(cfg);
     match Command::new("podman").arg("info").output().await {
         Ok(out) if out.status.success() => DoctorCheck {
             name: "podman".to_string(),
             status: "ok".to_string(),
-            detail: "rootless `podman info` succeeded".to_string(),
+            detail: if uses_container {
+                "rootless `podman info` succeeded".to_string()
+            } else {
+                format!(
+                    "rootless `podman info` succeeded ({})",
+                    non_container_optional_reason(cfg)
+                )
+            },
         },
         Ok(out) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let first = stderr.lines().next().unwrap_or("non-zero exit status").trim();
+            let (status, detail) = if uses_container {
+                ("fail", format!("`podman info` failed: {first}"))
+            } else {
+                (
+                    "warn",
+                    format!(
+                        "`podman info` failed: {first} ({})",
+                        non_container_optional_reason(cfg)
+                    ),
+                )
+            };
             DoctorCheck {
                 name: "podman".to_string(),
-                status: "fail".to_string(),
-                detail: format!("`podman info` failed: {first}"),
+                status: status.to_string(),
+                detail,
             }
         }
-        Err(err) => DoctorCheck {
-            name: "podman".to_string(),
-            status: "fail".to_string(),
-            detail: format!("failed to execute `podman`: {err}"),
-        },
+        Err(err) => {
+            let (status, detail) = if uses_container {
+                ("fail", format!("failed to execute `podman`: {err}"))
+            } else {
+                (
+                    "warn",
+                    format!(
+                        "failed to execute `podman`: {err} ({})",
+                        non_container_optional_reason(cfg)
+                    ),
+                )
+            };
+            DoctorCheck {
+                name: "podman".to_string(),
+                status: status.to_string(),
+                detail,
+            }
+        }
     }
 }
 
 async fn check_hearth_images(cfg: Option<&HobConfig>) -> DoctorCheck {
+    let uses_container = config_uses_container_hearth(cfg);
     let mut images = BTreeSet::new();
     let has_configured_images = if let Some(c) = cfg {
         for agent in &c.agents {
-            let img = agent.hearth.image.trim();
-            if !img.is_empty() {
-                images.insert(img.to_string());
+            if matches!(agent.hearth.kind, HearthKind::Podman | HearthKind::Microvm) {
+                let img = agent.hearth.image.trim();
+                if !img.is_empty() {
+                    images.insert(img.to_string());
+                }
             }
         }
         !images.is_empty()
@@ -466,10 +690,29 @@ async fn check_hearth_images(cfg: Option<&HobConfig>) -> DoctorCheck {
     }
 
     if missing.is_empty() {
+        let detail = if uses_container {
+            format!("verified image(s): {}", present.join(", "))
+        } else {
+            format!(
+                "verified image(s): {} ({})",
+                present.join(", "),
+                non_container_optional_reason(cfg)
+            )
+        };
         DoctorCheck {
             name: "hearth_image".to_string(),
             status: "ok".to_string(),
-            detail: format!("verified image(s): {}", present.join(", ")),
+            detail,
+        }
+    } else if !uses_container {
+        DoctorCheck {
+            name: "hearth_image".to_string(),
+            status: "warn".to_string(),
+            detail: format!(
+                "missing image(s): {} ({})",
+                missing.join(", "),
+                non_container_optional_reason(cfg)
+            ),
         }
     } else {
         let status = if has_configured_images { "fail" } else { "warn" };
@@ -546,6 +789,145 @@ async fn check_microvm_krun(cfg: Option<&HobConfig>) -> DoctorCheck {
             name: "microvm_krun".to_string(),
             status: status.to_string(),
             detail: format!("{} ({suffix})", issues.join("; ")),
+        }
+    }
+}
+
+async fn check_mcp_plugins(cfg: Option<&HobConfig>) -> DoctorCheck {
+    let Some(cfg) = cfg else {
+        return DoctorCheck {
+            name: "mcp_plugins".to_string(),
+            status: "ok".to_string(),
+            detail: "none configured".to_string(),
+        };
+    };
+
+    if cfg.mcp_plugins.is_empty() {
+        return DoctorCheck {
+            name: "mcp_plugins".to_string(),
+            status: "ok".to_string(),
+            detail: "none configured".to_string(),
+        };
+    }
+
+    let futures = cfg
+        .mcp_plugins
+        .iter()
+        .map(|(id, plugin)| probe_single_mcp_plugin(id.as_str(), plugin));
+    let results = join_all(futures).await;
+
+    let mut any_warn = false;
+    let mut summaries = Vec::with_capacity(results.len());
+    for (is_ok, summary) in results {
+        if !is_ok {
+            any_warn = true;
+        }
+        summaries.push(summary);
+    }
+
+    DoctorCheck {
+        name: "mcp_plugins".to_string(),
+        status: if any_warn { "warn" } else { "ok" }.to_string(),
+        detail: summaries.join("; "),
+    }
+}
+
+async fn probe_single_mcp_plugin(id: &str, plugin: &McpPluginConfig) -> (bool, String) {
+    let mut notes = Vec::new();
+    let mut ok = true;
+
+    match plugin.transport {
+        McpPluginTransportKind::Stdio => {
+            let cmd_raw = plugin.command.as_deref().map(str::trim).unwrap_or("");
+            if cmd_raw.is_empty() {
+                ok = false;
+                notes.push("command empty".to_string());
+            } else if Path::new(cmd_raw).is_absolute()
+                || cmd_raw.starts_with("~/")
+                || cmd_raw.contains(std::path::MAIN_SEPARATOR)
+            {
+                let expanded = expand_path(cmd_raw);
+                if expanded.exists() && !expanded.is_dir() {
+                    notes.push(format!("cmd={} found", expanded.display()));
+                } else {
+                    ok = false;
+                    notes.push(format!("cmd={} not found", expanded.display()));
+                }
+            } else if let Some(resolved) = find_on_path(cmd_raw) {
+                notes.push(format!("cmd={cmd_raw} ({})", resolved.display()));
+            } else {
+                ok = false;
+                notes.push(format!("cmd={cmd_raw} not found on $PATH"));
+            }
+
+            for (child_key, host_env) in &plugin.env_from_host {
+                let host_var = host_env.trim();
+                if host_var.is_empty() {
+                    ok = false;
+                    notes.push(format!("{child_key} has empty host env name"));
+                } else {
+                    let env_set = std::env::var(host_var)
+                        .ok()
+                        .is_some_and(|v| !v.trim().is_empty());
+                    if env_set {
+                        notes.push(format!("{child_key}<-${host_var}=set"));
+                    } else {
+                        ok = false;
+                        notes.push(format!("{child_key}<-${host_var} missing"));
+                    }
+                }
+            }
+
+            (ok, format!("{id} (stdio) [{}]", notes.join(", ")))
+        }
+        McpPluginTransportKind::Http => {
+            if let Some(token_env) = plugin
+                .bearer_token_env
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let env_set = std::env::var(token_env)
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+                if env_set {
+                    notes.push(format!("${token_env}=set"));
+                } else {
+                    ok = false;
+                    notes.push(format!("${token_env} missing"));
+                }
+            }
+
+            let raw_url = plugin.url.as_deref().map(str::trim).unwrap_or("");
+            match parse_url_host_port(raw_url) {
+                Ok((host, port)) => {
+                    let connect_res = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        TcpStream::connect((host.as_str(), port)),
+                    )
+                    .await;
+
+                    match connect_res {
+                        Ok(Ok(_stream)) => {
+                            notes.push(format!("{host}:{port} reachable"));
+                        }
+                        Ok(Err(err)) => {
+                            ok = false;
+                            notes.push(format!("{host}:{port} offline ({err})"));
+                        }
+                        Err(_) => {
+                            ok = false;
+                            notes.push(format!("{host}:{port} timeout (500ms)"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    ok = false;
+                    notes.push(format!("invalid url '{raw_url}': {err}"));
+                }
+            }
+
+            (ok, format!("{id} (http) [{}]", notes.join(", ")))
         }
     }
 }

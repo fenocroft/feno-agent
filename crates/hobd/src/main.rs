@@ -7,6 +7,7 @@ use hobd::{
     control::{ControlState, serve_control_plane},
     hearth::PodmanHearthManager,
     ingress::{IngressEngine, schedulers::spawn_ingress_schedulers},
+    mcp_host::McpPluginManager,
     orchestrator::{Orchestrator, load_system_instructions},
     policy::{HostAndHearthToolRouter, MultiForgeScmProvider, host_tool_specs},
     providers::{build_provider_registry, compute_static_prefix_sha},
@@ -86,13 +87,20 @@ async fn main() -> Result<()> {
     let podman_hearth = Arc::new(PodmanHearthManager::from_config(&cfg)?);
     let hearth: Arc<dyn HearthManager> = podman_hearth.clone();
     let scm: Arc<dyn ScmProvider> = Arc::new(MultiForgeScmProvider::new(http_client.clone()));
-    let tool_router: Arc<dyn ToolRouter> = Arc::new(HostAndHearthToolRouter::from_config(
-        store.clone(),
-        Arc::clone(&context),
-        Arc::clone(&hearth),
-        scm,
-        &cfg,
-    ));
+    let mcp_plugins = Arc::new(McpPluginManager::from_configs(
+        &cfg.mcp_plugins,
+        http_client.clone(),
+    )?);
+    let tool_router: Arc<dyn ToolRouter> = Arc::new(
+        HostAndHearthToolRouter::from_config(
+            store.clone(),
+            Arc::clone(&context),
+            Arc::clone(&hearth),
+            scm,
+            &cfg,
+        )
+        .with_mcp_plugins(Arc::clone(&mcp_plugins)),
+    );
 
     // Register configured agents in SQLite with initial static_prefix_sha & heartbeat schedule.
     let now_ms = StateStore::now_ms();
@@ -194,6 +202,8 @@ async fn main() -> Result<()> {
         Ok(Err(join_err)) => warn!(error = ?join_err, "Orchestrator task join error"),
         Err(_) => warn!("Timed out waiting for orchestrator shutdown"),
     }
+
+    mcp_plugins.shutdown().await;
 
     if let Err(err) = podman_hearth.shutdown().await {
         warn!(error = ?err, "Failed shutting down active hearths cleanly");

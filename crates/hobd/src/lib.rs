@@ -2,6 +2,7 @@ pub mod context;
 pub mod control;
 pub mod hearth;
 pub mod ingress;
+pub mod mcp_host;
 pub mod orchestrator;
 pub mod policy;
 pub mod providers;

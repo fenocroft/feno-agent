@@ -595,7 +595,7 @@ impl StateStore {
 
         let row = sqlx::query(
             "SELECT id, agent_id, mode, goal_summary, repo_id, worktree_branch,
-                    worktree_head_sha, step_count, prompt_tokens
+                    worktree_head_sha, step_count, last_prompt_tokens
              FROM runs
              WHERE agent_id = ?1
                AND (
@@ -644,7 +644,7 @@ impl StateStore {
             worktree_branch: row.get("worktree_branch"),
             worktree_head_sha: row.get("worktree_head_sha"),
             step_count: row.get("step_count"),
-            last_prompt_tokens: row.get("prompt_tokens"),
+            last_prompt_tokens: row.get("last_prompt_tokens"),
         }))
     }
 
@@ -904,7 +904,8 @@ impl StateStore {
         sqlx::query(
             "UPDATE runs
              SET step_count = step_count + 1,
-                 prompt_tokens = CASE WHEN ?1 > 0 THEN ?1 ELSE prompt_tokens END,
+                 prompt_tokens = prompt_tokens + ?1,
+                 last_prompt_tokens = CASE WHEN ?1 > 0 THEN ?1 ELSE last_prompt_tokens END,
                  cached_tokens = cached_tokens + ?2,
                  completion_tokens = completion_tokens + ?3,
                  updated_at = ?4

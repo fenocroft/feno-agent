@@ -171,7 +171,14 @@ impl ContextProvider for ZeroVectorContextEngine {
 
         let mut sections = Vec::new();
         for repo in repos {
-            if let Some(snap) = self.store.get_repo_snapshot(&repo.id).await?
+            let snap = match self.store.get_repo_snapshot(&repo.id).await? {
+                Some(existing) => Some(existing),
+                None => {
+                    let _ = self.refresh_repo(agent_id, repo).await?;
+                    self.store.get_repo_snapshot(&repo.id).await?
+                }
+            };
+            if let Some(snap) = snap
                 && !snap.repomap_text.trim().is_empty()
             {
                 if repos.len() == 1 {

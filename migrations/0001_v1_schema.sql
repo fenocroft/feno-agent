@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS runs (
     worktree_head_sha TEXT,
     step_count        INTEGER NOT NULL DEFAULT 0,
     prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+    last_prompt_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens     INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     lease_expires_at  INTEGER,

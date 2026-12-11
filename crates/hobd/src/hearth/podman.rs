@@ -474,23 +474,17 @@ impl PodmanHearthManager {
 
     pub fn primary_ipc_dir(&self, agent_id: &str) -> PathBuf {
         self.socket_dir
-            .join("agents")
-            .join(sanitize_identifier(agent_id))
-            .join("primary")
+            .join(format!("p-{}", short_ipc_hash(agent_id)))
     }
 
     pub fn ephemeral_ipc_dir(&self, agent_id: &str, run_id: &str) -> PathBuf {
         self.socket_dir
-            .join("agents")
-            .join(sanitize_identifier(agent_id))
-            .join(format!("ephemeral-{}", sanitize_identifier(run_id)))
+            .join(format!("e-{}", short_ipc_hash(&format!("{agent_id}:{run_id}"))))
     }
 
     pub fn agent_proxy_socket_path(&self, agent_id: &str) -> PathBuf {
         self.socket_dir
-            .join("agents")
-            .join(sanitize_identifier(agent_id))
-            .join("proxy.sock")
+            .join(format!("x-{}.sock", short_ipc_hash(agent_id)))
     }
 
     /// Builds the complete `podman run` specification for an agent's persistent `Mutating` primary hearth.
@@ -1343,6 +1337,12 @@ fn append_guest_entrypoint_args(
     argv.push("--listen".to_string());
     argv.push(guest_listen_uri.to_string());
     argv.extend(network_plan.hearth_args.iter().cloned());
+}
+
+fn short_ipc_hash(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(input.as_bytes());
+    hex::encode(&digest[..6])
 }
 
 fn sanitize_identifier(raw: &str) -> String {

@@ -130,6 +130,15 @@ pub struct RunStepDto {
     pub created_at: i64,
 }
 
+/// Incremental token/chunk kind emitted while a model turn is streaming in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaKind {
+    Reasoning,
+    Text,
+    ToolCall,
+}
+
 /// SSE event stream union emitted on `GET /v1/runs/{id}/events`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -139,6 +148,12 @@ pub enum RunStreamEvent {
         prompt_tokens: i64,
         cached_tokens: i64,
         completion_tokens: i64,
+    },
+    ModelDelta {
+        run_id: String,
+        step_seq: i64,
+        kind: DeltaKind,
+        delta: String,
     },
     ApprovalRequested {
         approval: ApprovalItem,
@@ -161,6 +176,7 @@ impl RunStreamEvent {
     pub fn run_id(&self) -> &str {
         match self {
             Self::StepCommitted { step, .. } => &step.run_id,
+            Self::ModelDelta { run_id, .. } => run_id,
             Self::ApprovalRequested { approval } => &approval.run_id,
             Self::SteeringQueued { run_id, .. } => run_id,
             Self::StateChanged { run_id, .. } => run_id,
@@ -170,6 +186,7 @@ impl RunStreamEvent {
     pub fn event_name(&self) -> &'static str {
         match self {
             Self::StepCommitted { .. } => "step_committed",
+            Self::ModelDelta { .. } => "model_delta",
             Self::ApprovalRequested { .. } => "approval_requested",
             Self::SteeringQueued { .. } => "steering_queued",
             Self::StateChanged { .. } => "state_changed",

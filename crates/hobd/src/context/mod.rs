@@ -447,8 +447,10 @@ def summarize_all(collector: MetricsCollector) -> dict:
             watch_branches: vec!["main".into()],
             repomap_token_budget: 2048,
             docs_globs: vec!["README.md".into(), "docs/**/*.md".into()],
+            scm_kind: None,
             scm_token_env: None,
             scm_api_base_url: None,
+            webhook_secret_env: None,
         };
 
         let agent_cfg = AgentConfig {

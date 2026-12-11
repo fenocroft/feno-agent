@@ -10,21 +10,54 @@ pub mod store;
 use anyhow::Result;
 use async_trait::async_trait;
 use hob_protocol::{
-    ContextPayload, ModelOutput, RepoConfig, RunMode, ToolCallResult, ToolSpec,
+    ContentBlock, ContextPayload, DeltaKind, ModelOutput, RepoConfig, RunMode, ScmKind,
+    ToolCallResult, ToolSpec,
 };
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tokio_util::sync::CancellationToken;
 
 // ============================================================================
 // Shared Subsystem Trait Seams (Frozen in WP-1 for Parallel WP-3 / WP-4 / WP-5)
 // ============================================================================
 
+pub type StreamDeltaCallback = Arc<dyn Fn(DeltaKind, &str) + Send + Sync>;
+
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
     fn model_id(&self) -> &str;
     fn max_context_tokens(&self) -> i64;
     async fn complete(&self, payload: &ContextPayload) -> Result<ModelOutput>;
+
+    /// Streams incremental reasoning/text/tool-call deltas via `on_delta` while assembling
+    /// the final atomic `ModelOutput`. Defaults to `complete()` for non-streaming/mock providers.
+    async fn complete_streaming(
+        &self,
+        payload: &ContextPayload,
+        on_delta: Option<StreamDeltaCallback>,
+    ) -> Result<ModelOutput> {
+        let out = self.complete(payload).await?;
+        if let Some(cb) = on_delta {
+            for block in &out.blocks {
+                match block {
+                    ContentBlock::Reasoning { text, .. } if !text.is_empty() => {
+                        cb(DeltaKind::Reasoning, text);
+                    }
+                    ContentBlock::Text { text } if !text.is_empty() => {
+                        cb(DeltaKind::Text, text);
+                    }
+                    ContentBlock::ToolUse { name, .. } => {
+                        cb(DeltaKind::ToolCall, name);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +182,7 @@ pub trait ToolRouter: Send + Sync {
 
 #[derive(Debug, Clone)]
 pub struct PullRequestSpec {
+    pub scm_kind: Option<ScmKind>,
     pub repo_remote: String,
     pub api_base_url: Option<String>,
     pub token_env: Option<String>,

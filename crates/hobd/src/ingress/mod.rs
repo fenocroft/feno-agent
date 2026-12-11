@@ -1,4 +1,5 @@
 pub mod schedulers;
+pub mod webhooks;
 
 use crate::{ModelProvider, store::StateStore};
 use anyhow::{Context, Result, anyhow, bail};
@@ -36,6 +37,8 @@ struct AgentIngressSlot {
 pub struct IngressEngine {
     store: StateStore,
     agents: HashMap<String, AgentIngressSlot>,
+    agent_order: Vec<String>,
+    daemon_webhook_secret_env: Option<String>,
     wake_signal: Arc<Notify>,
 }
 
@@ -47,6 +50,7 @@ impl IngressEngine {
         wake_signal: Arc<Notify>,
     ) -> Result<Self> {
         let mut slots = HashMap::with_capacity(agents.len());
+        let mut agent_order = Vec::with_capacity(agents.len());
         for agent in agents {
             let gate = gate_models.get(&agent.id).cloned().ok_or_else(|| {
                 anyhow!("missing gate_model provider for agent '{}'", agent.id)
@@ -57,6 +61,7 @@ impl IngressEngine {
                 .map(|s| s.chars().take(1024).collect::<String>())
                 .unwrap_or_default();
 
+            agent_order.push(agent.id.clone());
             slots.insert(
                 agent.id.clone(),
                 AgentIngressSlot {
@@ -70,6 +75,8 @@ impl IngressEngine {
         Ok(Self {
             store,
             agents: slots,
+            agent_order,
+            daemon_webhook_secret_env: None,
             wake_signal,
         })
     }
@@ -91,7 +98,29 @@ impl IngressEngine {
             })?;
             gate_models.insert(agent.id.clone(), prov);
         }
-        Self::new(store, &cfg.agents, gate_models, wake_signal)
+        Ok(Self::new(store, &cfg.agents, gate_models, wake_signal)?
+            .with_daemon_webhook_secret_env(cfg.daemon.webhook_secret_env.clone()))
+    }
+
+    pub fn with_daemon_webhook_secret_env(mut self, env_var: Option<String>) -> Self {
+        self.daemon_webhook_secret_env = env_var
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn daemon_webhook_secret_env(&self) -> Option<&str> {
+        self.daemon_webhook_secret_env.as_deref()
+    }
+
+    pub fn agent_config(&self, agent_id: &str) -> Option<&AgentConfig> {
+        self.agents.get(agent_id).map(|slot| &slot.config)
+    }
+
+    pub fn agent_configs(&self) -> impl Iterator<Item = &AgentConfig> {
+        self.agent_order
+            .iter()
+            .filter_map(|id| self.agents.get(id).map(|slot| &slot.config))
     }
 
     pub async fn ingest_event(

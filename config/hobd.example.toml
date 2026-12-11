@@ -6,6 +6,7 @@ socket_dir = "/run/user/1000/hob"            # Fallback to $XDG_RUNTIME_DIR/hob
 control_unix_socket = "/run/user/1000/hob/control.sock"
 control_tcp_bind = "127.0.0.1:8420"          # Optional; requires control_bearer_token_env if non-loopback
 control_bearer_token_env = "HOBD_CONTROL_TOKEN"
+# webhook_secret_env = "HOBD_WEBHOOK_SECRET" # Optional HMAC/token secret for POST /v1/webhooks/{github|forgejo|gitea|gitlab}
 
 # --- External / Self-Hosted Inference Providers ---
 [providers.local_vllm]
@@ -83,6 +84,10 @@ poll_interval = "5m"
 watch_branches = ["main"]
 repomap_token_budget = 3072
 docs_globs = ["README.md", "docs/**/*.md", "ARCHITECTURE.md"]
+# scm_kind = "github"                        # "github" | "forgejo" | "gitea" | "gitlab"
+# scm_token_env = "GITHUB_TOKEN"             # Host PAT env var for scm.open_pull_request
+# scm_api_base_url = "https://api.github.com" # Optional self-hosted forge API URL
+# webhook_secret_env = "HOBD_WEBHOOK_SECRET" # Optional per-repo webhook secret override
 
 [agents.policy]
 autonomous = ["fs.*", "search.*", "shell.*", "git.history", "memory.*"]

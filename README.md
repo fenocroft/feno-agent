@@ -16,7 +16,7 @@
 │                                                    │ • SQLite WAL + FTS5│  │
 │  • Git bare mirror poller                          │ • Tree-sitter map  │  │
 │  • Heartbeat & inotify watchers  ────────────────▶ │ • Triage Gate      │  │
-│  • External webhooks (/v1/events)                  │ • Semaphore BYOM   │  │
+│  • Forge webhooks (/v1/webhooks/*, /v1/events)     │ • Semaphore BYOM   │  │
 │                                                    │ • House-rule policy│  │
 │  • LLM HTTP APIs (vLLM / LM Studio / OpenAI /      │ • Host git push/PR │  │
 │    Ollama / llama.cpp / Anthropic) ◀────────────── │ • DNS-safe proxy   │  │
@@ -44,7 +44,7 @@
 | `crates/hob-protocol` | `hob_protocol` | Pure-data shared crate: canonical turns, `BTreeMap` JSON schema canonicalization, `hobd.toml` config & validation, stateless MCP JSON-RPC 2.0 wire types, and control-plane REST/SSE DTOs. |
 | `crates/hob-hearth` | `hob-hearth` | Unprivileged guest RPC server baked into `Containerfile.hearth` (`localhost/hob-hearth:latest`). |
 | `crates/hobd` | `hobd` | Privileged host orchestrator daemon (`systemd --user` service). |
-| `crates/hob` | `hob` | Thin CLI client communicating over `control.sock` or Bearer-authenticated TCP. |
+| `crates/hob` | `hob` | Thin CLI & `ratatui` TUI client (`init`, `doctor`, `tui`, `status`, `trigger`, `runs`, `logs -f`, `steer`, `approvals`, `approve`, `deny`, `cancel`) over `control.sock` or Bearer-authenticated TCP. |
 
 ---
 
@@ -87,28 +87,40 @@ cargo install --path crates/hob
 
 ---
 
-## Configuration (`hobd.toml`)
+## Quickstart & Configuration (`hob init` & `hob doctor`)
 
-Copy the reference configuration and customize your inference endpoints, repositories, and house-rule policies:
+Scaffold a validated starter `~/.config/hob/hobd.toml`, `~/.config/hob/prompts/core-maintainer.md`, and `~/.config/systemd/user/hobd.service` in one command, then run preflight diagnostics:
 
 ```bash
-mkdir -p ~/.config/hob/prompts
-cp config/hobd.example.toml ~/.config/hob/hobd.toml
-$EDITOR ~/.config/hob/prompts/core-maintainer.md
+# Scaffold starter config, maintainer system prompt, and user systemd unit
+# (preserves existing files unless --force is passed; use --skip-systemd for containers/CI)
+hob init
+
+# Customize inference endpoints, repositories, and house-rule policies
 $EDITOR ~/.config/hob/hobd.toml
+$EDITOR ~/.config/hob/prompts/core-maintainer.md
+
+# Verify config, git/rg, rootless Podman, hearth image, KVM/krun, provider TCP reachability & hobd health
+hob doctor
 ```
 
 Key configuration sections in `config/hobd.example.toml`:
-* **`[daemon]`** — Paths for `state.db`, bare `mirrors/`, ephemeral `worktrees/`, `control.sock` (`0600`), and optional `control_tcp_bind` + `control_bearer_token_env` (for Tailscale/LAN remote CLI access).
+* **`[daemon]`** — Paths for `state.db`, bare `mirrors/`, ephemeral `worktrees/`, `control.sock` (`0600`), optional `control_tcp_bind` + `control_bearer_token_env` (for Tailscale/LAN remote CLI access), and optional `webhook_secret_env` for signed forge webhooks.
 * **`[providers.<name>]`** — `openai_chat` (vLLM, LM Studio, Ollama, `llama.cpp`, OpenAI), `openai_responses`, or `anthropic_messages` (with 3 explicit `cache_control` breakpoints) + `max_concurrency`.
 * **`[models.<profile>]`** — Context/output token budgets, temperature, and `compaction_trigger_ratio`.
 * **`[[agents]]`** — System prompt path, `gate_model` (triage), `worker_model`, optional `compactor_model`, optional `escalation_model` ("boggart" fallback after consecutive tool failures), `[agents.hearth]` (`podman` or `microvm` + `none` / `allowlist` / `public_only` / `unrestricted`), `[[agents.repos]]`, and `[agents.policy]` (`autonomous`, `require_approval`, `deny`).
 
+### Signed Forge Webhooks & Multi-Forge PR/MR Creation
+
+`hobd` natively integrates with **GitHub**, **Forgejo** / **Gitea**, and **GitLab** without ever exposing credentials or webhook secrets inside `hob-hearth`:
+* **Signed Forge Webhooks (`POST /v1/webhooks/{github|forgejo|gitea|gitlab}`):** Verifies webhook signatures/tokens on the host (`X-Hub-Signature-256` HMAC-SHA256 for GitHub/Forgejo/Gitea; `X-Gitlab-Token` constant-time verification for GitLab) using `daemon.webhook_secret_env` or per-repo `webhook_secret_env`, deduplicates deliveries, and routes events through the Triage Gate.
+* **Multi-Forge Pull/Merge Requests (`scm.open_pull_request`):** Set `scm_kind = "github" | "forgejo" | "gitea" | "gitlab"`, `scm_token_env`, and optional `scm_api_base_url` on `[[agents.repos]]` to open GitHub/Forgejo/Gitea Pull Requests or GitLab Merge Requests from `hobd` after house-rule policy evaluation.
+* **Git Diff Previews on Pending Approvals:** Whenever a mutating run hits a `require_approval` gate (such as `git.remote.push_branch` or `scm.open_pull_request`), `hobd` captures a unified git `diff_preview` of the worktree changes so operators can inspect exact code diffs directly in `hob approvals`, `hob run <RUN_ID>`, `hob logs -f`, and `hob tui`.
+
 ### Running Under `systemd --user`
 
 ```bash
-mkdir -p ~/.config/systemd/user
-cp config/systemd/hobd.service ~/.config/systemd/user/hobd.service
+# `hob init` installs ~/.config/systemd/user/hobd.service automatically:
 systemctl --user daemon-reload
 systemctl --user enable --now hobd.service
 journalctl --user -u hobd.service -f
@@ -121,6 +133,10 @@ journalctl --user -u hobd.service -f
 By default, `hob` connects to `$XDG_RUNTIME_DIR/hob/control.sock` (override with `--socket <PATH>`, or `--url http://host:8420 --token $HOBD_CONTROL_TOKEN` for remote TCP). Add `--json` to any command for machine-readable output.
 
 ```bash
+# Scaffold starter configuration & run preflight environment/daemon diagnostics
+hob init
+hob doctor --config ~/.config/hob/hobd.toml
+
 # Check daemon uptime, SQLite WAL health, and active hearth counts
 hob status
 
@@ -135,13 +151,13 @@ hob runs
 hob runs --state WAITING_APPROVAL
 hob run <RUN_ID>
 
-# Tail live run events over SSE (tool calls, KV-cache hit %, steering, approval banners)
+# Tail live run events over SSE (live token-by-token ModelDelta streaming, tool calls, KV-cache %, diff approvals)
 hob logs -f <RUN_ID>
 
 # Inject mid-run human steering (drained atomically into the next user/tool-result turn)
 hob steer <RUN_ID> "Keep changes under 40 lines and include a curl example"
 
-# Review and decide human-in-the-loop house-rule approval gates
+# Review pending approval gates (with unified git diff previews) and approve or deny
 hob approvals
 hob approve <APPROVAL_ID> --note "Looks clean, push it"
 hob deny <APPROVAL_ID> --note "Target branch feat/docs-troubleshooting instead"
@@ -159,7 +175,7 @@ hob tui --refresh-ms 1000 --agent core-maintainer
 `hob tui` opens a live full-screen terminal interface over the Unix control socket (`control.sock`) or remote Bearer-authenticated TCP (`--url` + `--token`):
 * **Top Health & KV-Cache Bar:** Live online/offline badge, SQLite WAL status, active primary/ephemeral hearths, aggregate KV-cache hit rate, and filter tabs.
 * **Runs & Approvals Queue (Left Pane):** Color-coded state badges (`RUNNING`, `!APPROVAL`, `QUEUED`, `SLEEPING`, `COMPLETED`, `FAILED`, `CANCELLED`), mode (`RW`/`RO`), step counts, KV-cache %, and a highlighted pending approvals queue.
-* **Live SSE Inspector & Diff Card (Right Pane):** Real-time `RunStreamEvent` step replay & tailing (reasoning, tool calls/results, live steering notices) plus syntax-highlighted unified `diff_preview` approval cards.
+* **Live Token-by-Token SSE Inspector & Diff Card (Right Pane):** Streams in-flight `RunStreamEvent::ModelDelta` reasoning, text, and tool-call badges live inside a `[step #N] STREAMING... ▍` card (seamlessly replaced on `StepCommitted` without duplication), alongside committed step history and syntax-highlighted unified git `diff_preview` approval cards.
 
 | Key | Action |
 | :--- | :--- |

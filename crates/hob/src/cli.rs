@@ -1,11 +1,13 @@
 use crate::{
     client::ControlClient,
     format::{
-        format_approval_decision, format_approvals_list, format_cancel_run, format_health,
-        format_post_event, format_run_detail, format_runs_list, format_steer, format_stream_event,
+        LogStreamFormatter, format_approval_decision, format_approvals_list, format_cancel_run,
+        format_doctor_report, format_health, format_init_report, format_post_event,
+        format_run_detail, format_runs_list, format_steer,
     },
+    onboarding::{run_doctor, run_init},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt;
 use hob_protocol::{
@@ -157,6 +159,32 @@ pub enum Commands {
         #[arg(long)]
         agent: Option<String>,
     },
+
+    /// Scaffold starter `hobd.toml`, default agent prompt, and user systemd service unit.
+    Init {
+        /// Directory for `hobd.toml` and `prompts/`.
+        #[arg(long, default_value = "~/.config/hob")]
+        config_dir: PathBuf,
+
+        /// Directory for `systemd --user` service units.
+        #[arg(long, default_value = "~/.config/systemd/user")]
+        systemd_dir: PathBuf,
+
+        /// Skip writing `hobd.service` into `--systemd-dir`.
+        #[arg(long)]
+        skip_systemd: bool,
+
+        /// Overwrite existing files instead of preserving and marking them skipped.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Run preflight checks on config, host tools, Podman/MicroVM, providers, and `hobd`.
+    Doctor {
+        /// Path to `hobd.toml` configuration file to validate.
+        #[arg(long, default_value = "~/.config/hob/hobd.toml")]
+        config: PathBuf,
+    },
 }
 
 pub fn is_terminal_run_state(state: &str) -> bool {
@@ -283,6 +311,34 @@ where
         Commands::Tui { refresh_ms, agent } => {
             crate::tui::run_tui(client, *refresh_ms, agent.clone()).await?;
         }
+        Commands::Init {
+            config_dir,
+            systemd_dir,
+            skip_systemd,
+            force,
+        } => {
+            let report = run_init(config_dir, systemd_dir, *skip_systemd, *force)?;
+            write_output(out, json_mode, &report, format_init_report)?;
+        }
+        Commands::Doctor { config } => {
+            let report = run_doctor(client, config).await;
+            write_output(out, json_mode, &report, format_doctor_report)?;
+            out.flush().context("failed flushing output")?;
+            if !report.ok {
+                let failed: Vec<&str> = report
+                    .checks
+                    .iter()
+                    .filter(|c| c.status == "fail")
+                    .map(|c| c.name.as_str())
+                    .collect();
+                bail!(
+                    "hob doctor detected {} failing check(s): {}",
+                    failed.len(),
+                    failed.join(", ")
+                );
+            }
+            return Ok(());
+        }
     }
 
     out.flush().context("failed flushing output")?;
@@ -303,6 +359,7 @@ where
 {
     let mut stream = client.stream_run_events(run_id, after_seq).await?;
     let mut saw_any_event = false;
+    let mut formatter = LogStreamFormatter::new();
 
     loop {
         let next_item = if follow {
@@ -332,8 +389,10 @@ where
             let raw = serde_json::to_string(&event).context("failed to serialize SSE event")?;
             writeln!(out, "{raw}")?;
         } else {
-            let rendered = format_stream_event(&event);
-            write!(out, "{rendered}")?;
+            let rendered = formatter.format_event(&event);
+            if !rendered.is_empty() {
+                write!(out, "{rendered}")?;
+            }
         }
         out.flush()?;
 
@@ -344,6 +403,14 @@ where
             if state == "WAITING_APPROVAL" && (exit_on_park || !follow) {
                 break;
             }
+        }
+    }
+
+    if !json_mode {
+        let tail = formatter.finish();
+        if !tail.is_empty() {
+            write!(out, "{tail}")?;
+            out.flush()?;
         }
     }
 

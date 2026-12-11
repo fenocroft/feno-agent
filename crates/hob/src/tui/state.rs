@@ -6,7 +6,7 @@ use crate::{
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hob_protocol::{
-    ApprovalDecisionValue, ApprovalItem, HealthResponse, RunDetailResponse, RunMode,
+    ApprovalDecisionValue, ApprovalItem, DeltaKind, HealthResponse, RunDetailResponse, RunMode,
     RunStreamEvent, RunSummary,
 };
 
@@ -303,6 +303,17 @@ pub fn is_cancellable_run_state(state: &str) -> bool {
     )
 }
 
+/// Live in-flight streaming buffer accumulated from `RunStreamEvent::ModelDelta` frames
+/// until the finalized `RunStreamEvent::StepCommitted` replaces it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlightTurn {
+    pub run_id: String,
+    pub step_seq: i64,
+    pub reasoning: String,
+    pub text: String,
+    pub tool_calls: Vec<String>,
+}
+
 /// Pure state container & reducer for the `hob tui` dashboard.
 #[derive(Debug, Clone)]
 pub struct TuiApp {
@@ -318,6 +329,7 @@ pub struct TuiApp {
     pub selected_run_id: Option<String>,
     pub selected_run_detail: Option<RunDetailResponse>,
     pub stream_events: Vec<RunStreamEvent>,
+    pub in_flight_turn: Option<InFlightTurn>,
     pub max_step_seq: Option<i64>,
     pub follow_tail: bool,
     pub scroll_offset: usize,
@@ -350,6 +362,7 @@ impl TuiApp {
             selected_run_id: None,
             selected_run_detail: None,
             stream_events: Vec::new(),
+            in_flight_turn: None,
             max_step_seq: None,
             follow_tail: true,
             scroll_offset: 0,
@@ -464,6 +477,7 @@ impl TuiApp {
     pub fn reset_stream_for_selection(&mut self) {
         self.selected_run_detail = None;
         self.stream_events.clear();
+        self.in_flight_turn = None;
         self.max_step_seq = None;
         self.follow_tail = true;
         self.scroll_offset = 0;
@@ -588,6 +602,9 @@ impl TuiApp {
         }
 
         if self.selected_run_id.as_deref() == Some(rid.as_str()) {
+            if is_terminal_run_state(&detail.run.state) {
+                self.in_flight_turn = None;
+            }
             self.selected_run_detail = Some(detail);
         }
     }
@@ -613,6 +630,13 @@ impl TuiApp {
                 completion_tokens,
             } => {
                 self.max_step_seq = Some(self.max_step_seq.unwrap_or(0).max(step.seq));
+                if self
+                    .in_flight_turn
+                    .as_ref()
+                    .is_some_and(|t| step.seq >= t.step_seq)
+                {
+                    self.in_flight_turn = None;
+                }
 
                 if let Some(summary) = self.runs.iter_mut().find(|r| r.id == step.run_id) {
                     summary.step_count = summary.step_count.max(step.seq);
@@ -643,6 +667,43 @@ impl TuiApp {
                     *existing = ev;
                 } else {
                     self.stream_events.push(ev);
+                }
+            }
+            RunStreamEvent::ModelDelta {
+                run_id,
+                step_seq,
+                kind,
+                delta,
+            } => {
+                if self.max_step_seq.is_some_and(|max_seq| *step_seq <= max_seq) {
+                    return;
+                }
+                let needs_init = self
+                    .in_flight_turn
+                    .as_ref()
+                    .is_none_or(|t| t.run_id != *run_id || t.step_seq != *step_seq);
+                if needs_init {
+                    self.in_flight_turn = Some(InFlightTurn {
+                        run_id: run_id.clone(),
+                        step_seq: *step_seq,
+                        reasoning: String::new(),
+                        text: String::new(),
+                        tool_calls: Vec::new(),
+                    });
+                }
+                if let Some(turn) = self.in_flight_turn.as_mut() {
+                    match kind {
+                        DeltaKind::Reasoning => turn.reasoning.push_str(delta),
+                        DeltaKind::Text => turn.text.push_str(delta),
+                        DeltaKind::ToolCall => {
+                            let trimmed = delta.trim();
+                            if !trimmed.is_empty()
+                                && !turn.tool_calls.iter().any(|t| t == trimmed)
+                            {
+                                turn.tool_calls.push(trimmed.to_string());
+                            }
+                        }
+                    }
                 }
             }
             RunStreamEvent::ApprovalRequested { approval } => {
@@ -715,6 +776,13 @@ impl TuiApp {
                     detail.run.updated_at = detail.run.updated_at.max(*updated_at);
                 }
                 if is_terminal_run_state(state) {
+                    if self
+                        .in_flight_turn
+                        .as_ref()
+                        .is_some_and(|t| t.run_id == *run_id)
+                    {
+                        self.in_flight_turn = None;
+                    }
                     self.pending_approvals.retain(|a| a.run_id != *run_id);
                     if let Some(detail) = self.selected_run_detail.as_mut()
                         && detail.run.id == *run_id

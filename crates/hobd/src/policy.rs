@@ -7,8 +7,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use hob_protocol::{
-    AgentConfig, HobConfig, PolicyConfig, RepoConfig, RunMode, ToolSpec, canonicalize_tool_specs,
-    expand_path, is_mutating_tool_name,
+    AgentConfig, HobConfig, PolicyConfig, RepoConfig, RunMode, ScmKind, ToolSpec,
+    canonicalize_tool_specs, expand_path, is_mutating_tool_name,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -158,50 +158,214 @@ pub fn summarize_tool_risk(tool_name: &str, args: &Value) -> String {
     }
 }
 
-// ============================================================================
-// GitHub REST API v1 SCM Adapter
-// ============================================================================
+const MAX_DIFF_PREVIEW_BYTES: usize = 16 * 1024;
+const DIFF_TRUNCATION_NOTICE: &str = "\n... [diff preview truncated at 16 KiB]";
 
-#[derive(Debug, Clone)]
-pub struct GitHubScmProvider {
-    client: Client,
+fn is_safe_git_ref(raw: &str) -> bool {
+    !raw.is_empty()
+        && !raw.starts_with('-')
+        && !raw.contains('\0')
+        && !raw.chars().any(char::is_whitespace)
 }
 
-impl GitHubScmProvider {
-    pub fn new(client: Client) -> Self {
-        Self { client }
+async fn run_git_capture_stdout(workspace_dir: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace_dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text.trim_end().to_string())
     }
 }
 
-impl Default for GitHubScmProvider {
-    fn default() -> Self {
-        Self::new(Client::new())
+fn cap_diff_preview(raw: String) -> Option<String> {
+    if raw.trim().is_empty() {
+        return None;
     }
+    if raw.len() <= MAX_DIFF_PREVIEW_BYTES {
+        return Some(raw);
+    }
+    let cutoff = raw.floor_char_boundary(MAX_DIFF_PREVIEW_BYTES);
+    let mut out = raw[..cutoff].to_string();
+    out.push_str(DIFF_TRUNCATION_NOTICE);
+    Some(out)
 }
 
-/// Extracts `(owner, repo)` from GitHub SSH (`git@github.com:owner/repo.git`,
-/// `ssh://git@github.com/owner/repo.git`) or HTTP(S) (`https://github.com/owner/repo(.git)`) URLs.
-pub fn parse_github_owner_repo(remote: &str) -> Result<(String, String)> {
+/// Computes a unified git diff preview (stat + patch, capped at 16 KiB) for approval-gated
+/// git/SCM operations (`git.remote.push_branch` and `scm.open_pull_request`).
+pub async fn compute_approval_diff_preview(
+    workspace_dir: &Path,
+    default_branch: Option<&str>,
+    tool_name: &str,
+    args: &Value,
+) -> Option<String> {
+    let (head_ref, explicit_base): (String, Option<String>) = match tool_name {
+        "git.remote.push_branch" => {
+            let head = args
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
+                .unwrap_or("HEAD")
+                .to_string();
+            (head, None)
+        }
+        "scm.open_pull_request" => {
+            let head = args
+                .get("head_branch")
+                .or_else(|| args.get("head"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
+                .unwrap_or("HEAD")
+                .to_string();
+            let base = args
+                .get("base_branch")
+                .or_else(|| args.get("base"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
+            (head, base)
+        }
+        _ => return None,
+    };
+
+    if !workspace_dir.join(".git").exists() || !is_safe_git_ref(&head_ref) {
+        return None;
+    }
+
+    let mut base_candidates: Vec<String> = Vec::new();
+    let mut push_candidate = |cand: String| {
+        if is_safe_git_ref(&cand) && cand != head_ref && !base_candidates.contains(&cand) {
+            base_candidates.push(cand);
+        }
+    };
+
+    if let Some(base) = explicit_base.as_deref() {
+        push_candidate(format!("origin/{base}"));
+        push_candidate(base.to_string());
+    }
+    if let Some(def) = default_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
+    {
+        push_candidate(format!("origin/{def}"));
+        push_candidate(def.to_string());
+    }
+    for fallback in ["origin/HEAD", "origin/main", "origin/master", "main", "master"] {
+        push_candidate(fallback.to_string());
+    }
+
+    for base in &base_candidates {
+        let range = format!("{base}...{head_ref}");
+        if let Some(diff) = run_git_capture_stdout(
+            workspace_dir,
+            &["diff", "--no-color", "--stat", "--patch", &range],
+        )
+        .await
+        {
+            return cap_diff_preview(diff);
+        }
+    }
+
+    // Fallback for dirty working tree changes or single-branch repositories with no upstream base ref.
+    if let Some(dirty_diff) = run_git_capture_stdout(
+        workspace_dir,
+        &["diff", "--no-color", "--stat", "--patch", "HEAD"],
+    )
+    .await
+    {
+        return cap_diff_preview(dirty_diff);
+    }
+
+    let show_diff = run_git_capture_stdout(
+        workspace_dir,
+        &["show", "--no-color", "--stat", "--patch", &head_ref],
+    )
+    .await?;
+    cap_diff_preview(show_diff)
+}
+
+// ============================================================================
+// Multi-Forge SCM Adapter (`GitHub`, `Forgejo` / `Gitea`, `GitLab`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRemoteRepo {
+    /// Derived web origin (e.g. `https://gitlab.example.com` or `http://gitea.local:3000`).
+    pub web_origin: Option<String>,
+    /// Immediate owner / parent namespace segment (`acme` in `acme/hob`, `platform` in `org/platform/hob`).
+    pub owner: String,
+    /// Full namespace prefix (`acme` in `acme/hob`, `org/platform` in `org/platform/hob`).
+    pub namespace: String,
+    /// Repository leaf name (`hob`).
+    pub repo: String,
+    /// Complete namespace + repository path (`acme/hob` or `org/platform/hob`).
+    pub full_path: String,
+}
+
+/// Parses SSH (`git@host:group/sub/repo.git`, `ssh://git@host:2222/group/sub/repo.git`) and
+/// HTTP(S) (`https://host/group/sub/repo(.git)`) remotes, supporting both 2-segment `owner/repo`
+/// and multi-segment GitLab subgroup paths (`group/subgroup/repo`).
+pub fn parse_remote_repo_path(remote: &str) -> Result<ParsedRemoteRepo> {
     let trimmed = remote.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         bail!("repository remote URL cannot be empty");
     }
 
-    let path_part = if let Some(after_scheme) = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .or_else(|| trimmed.strip_prefix("ssh://"))
-        .or_else(|| trimmed.strip_prefix("git://"))
-    {
-        let (_, rest) = after_scheme
+    let (web_origin, path_part) = if let Some(after_https) = trimmed.strip_prefix("https://") {
+        let (authority, rest) = after_https
             .split_once('/')
             .ok_or_else(|| anyhow!("remote URL '{remote}' missing '/owner/repo' path"))?;
-        rest
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h).trim();
+        let origin = (!host.is_empty()).then(|| format!("https://{host}"));
+        (origin, rest)
+    } else if let Some(after_http) = trimmed.strip_prefix("http://") {
+        let (authority, rest) = after_http
+            .split_once('/')
+            .ok_or_else(|| anyhow!("remote URL '{remote}' missing '/owner/repo' path"))?;
+        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h).trim();
+        let origin = (!host.is_empty()).then(|| format!("http://{host}"));
+        (origin, rest)
+    } else if let Some(after_ssh) = trimmed
+        .strip_prefix("ssh://")
+        .or_else(|| trimmed.strip_prefix("git://"))
+    {
+        let (authority, rest) = after_ssh
+            .split_once('/')
+            .ok_or_else(|| anyhow!("remote URL '{remote}' missing '/owner/repo' path"))?;
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h).trim();
+        let bare_host = strip_ssh_port(host_port);
+        let origin = (!bare_host.is_empty()).then(|| format!("https://{bare_host}"));
+        (origin, rest)
     } else if let Some((host_part, colon_path)) = trimmed.split_once(':') {
         if host_part.contains('/') || host_part.is_empty() {
             bail!("unsupported git remote format '{remote}'");
         }
-        colon_path.trim_start_matches('/')
+        let bare_host = host_part
+            .rsplit_once('@')
+            .map_or(host_part, |(_, h)| h)
+            .trim();
+        let origin = (!bare_host.is_empty()).then(|| format!("https://{bare_host}"));
+        (origin, colon_path.trim_start_matches('/'))
     } else {
         bail!("unsupported git remote format '{remote}'; expected SSH or HTTPS repository URL");
     };
@@ -209,26 +373,128 @@ pub fn parse_github_owner_repo(remote: &str) -> Result<(String, String)> {
     let without_git = path_part.strip_suffix(".git").unwrap_or(path_part);
     let segments: Vec<&str> = without_git
         .split('/')
-        .filter(|seg| !seg.trim().is_empty())
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty())
         .collect();
 
     if segments.len() < 2 {
-        bail!("could not parse GitHub owner/repo from remote '{remote}'");
+        bail!("could not parse owner/repo path from remote '{remote}'");
     }
 
-    let owner = segments[segments.len() - 2].trim();
-    let repo = segments[segments.len() - 1].trim();
-    if owner.is_empty() || repo.is_empty() {
-        bail!("empty owner or repository name in remote '{remote}'");
-    }
+    let owner = segments[segments.len() - 2].to_string();
+    let repo = segments[segments.len() - 1].to_string();
+    let namespace = segments[..segments.len() - 1].join("/");
+    let full_path = segments.join("/");
 
-    Ok((owner.to_string(), repo.to_string()))
+    Ok(ParsedRemoteRepo {
+        web_origin,
+        owner,
+        namespace,
+        repo,
+        full_path,
+    })
 }
 
-#[async_trait]
-impl ScmProvider for GitHubScmProvider {
-    async fn open_pull_request(&self, spec: &PullRequestSpec) -> Result<String> {
-        let (owner, repo) = parse_github_owner_repo(&spec.repo_remote)?;
+fn strip_ssh_port(host_port: &str) -> &str {
+    if let Some(bracket_end) = host_port.find(']') {
+        return &host_port[..=bracket_end];
+    }
+    if let Some((h, port)) = host_port.rsplit_once(':')
+        && !h.contains(':')
+        && port.chars().all(|c| c.is_ascii_digit())
+    {
+        return h;
+    }
+    host_port
+}
+
+/// Extracts `(owner, repo)` from SSH (`git@github.com:owner/repo.git`,
+/// `ssh://git@github.com/owner/repo.git`) or HTTP(S) (`https://github.com/owner/repo(.git)`) URLs.
+pub fn parse_github_owner_repo(remote: &str) -> Result<(String, String)> {
+    let parsed = parse_remote_repo_path(remote)?;
+    Ok((parsed.owner, parsed.repo))
+}
+
+/// Resolves the target forge kind for a pull/merge request:
+/// 1. Explicit `spec.scm_kind` if `Some(kind)`.
+/// 2. Host/URL heuristics on `spec.repo_remote` and `spec.api_base_url`.
+/// 3. Fallback `ScmKind::Github`.
+pub fn resolve_scm_kind(spec: &PullRequestSpec) -> ScmKind {
+    if let Some(explicit) = spec.scm_kind {
+        return explicit;
+    }
+
+    let combined = format!(
+        "{} {}",
+        spec.repo_remote.to_ascii_lowercase(),
+        spec.api_base_url
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    );
+
+    if combined.contains("gitlab") {
+        ScmKind::Gitlab
+    } else if combined.contains("forgejo")
+        || combined.contains("gitea")
+        || combined.contains("codeberg.org")
+    {
+        ScmKind::Forgejo
+    } else {
+        ScmKind::Github
+    }
+}
+
+/// Percent-encodes a GitLab `namespace/project` path (`org/platform/hob` -> `org%2Fplatform%2Fhob`).
+pub fn percent_encode_project_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len() + 8);
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            encoded.push('%');
+            encoded.push( char::from_digit(u32::from(b >> 4), 16).unwrap().to_ascii_uppercase() );
+            encoded.push( char::from_digit(u32::from(b & 0x0f), 16).unwrap().to_ascii_uppercase() );
+        }
+    }
+    encoded
+}
+
+fn normalize_api_base(explicit: Option<&str>, fallback_origin: Option<&str>, default_origin: &str, suffix: &str) -> String {
+    let base = explicit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(fallback_origin)
+        .unwrap_or(default_origin)
+        .trim_end_matches('/');
+
+    if base.ends_with(suffix) {
+        base.to_string()
+    } else {
+        format!("{base}{suffix}")
+    }
+}
+
+fn read_non_empty_env(var_name: &str) -> Option<String> {
+    std::env::var(var_name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+#[derive(Debug, Clone)]
+pub struct MultiForgeScmProvider {
+    client: Client,
+}
+
+pub type GitHubScmProvider = MultiForgeScmProvider;
+
+impl MultiForgeScmProvider {
+    pub fn new(client: Client) -> Self {
+        Self { client }
+    }
+
+    async fn open_github_pr(&self, spec: &PullRequestSpec, parsed: &ParsedRemoteRepo) -> Result<String> {
         let token_env = spec
             .token_env
             .as_deref()
@@ -236,15 +502,9 @@ impl ScmProvider for GitHubScmProvider {
             .filter(|s| !s.is_empty())
             .unwrap_or("GITHUB_TOKEN");
 
-        let token = std::env::var(token_env)
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                anyhow!(
-                    "SCM token environment variable '{token_env}' is not set or empty on host"
-                )
-            })?;
+        let token = read_non_empty_env(token_env).ok_or_else(|| {
+            anyhow!("SCM token environment variable '{token_env}' is not set or empty on host")
+        })?;
 
         let api_base = spec
             .api_base_url
@@ -254,7 +514,7 @@ impl ScmProvider for GitHubScmProvider {
             .unwrap_or("https://api.github.com")
             .trim_end_matches('/');
 
-        let url = format!("{api_base}/repos/{owner}/{repo}/pulls");
+        let url = format!("{api_base}/repos/{}/{}/pulls", parsed.owner, parsed.repo);
         let body = json!({
             "title": spec.title,
             "head": spec.head_branch,
@@ -285,23 +545,214 @@ impl ScmProvider for GitHubScmProvider {
             );
         }
 
-        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        let resp_json: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
         let summary = json!({
-            "owner": owner,
-            "repo": repo,
-            "number": parsed.get("number").cloned().unwrap_or(Value::Null),
-            "html_url": parsed
+            "forge": "github",
+            "owner": parsed.owner,
+            "repo": parsed.repo,
+            "number": resp_json.get("number").cloned().unwrap_or(Value::Null),
+            "html_url": resp_json
                 .get("html_url")
-                .or_else(|| parsed.get("url"))
+                .or_else(|| resp_json.get("url"))
                 .cloned()
                 .unwrap_or(Value::Null),
-            "state": parsed.get("state").cloned().unwrap_or_else(|| json!("open")),
+            "state": resp_json.get("state").cloned().unwrap_or_else(|| json!("open")),
             "head": spec.head_branch,
             "base": spec.base_branch,
             "draft": spec.draft,
         });
 
         Ok(serde_json::to_string(&summary)?)
+    }
+
+    async fn open_forgejo_pr(&self, spec: &PullRequestSpec, parsed: &ParsedRemoteRepo) -> Result<String> {
+        let token = if let Some(explicit_env) = spec
+            .token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            read_non_empty_env(explicit_env).ok_or_else(|| {
+                anyhow!("SCM token environment variable '{explicit_env}' is not set or empty on host")
+            })?
+        } else {
+            read_non_empty_env("FORGEJO_TOKEN")
+                .or_else(|| read_non_empty_env("GITEA_TOKEN"))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "SCM token environment variable 'FORGEJO_TOKEN' (or 'GITEA_TOKEN') is not set or empty on host"
+                    )
+                })?
+        };
+
+        let api_base = normalize_api_base(
+            spec.api_base_url.as_deref(),
+            parsed.web_origin.as_deref(),
+            "https://codeberg.org",
+            "/api/v1",
+        );
+
+        let effective_title = if spec.draft
+            && !spec.title.starts_with("WIP:")
+            && !spec.title.starts_with("WIP ")
+            && !spec.title.starts_with("Draft:")
+            && !spec.title.starts_with("[WIP]")
+        {
+            format!("WIP: {}", spec.title)
+        } else {
+            spec.title.clone()
+        };
+
+        let url = format!("{api_base}/repos/{}/{}/pulls", parsed.owner, parsed.repo);
+        let body = json!({
+            "title": effective_title,
+            "head": spec.head_branch,
+            "base": spec.base_branch,
+            "body": spec.body,
+        });
+
+        let resp = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("token {token}"))
+            .header("Accept", "application/json")
+            .header("User-Agent", "hobd/0.1")
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("failed sending Forgejo/Gitea pull request POST to {url}"))?;
+
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!(
+                "Forgejo/Gitea pull request creation failed with HTTP {}: {}",
+                status.as_u16(),
+                text.trim()
+            );
+        }
+
+        let resp_json: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        let summary = json!({
+            "forge": "forgejo",
+            "owner": parsed.owner,
+            "repo": parsed.repo,
+            "number": resp_json.get("number").or_else(|| resp_json.get("index")).cloned().unwrap_or(Value::Null),
+            "html_url": resp_json
+                .get("html_url")
+                .or_else(|| resp_json.get("url"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "state": resp_json.get("state").cloned().unwrap_or_else(|| json!("open")),
+            "head": spec.head_branch,
+            "base": spec.base_branch,
+            "draft": spec.draft,
+        });
+
+        Ok(serde_json::to_string(&summary)?)
+    }
+
+    async fn open_gitlab_mr(&self, spec: &PullRequestSpec, parsed: &ParsedRemoteRepo) -> Result<String> {
+        let token_env = spec
+            .token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("GITLAB_TOKEN");
+
+        let token = read_non_empty_env(token_env).ok_or_else(|| {
+            anyhow!("SCM token environment variable '{token_env}' is not set or empty on host")
+        })?;
+
+        let api_base = normalize_api_base(
+            spec.api_base_url.as_deref(),
+            parsed.web_origin.as_deref(),
+            "https://gitlab.com",
+            "/api/v4",
+        );
+
+        let encoded_project = percent_encode_project_path(&parsed.full_path);
+        let effective_title = if spec.draft
+            && !spec.title.starts_with("Draft:")
+            && !spec.title.starts_with("WIP:")
+        {
+            format!("Draft: {}", spec.title)
+        } else {
+            spec.title.clone()
+        };
+
+        let url = format!("{api_base}/projects/{encoded_project}/merge_requests");
+        let body = json!({
+            "source_branch": spec.head_branch,
+            "target_branch": spec.base_branch,
+            "title": effective_title,
+            "description": spec.body,
+        });
+
+        let resp = self
+            .client
+            .post(&url)
+            .header("PRIVATE-TOKEN", token)
+            .header("Accept", "application/json")
+            .header("User-Agent", "hobd/0.1")
+            .json(&body)
+            .send()
+            .await
+            .with_context(|| format!("failed sending GitLab merge request POST to {url}"))?;
+
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            bail!(
+                "GitLab merge request creation failed with HTTP {}: {}",
+                status.as_u16(),
+                text.trim()
+            );
+        }
+
+        let resp_json: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({ "raw": text }));
+        let summary = json!({
+            "forge": "gitlab",
+            "project": parsed.full_path,
+            "owner": parsed.namespace,
+            "repo": parsed.repo,
+            "number": resp_json
+                .get("iid")
+                .or_else(|| resp_json.get("number"))
+                .or_else(|| resp_json.get("id"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "html_url": resp_json
+                .get("web_url")
+                .or_else(|| resp_json.get("html_url"))
+                .or_else(|| resp_json.get("url"))
+                .cloned()
+                .unwrap_or(Value::Null),
+            "state": resp_json.get("state").cloned().unwrap_or_else(|| json!("opened")),
+            "head": spec.head_branch,
+            "base": spec.base_branch,
+            "draft": spec.draft,
+        });
+
+        Ok(serde_json::to_string(&summary)?)
+    }
+}
+
+impl Default for MultiForgeScmProvider {
+    fn default() -> Self {
+        Self::new(Client::new())
+    }
+}
+
+#[async_trait]
+impl ScmProvider for MultiForgeScmProvider {
+    async fn open_pull_request(&self, spec: &PullRequestSpec) -> Result<String> {
+        let parsed = parse_remote_repo_path(&spec.repo_remote)?;
+        match resolve_scm_kind(spec) {
+            ScmKind::Github => self.open_github_pr(spec, &parsed).await,
+            ScmKind::Forgejo => self.open_forgejo_pr(spec, &parsed).await,
+            ScmKind::Gitlab => self.open_gitlab_mr(spec, &parsed).await,
+        }
     }
 }
 
@@ -967,6 +1418,7 @@ impl HostAndHearthToolRouter {
             .unwrap_or(false);
 
         let spec = PullRequestSpec {
+            scm_kind: repo_cfg.scm_kind,
             repo_remote: repo_cfg.remote.clone(),
             api_base_url: repo_cfg.scm_api_base_url.clone(),
             token_env: repo_cfg.scm_token_env.clone(),
@@ -1238,6 +1690,7 @@ mod tests {
         let scm = GitHubScmProvider::new(Client::new());
         let out = scm
             .open_pull_request(&PullRequestSpec {
+                scm_kind: None,
                 repo_remote: "git@github.com:acme/hob.git".into(),
                 api_base_url: Some(server.uri()),
                 token_env: Some(env_key.into()),
@@ -1284,8 +1737,10 @@ mod tests {
             watch_branches: vec!["main".into(), "release".into()],
             repomap_token_budget: 1024,
             docs_globs: vec!["README.md".into()],
+            scm_kind: None,
             scm_token_env: None,
             scm_api_base_url: None,
+            webhook_secret_env: None,
         };
 
         let agent_cfg = AgentConfig {
@@ -1504,5 +1959,207 @@ mod tests {
             1,
             "ScmProvider must be invoked only once due to tool receipt idempotency"
         );
+    }
+
+    #[test]
+    fn parses_multi_segment_remotes_and_resolves_forge_kinds() {
+        let gl_ssh =
+            parse_remote_repo_path("ssh://git@gitlab.internal:2222/org/platform/hob.git").unwrap();
+        assert_eq!(
+            gl_ssh.web_origin.as_deref(),
+            Some("https://gitlab.internal")
+        );
+        assert_eq!(gl_ssh.namespace, "org/platform");
+        assert_eq!(gl_ssh.repo, "hob");
+        assert_eq!(gl_ssh.full_path, "org/platform/hob");
+        assert_eq!(
+            percent_encode_project_path(&gl_ssh.full_path),
+            "org%2Fplatform%2Fhob"
+        );
+
+        let gl_scp = parse_remote_repo_path("git@gitlab.com:group/sub/deep/repo.git").unwrap();
+        assert_eq!(gl_scp.web_origin.as_deref(), Some("https://gitlab.com"));
+        assert_eq!(gl_scp.full_path, "group/sub/deep/repo");
+
+        let fg_http = parse_remote_repo_path("http://gitea.lan:3000/acme/widget.git").unwrap();
+        assert_eq!(
+            fg_http.web_origin.as_deref(),
+            Some("http://gitea.lan:3000")
+        );
+        assert_eq!(fg_http.owner, "acme");
+        assert_eq!(fg_http.repo, "widget");
+
+        let base_spec = PullRequestSpec {
+            scm_kind: None,
+            repo_remote: "https://codeberg.org/acme/hob.git".into(),
+            api_base_url: None,
+            token_env: None,
+            head_branch: "feat/x".into(),
+            base_branch: "main".into(),
+            title: "t".into(),
+            body: "b".into(),
+            draft: false,
+        };
+        assert_eq!(resolve_scm_kind(&base_spec), ScmKind::Forgejo);
+
+        let gl_spec = PullRequestSpec {
+            repo_remote: "git@gitlab.example.org:org/platform/hob.git".into(),
+            ..base_spec.clone()
+        };
+        assert_eq!(resolve_scm_kind(&gl_spec), ScmKind::Gitlab);
+
+        let explicit_override = PullRequestSpec {
+            scm_kind: Some(ScmKind::Forgejo),
+            repo_remote: "git@git.company.internal:team/app.git".into(),
+            ..base_spec
+        };
+        assert_eq!(resolve_scm_kind(&explicit_override), ScmKind::Forgejo);
+    }
+
+    #[tokio::test]
+    async fn multi_forge_scm_provider_creates_forgejo_pr_and_gitlab_subgroup_mr() {
+        let forgejo_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/v1/repos/acme/hob/pulls"))
+            .and(header("authorization", "token fg_secret_token"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "number": 19,
+                "html_url": "https://codeberg.org/acme/hob/pulls/19",
+                "state": "open"
+            })))
+            .mount(&forgejo_srv)
+            .await;
+
+        let fg_env = "HOB_TEST_FORGEJO_TOKEN_V11";
+        // SAFETY: isolated unique env var used exclusively by this test.
+        unsafe {
+            std::env::set_var(fg_env, "fg_secret_token");
+        }
+
+        let scm = MultiForgeScmProvider::new(Client::new());
+        // Pass bare `forgejo_srv.uri()` (without `/api/v1`) and verify automatic `/api/v1` normalization!
+        let fg_out = scm
+            .open_pull_request(&PullRequestSpec {
+                scm_kind: Some(ScmKind::Forgejo),
+                repo_remote: "https://codeberg.org/acme/hob.git".into(),
+                api_base_url: Some(forgejo_srv.uri()),
+                token_env: Some(fg_env.into()),
+                head_branch: "feat/forgejo".into(),
+                base_branch: "main".into(),
+                title: "Add Forgejo support".into(),
+                body: "Implements Forgejo/Gitea PR endpoint.".into(),
+                draft: true,
+            })
+            .await
+            .unwrap();
+        let fg_parsed: Value = serde_json::from_str(&fg_out).unwrap();
+        assert_eq!(fg_parsed["forge"], "forgejo");
+        assert_eq!(fg_parsed["number"], 19);
+        assert_eq!(
+            fg_parsed["html_url"],
+            "https://codeberg.org/acme/hob/pulls/19"
+        );
+        let fg_reqs = forgejo_srv.received_requests().await.unwrap();
+        let fg_req_body: Value = serde_json::from_slice(&fg_reqs[0].body).unwrap();
+        assert_eq!(fg_req_body["title"], "WIP: Add Forgejo support");
+        assert_eq!(fg_req_body["head"], "feat/forgejo");
+        assert_eq!(fg_req_body["base"], "main");
+
+        // Now verify GitLab MR creation with a 3-segment subgroup path (`org/platform/hob` -> `org%2Fplatform%2Fhob`)!
+        let gitlab_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(
+                "/api/v4/projects/org%2Fplatform%2Fhob/merge_requests",
+            ))
+            .and(header("private-token", "glpat-test-token"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({
+                "iid": 108,
+                "web_url": "https://gitlab.example.com/org/platform/hob/-/merge_requests/108",
+                "state": "opened"
+            })))
+            .mount(&gitlab_srv)
+            .await;
+
+        let gl_env = "HOB_TEST_GITLAB_TOKEN_V11";
+        // SAFETY: isolated unique env var used exclusively by this test.
+        unsafe {
+            std::env::set_var(gl_env, "glpat-test-token");
+        }
+
+        let gl_out = scm
+            .open_pull_request(&PullRequestSpec {
+                scm_kind: None, // auto-detected from gitlab remote host
+                repo_remote: "ssh://git@gitlab.example.com:2222/org/platform/hob.git".into(),
+                api_base_url: Some(format!("{}/api/v4", gitlab_srv.uri())),
+                token_env: Some(gl_env.into()),
+                head_branch: "feat/gitlab-mr".into(),
+                base_branch: "main".into(),
+                title: "Support GitLab subgroups".into(),
+                body: "URL-encodes full namespace.".into(),
+                draft: true,
+            })
+            .await
+            .unwrap();
+        let gl_parsed: Value = serde_json::from_str(&gl_out).unwrap();
+        assert_eq!(gl_parsed["forge"], "gitlab");
+        assert_eq!(gl_parsed["project"], "org/platform/hob");
+        assert_eq!(gl_parsed["number"], 108);
+        assert_eq!(
+            gl_parsed["html_url"],
+            "https://gitlab.example.com/org/platform/hob/-/merge_requests/108"
+        );
+        let gl_reqs = gitlab_srv.received_requests().await.unwrap();
+        let gl_req_body: Value = serde_json::from_slice(&gl_reqs[0].body).unwrap();
+        assert_eq!(gl_req_body["source_branch"], "feat/gitlab-mr");
+        assert_eq!(gl_req_body["target_branch"], "main");
+        assert_eq!(gl_req_body["title"], "Draft: Support GitLab subgroups");
+        assert_eq!(gl_req_body["description"], "URL-encodes full namespace.");
+    }
+
+    #[tokio::test]
+    async fn compute_approval_diff_preview_generates_unified_diff_and_truncates_at_16kib() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        git_sync(&ws, &["init", "-b", "main"]);
+        git_sync(&ws, &["config", "user.email", "hob@example.com"]);
+        git_sync(&ws, &["config", "user.name", "Hob"]);
+        std::fs::write(ws.join("lib.rs"), "pub fn old() -> i32 { 1 }\n").unwrap();
+        git_sync(&ws, &["add", "."]);
+        git_sync(&ws, &["commit", "-m", "initial"]);
+
+        git_sync(&ws, &["checkout", "-b", "feat/diff-preview"]);
+        std::fs::write(ws.join("lib.rs"), "pub fn updated() -> i32 { 42 }\n").unwrap();
+        git_sync(&ws, &["add", "."]);
+        git_sync(&ws, &["commit", "-m", "update fn"]);
+
+        let preview = compute_approval_diff_preview(
+            &ws,
+            Some("main"),
+            "git.remote.push_branch",
+            &json!({"branch": "feat/diff-preview"}),
+        )
+        .await
+        .expect("diff preview generated");
+        assert!(preview.contains("lib.rs"));
+        assert!(preview.contains("-pub fn old() -> i32 { 1 }"));
+        assert!(preview.contains("+pub fn updated() -> i32 { 42 }"));
+
+        // Verify >16 KiB UTF-8 multi-byte diff truncates cleanly on a char boundary!
+        let large_body = "🦀 line of multi-byte utf8 rust diff output\n".repeat(600);
+        std::fs::write(ws.join("big.txt"), &large_body).unwrap();
+        git_sync(&ws, &["add", "."]);
+        git_sync(&ws, &["commit", "-m", "large commit"]);
+
+        let pr_preview = compute_approval_diff_preview(
+            &ws,
+            Some("main"),
+            "scm.open_pull_request",
+            &json!({"head_branch": "feat/diff-preview", "base_branch": "main"}),
+        )
+        .await
+        .expect("truncated diff preview generated");
+        assert!(pr_preview.ends_with("[diff preview truncated at 16 KiB]"));
+        assert!(pr_preview.len() <= MAX_DIFF_PREVIEW_BYTES + DIFF_TRUNCATION_NOTICE.len());
     }
 }

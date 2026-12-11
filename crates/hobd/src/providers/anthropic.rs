@@ -1,9 +1,10 @@
-use crate::ModelProvider;
+use super::{SseFrameReader, emit_output_deltas, response_is_event_stream};
+use crate::{ModelProvider, StreamDeltaCallback};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use hob_protocol::{
-    ContentBlock, ContextPayload, ModelOutput, Role, StopReason, TokenUsage, canonicalize_json,
-    canonicalize_tool_specs,
+    ContentBlock, ContextPayload, DeltaKind, ModelOutput, Role, StopReason, TokenUsage,
+    canonicalize_json, canonicalize_tool_specs,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -42,23 +43,7 @@ impl AnthropicProvider {
             extra_headers,
         }
     }
-}
-
-#[async_trait]
-impl ModelProvider for AnthropicProvider {
-    fn model_id(&self) -> &str {
-        &self.model
-    }
-
-    fn max_context_tokens(&self) -> i64 {
-        self.max_context
-    }
-
-    async fn complete(&self, payload: &ContextPayload) -> Result<ModelOutput> {
-        if self.api_key.trim().is_empty() {
-            bail!("Anthropic API key is empty");
-        }
-
+    fn build_request_body(&self, payload: &ContextPayload, stream: bool) -> Value {
         let sorted_tools = canonicalize_tool_specs(payload.tools.iter().cloned());
         let total_tools = sorted_tools.len();
         let tools: Vec<Value> = sorted_tools
@@ -183,6 +168,16 @@ impl ModelProvider for AnthropicProvider {
         if !tools.is_empty() {
             body["tools"] = Value::Array(tools);
         }
+        if stream {
+            body["stream"] = json!(true);
+        }
+        body
+    }
+
+    async fn send_response(&self, body: &Value) -> Result<reqwest::Response> {
+        if self.api_key.trim().is_empty() {
+            bail!("Anthropic API key is empty");
+        }
 
         let mut req = self
             .client
@@ -195,7 +190,7 @@ impl ModelProvider for AnthropicProvider {
         }
 
         let http_resp = req
-            .json(&body)
+            .json(body)
             .send()
             .await
             .context("Anthropic HTTP request transport failure")?;
@@ -204,11 +199,10 @@ impl ModelProvider for AnthropicProvider {
             let err_body = http_resp.text().await.unwrap_or_default();
             bail!("Anthropic HTTP error {status}: {err_body}");
         }
-        let resp: Value = http_resp
-            .json()
-            .await
-            .context("invalid JSON response from Anthropic provider")?;
+        Ok(http_resp)
+    }
 
+    fn parse_json_response(&self, resp: &Value) -> ModelOutput {
         let mut blocks = Vec::new();
         if let Some(arr) = resp["content"].as_array() {
             for item in arr {
@@ -253,7 +247,7 @@ impl ModelProvider for AnthropicProvider {
             .as_i64()
             .unwrap_or(0);
 
-        Ok(ModelOutput {
+        ModelOutput {
             model_id: self.model.clone(),
             blocks,
             stop_reason,
@@ -262,6 +256,340 @@ impl ModelProvider for AnthropicProvider {
                 cached_tokens: cache_read,
                 completion_tokens: resp["usage"]["output_tokens"].as_i64().unwrap_or(0),
             },
+        }
+    }
+
+    async fn stream_messages(
+        &self,
+        payload: &ContextPayload,
+        cb: StreamDeltaCallback,
+    ) -> Result<ModelOutput> {
+        let body = self.build_request_body(payload, true);
+        let http_resp = self.send_response(&body).await?;
+
+        if !response_is_event_stream(&http_resp) {
+            let resp: Value = http_resp
+                .json()
+                .await
+                .context("invalid JSON response from Anthropic provider")?;
+            let out = self.parse_json_response(&resp);
+            emit_output_deltas(&out, &cb);
+            return Ok(out);
+        }
+
+        enum AnthropicBlockAccum {
+            Thinking {
+                thinking: String,
+                signature: String,
+                has_signature: bool,
+            },
+            Text {
+                text: String,
+            },
+            ToolUse {
+                id: String,
+                name: String,
+                seed_input: Option<Value>,
+                partial_json: String,
+            },
+        }
+
+        let mut reader = SseFrameReader::from_response(http_resp);
+        let mut blocks_by_idx: BTreeMap<usize, AnthropicBlockAccum> = BTreeMap::new();
+        let mut uncached_in: i64 = 0;
+        let mut cache_create: i64 = 0;
+        let mut cache_read: i64 = 0;
+        let mut output_tokens: i64 = 0;
+        let mut stop_reason_raw: Option<String> = None;
+
+        while let Some(ev) = reader.next_event().await? {
+            let trimmed = ev.data.trim();
+            if trimmed.is_empty() || trimmed == "[DONE]" {
+                if trimmed == "[DONE]" {
+                    break;
+                }
+                continue;
+            }
+
+            let data_json: Value = serde_json::from_str(&ev.data)
+                .context("invalid JSON in Anthropic Messages SSE event")?;
+            let event_type = ev
+                .event
+                .as_deref()
+                .or_else(|| data_json["type"].as_str())
+                .unwrap_or_default();
+
+            match event_type {
+                "ping" => {}
+                "error" => {
+                    bail!("Anthropic stream error: {}", ev.data);
+                }
+                "message_start" => {
+                    let usage = &data_json["message"]["usage"];
+                    if let Some(v) = usage["input_tokens"].as_i64() {
+                        uncached_in = v;
+                    }
+                    if let Some(v) = usage["cache_creation_input_tokens"].as_i64() {
+                        cache_create = v;
+                    }
+                    if let Some(v) = usage["cache_read_input_tokens"].as_i64() {
+                        cache_read = v;
+                    }
+                    if let Some(v) = usage["output_tokens"].as_i64() {
+                        output_tokens = v;
+                    }
+                }
+                "content_block_start" => {
+                    let idx = data_json["index"].as_u64().unwrap_or(0) as usize;
+                    let cb_obj = &data_json["content_block"];
+                    match cb_obj["type"].as_str().unwrap_or_default() {
+                        "thinking" => {
+                            let initial_thinking =
+                                cb_obj["thinking"].as_str().unwrap_or_default().to_string();
+                            if !initial_thinking.is_empty() {
+                                cb(DeltaKind::Reasoning, &initial_thinking);
+                            }
+                            let (signature, has_signature) = match cb_obj["signature"].as_str() {
+                                Some(s) if !s.is_empty() => (s.to_string(), true),
+                                _ => (String::new(), false),
+                            };
+                            blocks_by_idx.insert(
+                                idx,
+                                AnthropicBlockAccum::Thinking {
+                                    thinking: initial_thinking,
+                                    signature,
+                                    has_signature,
+                                },
+                            );
+                        }
+                        "text" => {
+                            let initial_text =
+                                cb_obj["text"].as_str().unwrap_or_default().to_string();
+                            if !initial_text.is_empty() {
+                                cb(DeltaKind::Text, &initial_text);
+                            }
+                            blocks_by_idx.insert(
+                                idx,
+                                AnthropicBlockAccum::Text { text: initial_text },
+                            );
+                        }
+                        "tool_use" => {
+                            let id = cb_obj["id"].as_str().unwrap_or_default().to_string();
+                            let name = cb_obj["name"].as_str().unwrap_or_default().to_string();
+                            if !name.is_empty() {
+                                cb(DeltaKind::ToolCall, &name);
+                            }
+                            let seed_input = cb_obj
+                                .get("input")
+                                .filter(|v| v.as_object().is_some_and(|o| !o.is_empty()))
+                                .cloned();
+                            blocks_by_idx.insert(
+                                idx,
+                                AnthropicBlockAccum::ToolUse {
+                                    id,
+                                    name,
+                                    seed_input,
+                                    partial_json: String::new(),
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                "content_block_delta" => {
+                    let idx = data_json["index"].as_u64().unwrap_or(0) as usize;
+                    let delta = &data_json["delta"];
+                    match delta["type"].as_str().unwrap_or_default() {
+                        "thinking_delta" => {
+                            if let Some(chunk) = delta["thinking"].as_str()
+                                && !chunk.is_empty()
+                            {
+                                let entry = blocks_by_idx.entry(idx).or_insert_with(|| {
+                                    AnthropicBlockAccum::Thinking {
+                                        thinking: String::new(),
+                                        signature: String::new(),
+                                        has_signature: false,
+                                    }
+                                });
+                                if let AnthropicBlockAccum::Thinking { thinking, .. } = entry {
+                                    thinking.push_str(chunk);
+                                    cb(DeltaKind::Reasoning, chunk);
+                                }
+                            }
+                        }
+                        "signature_delta" => {
+                            if let Some(sig_part) = delta["signature"].as_str()
+                                && !sig_part.is_empty()
+                            {
+                                let entry = blocks_by_idx.entry(idx).or_insert_with(|| {
+                                    AnthropicBlockAccum::Thinking {
+                                        thinking: String::new(),
+                                        signature: String::new(),
+                                        has_signature: false,
+                                    }
+                                });
+                                if let AnthropicBlockAccum::Thinking {
+                                    signature,
+                                    has_signature,
+                                    ..
+                                } = entry
+                                {
+                                    signature.push_str(sig_part);
+                                    *has_signature = true;
+                                }
+                            }
+                        }
+                        "text_delta" => {
+                            if let Some(chunk) = delta["text"].as_str()
+                                && !chunk.is_empty()
+                            {
+                                let entry = blocks_by_idx.entry(idx).or_insert_with(|| {
+                                    AnthropicBlockAccum::Text {
+                                        text: String::new(),
+                                    }
+                                });
+                                if let AnthropicBlockAccum::Text { text } = entry {
+                                    text.push_str(chunk);
+                                    cb(DeltaKind::Text, chunk);
+                                }
+                            }
+                        }
+                        "input_json_delta" => {
+                            if let Some(pj) = delta["partial_json"].as_str()
+                                && !pj.is_empty()
+                            {
+                                let entry = blocks_by_idx.entry(idx).or_insert_with(|| {
+                                    AnthropicBlockAccum::ToolUse {
+                                        id: String::new(),
+                                        name: String::new(),
+                                        seed_input: None,
+                                        partial_json: String::new(),
+                                    }
+                                });
+                                if let AnthropicBlockAccum::ToolUse { partial_json, .. } = entry {
+                                    partial_json.push_str(pj);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                "content_block_stop" => {}
+                "message_delta" => {
+                    if let Some(sr) = data_json["delta"]["stop_reason"].as_str()
+                        && !sr.is_empty()
+                    {
+                        stop_reason_raw = Some(sr.to_string());
+                    }
+                    let usage = &data_json["usage"];
+                    if let Some(v) = usage["input_tokens"].as_i64() {
+                        uncached_in = v;
+                    }
+                    if let Some(v) = usage["cache_creation_input_tokens"].as_i64() {
+                        cache_create = v;
+                    }
+                    if let Some(v) = usage["cache_read_input_tokens"].as_i64() {
+                        cache_read = v;
+                    }
+                    if let Some(v) = usage["output_tokens"].as_i64() {
+                        output_tokens = v;
+                    }
+                }
+                "message_stop" => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        let mut blocks = Vec::with_capacity(blocks_by_idx.len());
+        for (_, accum) in blocks_by_idx {
+            match accum {
+                AnthropicBlockAccum::Thinking {
+                    thinking,
+                    signature,
+                    has_signature,
+                } => {
+                    blocks.push(ContentBlock::Reasoning {
+                        text: thinking,
+                        signature: if has_signature { Some(signature) } else { None },
+                    });
+                }
+                AnthropicBlockAccum::Text { text } => {
+                    if !text.is_empty() {
+                        blocks.push(ContentBlock::Text { text });
+                    }
+                }
+                AnthropicBlockAccum::ToolUse {
+                    id,
+                    name,
+                    seed_input,
+                    partial_json,
+                } => {
+                    let input = if !partial_json.trim().is_empty() {
+                        serde_json::from_str(&partial_json)
+                            .unwrap_or_else(|_| json!({ "_raw": partial_json }))
+                    } else if let Some(seed) = seed_input {
+                        seed
+                    } else {
+                        json!({})
+                    };
+                    blocks.push(ContentBlock::ToolUse { id, name, input });
+                }
+            }
+        }
+
+        let has_tools = blocks
+            .iter()
+            .any(|b| matches!(b, ContentBlock::ToolUse { .. }));
+        let stop_reason = match stop_reason_raw.as_deref().unwrap_or("end_turn") {
+            "tool_use" => StopReason::ToolUse,
+            "max_tokens" => StopReason::MaxTokens,
+            _ if has_tools => StopReason::ToolUse,
+            _ => StopReason::EndTurn,
+        };
+
+        Ok(ModelOutput {
+            model_id: self.model.clone(),
+            blocks,
+            stop_reason,
+            usage: TokenUsage {
+                prompt_tokens: uncached_in + cache_create + cache_read,
+                cached_tokens: cache_read,
+                completion_tokens: output_tokens,
+            },
         })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for AnthropicProvider {
+    fn model_id(&self) -> &str {
+        &self.model
+    }
+
+    fn max_context_tokens(&self) -> i64 {
+        self.max_context
+    }
+
+    async fn complete(&self, payload: &ContextPayload) -> Result<ModelOutput> {
+        let body = self.build_request_body(payload, false);
+        let http_resp = self.send_response(&body).await?;
+        let resp: Value = http_resp
+            .json()
+            .await
+            .context("invalid JSON response from Anthropic provider")?;
+        Ok(self.parse_json_response(&resp))
+    }
+
+    async fn complete_streaming(
+        &self,
+        payload: &ContextPayload,
+        on_delta: Option<StreamDeltaCallback>,
+    ) -> Result<ModelOutput> {
+        let Some(cb) = on_delta else {
+            return self.complete(payload).await;
+        };
+        self.stream_messages(payload, cb).await
     }
 }

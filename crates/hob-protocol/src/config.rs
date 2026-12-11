@@ -31,6 +31,8 @@ pub struct DaemonConfig {
     pub control_tcp_bind: Option<String>,
     #[serde(default)]
     pub control_bearer_token_env: Option<String>,
+    #[serde(default)]
+    pub webhook_secret_env: Option<String>,
 }
 
 fn default_socket_dir() -> String {
@@ -211,6 +213,15 @@ fn default_max_ephemeral_workers() -> usize {
     2
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScmKind {
+    Github,
+    #[serde(alias = "gitea")]
+    Forgejo,
+    Gitlab,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub id: String,
@@ -224,9 +235,13 @@ pub struct RepoConfig {
     #[serde(default)]
     pub docs_globs: Vec<String>,
     #[serde(default)]
+    pub scm_kind: Option<ScmKind>,
+    #[serde(default)]
     pub scm_token_env: Option<String>,
     #[serde(default)]
     pub scm_api_base_url: Option<String>,
+    #[serde(default)]
+    pub webhook_secret_env: Option<String>,
 }
 
 fn default_poll_interval() -> String {

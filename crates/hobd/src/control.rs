@@ -1,6 +1,6 @@
 use crate::{
     HearthManager,
-    ingress::{IngressEngine, IngressError},
+    ingress::{IngressEngine, IngressError, webhooks::build_webhook_router},
     orchestrator::{Orchestrator, OrchestratorError},
     store::StateStore,
 };
@@ -112,9 +112,7 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
-/// Builds the unauthenticated `axum::Router` (suitable for `0600` Unix domain socket listeners and
-/// in-process tests).
-pub fn build_control_router(state: Arc<ControlState>) -> Router {
+fn build_cli_control_routes(state: Arc<ControlState>) -> Router {
     Router::new()
         .route("/v1/health", get(handle_health))
         .route("/v1/events", post(handle_post_event))
@@ -128,15 +126,32 @@ pub fn build_control_router(state: Arc<ControlState>) -> Router {
         .with_state(state)
 }
 
-/// Wraps the control router in a constant-time (`subtle::ConstantTimeEq`) `Authorization: Bearer <token>`
-/// authentication middleware layer for TCP listeners.
-pub fn build_authenticated_control_router(
+fn build_control_router_with_webhook_env(
+    state: Arc<ControlState>,
+    daemon_webhook_secret_env: Option<String>,
+) -> Router {
+    let webhooks = build_webhook_router(
+        Arc::clone(&state.ingress),
+        daemon_webhook_secret_env,
+        false,
+    );
+    build_cli_control_routes(state).merge(webhooks)
+}
+
+/// Builds the unauthenticated `axum::Router` (suitable for `0600` Unix domain socket listeners and
+/// in-process tests), including `/v1/webhooks/{forge}`.
+pub fn build_control_router(state: Arc<ControlState>) -> Router {
+    build_control_router_with_webhook_env(state, None)
+}
+
+fn build_authenticated_control_router_with_webhook_env(
     state: Arc<ControlState>,
     expected_token: String,
+    daemon_webhook_secret_env: Option<String>,
 ) -> Router {
     let expected_digest: [u8; 32] = Sha256::digest(expected_token.as_bytes()).into();
-    build_control_router(state).layer(middleware::from_fn(move |req: Request, next: Next| {
-        async move {
+    let authed_cli = build_cli_control_routes(Arc::clone(&state)).layer(middleware::from_fn(
+        move |req: Request, next: Next| async move {
             if !verify_bearer_header(req.headers(), &expected_digest) {
                 return ApiError::Unauthorized(
                     "missing or invalid Authorization: Bearer token".to_string(),
@@ -144,8 +159,25 @@ pub fn build_authenticated_control_router(
                 .into_response();
             }
             next.run(req).await
-        }
-    }))
+        },
+    ));
+    let webhooks = build_webhook_router(
+        Arc::clone(&state.ingress),
+        daemon_webhook_secret_env,
+        true,
+    );
+    authed_cli.merge(webhooks)
+}
+
+/// Wraps the CLI control endpoints in a constant-time (`subtle::ConstantTimeEq`)
+/// `Authorization: Bearer <token>` authentication middleware layer for TCP listeners, while
+/// mounting `/v1/webhooks/{forge}` outside Bearer auth so forge HMAC / token headers authenticate
+/// webhook deliveries directly.
+pub fn build_authenticated_control_router(
+    state: Arc<ControlState>,
+    expected_token: String,
+) -> Router {
+    build_authenticated_control_router_with_webhook_env(state, expected_token, None)
 }
 
 /// Constant-time Bearer token check over fixed-size SHA-256 digests so neither token prefix nor
@@ -198,7 +230,10 @@ pub async fn serve_control_plane(
     );
 
     let mut tasks = Vec::with_capacity(2);
-    let unix_router = build_control_router(Arc::clone(&state));
+    let unix_router = build_control_router_with_webhook_env(
+        Arc::clone(&state),
+        daemon_cfg.webhook_secret_env.clone(),
+    );
     let unix_shutdown = shutdown.clone();
     tasks.push(tokio::spawn(async move {
         axum::serve(unix_listener, unix_router)
@@ -239,7 +274,11 @@ pub async fn serve_control_plane(
         }
 
         let tcp_router = match resolved_token {
-            Some(tok) => build_authenticated_control_router(state, tok),
+            Some(tok) => build_authenticated_control_router_with_webhook_env(
+                state,
+                tok,
+                daemon_cfg.webhook_secret_env.clone(),
+            ),
             None => {
                 if let Some(env_name) = configured_token_env {
                     warn!(
@@ -248,7 +287,10 @@ pub async fn serve_control_plane(
                         "Loopback TCP control listener running without Bearer auth because token env var is unset"
                     );
                 }
-                build_control_router(state)
+                build_control_router_with_webhook_env(
+                    state,
+                    daemon_cfg.webhook_secret_env.clone(),
+                )
             }
         };
 
@@ -502,6 +544,14 @@ async fn handle_stream_run_events(
                                         continue;
                                     }
                                     max_replayed_seq = step.seq;
+                                    if !send_sse_event(&tx, &ev).await {
+                                        break;
+                                    }
+                                }
+                                RunStreamEvent::ModelDelta { step_seq, .. } => {
+                                    if *step_seq <= max_replayed_seq {
+                                        continue;
+                                    }
                                     if !send_sse_event(&tx, &ev).await {
                                         break;
                                     }

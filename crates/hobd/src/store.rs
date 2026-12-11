@@ -168,6 +168,11 @@ impl StateStore {
             .await
             .context("failed to apply v1 SQLite WAL schema")?;
 
+        // Automatically upgrade pre-existing state.db files created before `diff_preview` existed.
+        let _ = sqlx::query("ALTER TABLE approvals ADD COLUMN diff_preview TEXT")
+            .execute(&writer)
+            .await;
+
         let reader = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(base_opts.read_only(true))
@@ -1229,6 +1234,7 @@ impl StateStore {
         tool_args: &Value,
         risk_summary: &str,
         ttl_ms: i64,
+        diff_preview: Option<&str>,
     ) -> Result<ApprovalItem> {
         let now = Self::now_ms();
         let expires_at = now + ttl_ms;
@@ -1245,7 +1251,7 @@ impl StateStore {
         }
 
         if let Some(existing) = sqlx::query(
-            "SELECT id, decision, decision_note, decided_by, decided_at, expires_at
+            "SELECT id, decision, decision_note, decided_by, decided_at, expires_at, diff_preview
              FROM approvals
              WHERE run_id = ?1 AND step_seq = ?2 AND tool_use_id = ?3",
         )
@@ -1255,6 +1261,21 @@ impl StateStore {
         .fetch_optional(&mut *tx)
         .await?
         {
+            let existing_id: String = existing.get("id");
+            let existing_preview: Option<String> = existing.get("diff_preview");
+            let effective_preview = match (existing_preview, diff_preview) {
+                (Some(prev), _) => Some(prev),
+                (None, Some(new_prev)) => {
+                    sqlx::query("UPDATE approvals SET diff_preview = ?1 WHERE id = ?2")
+                        .bind(new_prev)
+                        .bind(&existing_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    Some(new_prev.to_string())
+                }
+                (None, None) => None,
+            };
+
             sqlx::query(
                 "UPDATE runs
                  SET state = 'WAITING_APPROVAL', lease_expires_at = NULL, updated_at = ?1
@@ -1266,7 +1287,7 @@ impl StateStore {
             .await?;
 
             let item = ApprovalItem {
-                id: existing.get("id"),
+                id: existing_id,
                 run_id: run_id.to_string(),
                 agent_id,
                 step_seq,
@@ -1279,7 +1300,7 @@ impl StateStore {
                 decided_by: existing.get("decided_by"),
                 decided_at: existing.get("decided_at"),
                 expires_at: existing.get("expires_at"),
-                diff_preview: None,
+                diff_preview: effective_preview,
             };
             tx.commit().await?;
             return Ok(item);
@@ -1289,8 +1310,8 @@ impl StateStore {
 
         sqlx::query(
             "INSERT INTO approvals
-                (id, run_id, step_seq, tool_use_id, tool_name, tool_args_json, risk_summary, decision, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'PENDING', ?8)",
+                (id, run_id, step_seq, tool_use_id, tool_name, tool_args_json, risk_summary, diff_preview, decision, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'PENDING', ?9)",
         )
         .bind(&approval_id)
         .bind(run_id)
@@ -1299,6 +1320,7 @@ impl StateStore {
         .bind(tool_name)
         .bind(&args_json)
         .bind(risk_summary)
+        .bind(diff_preview)
         .bind(expires_at)
         .execute(&mut *tx)
         .await?;
@@ -1329,7 +1351,7 @@ impl StateStore {
             decided_by: None,
             decided_at: None,
             expires_at,
-            diff_preview: None,
+            diff_preview: diff_preview.map(str::to_string),
         })
     }
 
@@ -1359,7 +1381,7 @@ impl StateStore {
     ) -> Result<Vec<ApprovalItem>> {
         let rows = sqlx::query(
             "SELECT a.id, a.run_id, r.agent_id, a.step_seq, a.tool_use_id, a.tool_name,
-                    a.tool_args_json, a.risk_summary, a.decision, a.decision_note,
+                    a.tool_args_json, a.risk_summary, a.diff_preview, a.decision, a.decision_note,
                     a.decided_by, a.decided_at, a.expires_at
              FROM approvals a
              JOIN runs r ON r.id = a.run_id
@@ -1389,7 +1411,7 @@ impl StateStore {
                 decided_by: row.get("decided_by"),
                 decided_at: row.get("decided_at"),
                 expires_at: row.get("expires_at"),
-                diff_preview: None,
+                diff_preview: row.get("diff_preview"),
             });
         }
         Ok(items)
@@ -2307,6 +2329,7 @@ mod tests {
             .await
             .unwrap();
 
+        let sample_diff = " src/store.rs | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n@@ -1 +1 @@\n-old\n+new";
         let item = store
             .park_for_approval(
                 &run_id,
@@ -2316,10 +2339,12 @@ mod tests {
                 &json!({"branch": "fix/wal"}),
                 "Pushes branch to origin",
                 60_000,
+                Some(sample_diff),
             )
             .await
             .unwrap();
         assert_eq!(item.decision, "PENDING");
+        assert_eq!(item.diff_preview.as_deref(), Some(sample_diff));
 
         let run_summary = store.get_run_summary(&run_id).await.unwrap().unwrap();
         assert_eq!(run_summary.state, "WAITING_APPROVAL");
@@ -2327,6 +2352,7 @@ mod tests {
         let pending = store.list_pending_approvals(None).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id, item.id);
+        assert_eq!(pending[0].diff_preview.as_deref(), Some(sample_diff));
 
         let decided = store
             .record_approval_decision(
@@ -2493,6 +2519,7 @@ mod tests {
                 &json!({"title": "test"}),
                 "Opens PR",
                 -500,
+                None,
             )
             .await
             .unwrap();

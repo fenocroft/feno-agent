@@ -1,7 +1,10 @@
 use crate::{
     ContextProvider, HearthManager, ModelProvider, PolicyDecision, PolicyEvaluator,
-    ToolCallContext, ToolRouter,
-    policy::{GlobPolicyEvaluator, fire_notify_webhooks, primary_workspace_dir},
+    StreamDeltaCallback, ToolCallContext, ToolRouter,
+    policy::{
+        GlobPolicyEvaluator, compute_approval_diff_preview, fire_notify_webhooks,
+        primary_workspace_dir,
+    },
     providers::{compute_static_prefix_sha, format_prompt_cache_key},
     store::{ActiveRun, ActiveStep, StateStore, compute_safe_compaction_split},
 };
@@ -684,6 +687,7 @@ impl Orchestrator {
                 let turns: Vec<CanonicalTurn> =
                     active_steps.iter().map(|s| s.turn.clone()).collect();
                 let max_seq = active_steps.iter().map(|s| s.seq).max().unwrap_or(0);
+                let expected_seq = max_seq + 1;
 
                 let payload = ContextPayload {
                     system_instructions: profile.system_instructions.clone(),
@@ -694,6 +698,21 @@ impl Orchestrator {
                     max_output_tokens: active_model_cfg.max_output_tokens,
                     temperature: active_model_cfg.temperature,
                     prompt_cache_key: prompt_cache_key.clone(),
+                };
+
+                let delta_cb: StreamDeltaCallback = {
+                    let bus = self.event_bus.clone();
+                    let delta_run_id = run.id.clone();
+                    Arc::new(move |kind, delta: &str| {
+                        if !delta.is_empty() {
+                            let _ = bus.send(RunStreamEvent::ModelDelta {
+                                run_id: delta_run_id.clone(),
+                                step_seq: expected_seq,
+                                kind,
+                                delta: delta.to_string(),
+                            });
+                        }
+                    })
                 };
 
                 let t0 = Instant::now();
@@ -707,7 +726,7 @@ impl Orchestrator {
                     () = daemon_shutdown.cancelled() => {
                         bail!("daemon shutting down during model inference");
                     }
-                    res = active_provider.complete(&payload) => res?,
+                    res = active_provider.complete_streaming(&payload, Some(delta_cb)) => res?,
                 };
 
                 last_prompt_tokens = output.usage.prompt_tokens;
@@ -716,7 +735,7 @@ impl Orchestrator {
                     role: Role::Assistant,
                     blocks: output.blocks.clone(),
                 };
-                let model_idem_key = format!("model:{}:{}:{}", run.id, max_seq + 1, step_idx);
+                let model_idem_key = format!("model:{}:{}:{}", run.id, expected_seq, step_idx);
                 let model_step = self
                     .store
                     .append_step_with_steering(
@@ -758,6 +777,16 @@ impl Orchestrator {
                         .await?
                     {
                         None => {
+                            let diff_preview = self
+                                .compute_run_approval_diff(
+                                    run,
+                                    profile,
+                                    repo_id,
+                                    readonly_worktree,
+                                    tool_name,
+                                    args,
+                                )
+                                .await;
                             let approval = self
                                 .store
                                 .park_for_approval(
@@ -768,6 +797,7 @@ impl Orchestrator {
                                     args,
                                     &risk_summary,
                                     profile.agent.policy.approval_ttl_ms,
+                                    diff_preview.as_deref(),
                                 )
                                 .await?;
 
@@ -866,6 +896,16 @@ impl Orchestrator {
                         }
                         None => {
                             // Defensive fallback if approval row disappeared mid-turn
+                            let diff_preview = self
+                                .compute_run_approval_diff(
+                                    run,
+                                    profile,
+                                    repo_id,
+                                    readonly_worktree,
+                                    &tool_name,
+                                    &args,
+                                )
+                                .await;
                             let approval = self
                                 .store
                                 .park_for_approval(
@@ -876,6 +916,7 @@ impl Orchestrator {
                                     &args,
                                     &reason,
                                     profile.agent.policy.approval_ttl_ms,
+                                    diff_preview.as_deref(),
                                 )
                                 .await?;
                             self.publish_event(RunStreamEvent::ApprovalRequested { approval });
@@ -1000,6 +1041,38 @@ impl Orchestrator {
         self.store.transition_run_state(&run.id, "SLEEPING").await?;
         self.publish_state_changed(&run.id, "SLEEPING");
         Ok(())
+    }
+
+    async fn compute_run_approval_diff(
+        &self,
+        run: &ActiveRun,
+        profile: &AgentOrchestratorProfile,
+        repo_id: Option<&str>,
+        readonly_worktree: Option<&Path>,
+        tool_name: &str,
+        args: &Value,
+    ) -> Option<String> {
+        let ws_dir = if run.mode == RunMode::Readonly
+            && let Some(wt) = readonly_worktree
+        {
+            wt.to_path_buf()
+        } else {
+            primary_workspace_dir(&self.workspace_root, &run.agent_id)
+        };
+
+        let requested_repo_id = args
+            .get("repo_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(repo_id);
+
+        let repo_cfg = requested_repo_id
+            .and_then(|rid| profile.agent.repos.iter().find(|r| r.id == rid))
+            .or_else(|| profile.agent.repos.first());
+
+        let default_branch = repo_cfg.and_then(|r| r.watch_branches.first().map(String::as_str));
+        compute_approval_diff_preview(&ws_dir, default_branch, tool_name, args).await
     }
 
     async fn assemble_goal_and_pinned_notes(

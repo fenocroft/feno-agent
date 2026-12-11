@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS approvals (
     tool_name         TEXT NOT NULL,
     tool_args_json    TEXT NOT NULL,
     risk_summary      TEXT NOT NULL,
+    diff_preview      TEXT,
     decision          TEXT NOT NULL DEFAULT 'PENDING'
                       CHECK (decision IN ('PENDING', 'APPROVED', 'DENIED', 'EXPIRED')),
     decision_note     TEXT,

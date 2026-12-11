@@ -1,6 +1,7 @@
 pub mod cli;
 pub mod client;
 pub mod format;
+pub mod onboarding;
 pub mod sse;
 pub mod tui;
 
@@ -8,6 +9,7 @@ pub use cli::{Cli, Commands, execute_cli, execute_with_client};
 pub use client::{
     ControlClient, ControlEndpoint, default_control_socket_path, resolve_endpoint,
 };
+pub use onboarding::{DoctorCheck, DoctorReport, InitReport};
 
 use anyhow::Result;
 use clap::Parser;

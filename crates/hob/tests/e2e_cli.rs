@@ -1021,3 +1021,184 @@ async fn e2e_compiled_binary_env_resolution() {
     unix_server.abort();
     tcp_server.abort();
 }
+
+#[tokio::test]
+async fn e2e_logs_follow_live_model_delta_token_streaming() {
+    use hob_protocol::DeltaKind;
+
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("control.sock");
+    let sock_str = sock_path.to_str().unwrap().to_string();
+
+    let daemon: SharedDaemon = Arc::new(Mutex::new(MockDaemon::new()));
+    let run_id = "run_live_delta".to_string();
+    let tx = {
+        let mut guard = daemon.lock().unwrap();
+        guard.runs.insert(
+            run_id.clone(),
+            MockRunRecord {
+                summary: RunSummary {
+                    id: run_id.clone(),
+                    agent_id: "core-maintainer".into(),
+                    trigger_event_id: None,
+                    mode: "readonly".into(),
+                    state: "RUNNING".into(),
+                    goal_summary: "Stream token-by-token inspection".into(),
+                    repo_id: None,
+                    worktree_branch: None,
+                    worktree_head_sha: None,
+                    step_count: 0,
+                    prompt_tokens: 0,
+                    cached_tokens: 0,
+                    completion_tokens: 0,
+                    updated_at: 1_700_000_000,
+                },
+                steps: Vec::new(),
+                approvals: Vec::new(),
+                queued_steering: Vec::new(),
+            },
+        );
+        guard.tx.clone()
+    };
+
+    let app = build_control_router(daemon);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let live_buf = SharedBuffer::default();
+    let mut logs_writer = live_buf.clone();
+    let sock_for_logs = sock_str.clone();
+    let rid_for_logs = run_id.clone();
+    let logs_handle = tokio::spawn(async move {
+        run_from_args(
+            ["hob", "--socket", &sock_for_logs, "logs", "-f", &rid_for_logs],
+            &mut logs_writer,
+        )
+        .await
+    });
+
+    // Wait for `hob logs -f` to attach and print the initial `[state] ... -> RUNNING` replay frame.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if live_buf.snapshot().contains("RUNNING") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("logs -f should attach and receive RUNNING state");
+
+    // Stream live reasoning, text, and tool-call deltas BEFORE StepCommitted!
+    for ev in [
+        RunStreamEvent::ModelDelta {
+            run_id: run_id.clone(),
+            step_seq: 1,
+            kind: DeltaKind::Reasoning,
+            delta: "Checking ".into(),
+        },
+        RunStreamEvent::ModelDelta {
+            run_id: run_id.clone(),
+            step_seq: 1,
+            kind: DeltaKind::Reasoning,
+            delta: "crate layout.".into(),
+        },
+        RunStreamEvent::ModelDelta {
+            run_id: run_id.clone(),
+            step_seq: 1,
+            kind: DeltaKind::Text,
+            delta: "Found ".into(),
+        },
+        RunStreamEvent::ModelDelta {
+            run_id: run_id.clone(),
+            step_seq: 1,
+            kind: DeltaKind::Text,
+            delta: "target module!".into(),
+        },
+        RunStreamEvent::ModelDelta {
+            run_id: run_id.clone(),
+            step_seq: 1,
+            kind: DeltaKind::ToolCall,
+            delta: "search.ripgrep".into(),
+        },
+    ] {
+        let _ = tx.send(ev);
+    }
+
+    // Verify incremental deltas flush to output immediately while the step is still in flight!
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snap = live_buf.snapshot();
+            if snap.contains("[streaming reasoning] Checking crate layout.")
+                && snap.contains("[streaming] Found target module!")
+                && snap.contains("[streaming tool_call] search.ripgrep")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("live ModelDelta chunks must flush immediately before StepCommitted");
+
+    // Commit step #1 and complete the run.
+    let _ = tx.send(RunStreamEvent::StepCommitted {
+        step: RunStepDto {
+            run_id: run_id.clone(),
+            seq: 1,
+            kind: "ASSISTANT".into(),
+            model_id: Some("claude-sonnet-4".into()),
+            turn: CanonicalTurn {
+                role: Role::Assistant,
+                blocks: vec![
+                    ContentBlock::Reasoning {
+                        text: "Checking crate layout.".into(),
+                        signature: None,
+                    },
+                    ContentBlock::Text {
+                        text: "Found target module!".into(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_rg_live".into(),
+                        name: "search.ripgrep".into(),
+                        input: json!({ "pattern": "ModelDelta" }),
+                    },
+                ],
+            },
+            duration_ms: Some(195),
+            created_at: 1_700_000_005,
+        },
+        prompt_tokens: 1200,
+        cached_tokens: 900,
+        completion_tokens: 50,
+    });
+    let _ = tx.send(RunStreamEvent::StateChanged {
+        run_id: run_id.clone(),
+        state: "COMPLETED".into(),
+        updated_at: 1_700_000_006,
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), logs_handle)
+        .await
+        .expect("logs -f must terminate on COMPLETED")
+        .unwrap()
+        .unwrap();
+
+    let final_logs = live_buf.snapshot();
+    assert!(final_logs.contains("[step #1] ASSISTANT (assistant) [committed, model=claude-sonnet-4"));
+    assert!(final_logs.contains("[tool_call] search.ripgrep (id=call_rg_live)"));
+    assert_eq!(
+        final_logs.matches("Checking crate layout.").count(),
+        1,
+        "reasoning body must not be duplicated on StepCommitted:\n{final_logs}"
+    );
+    assert_eq!(
+        final_logs.matches("Found target module!").count(),
+        1,
+        "text body must not be duplicated on StepCommitted:\n{final_logs}"
+    );
+
+    server_task.abort();
+}

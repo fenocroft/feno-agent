@@ -1201,3 +1201,151 @@ fn pure_state_machine_dedup_global_approval_fallback_and_text_editor() {
     assert_eq!(app.scroll_offset, 40);
 }
 
+#[tokio::test]
+async fn tui_live_model_delta_streaming_card_and_step_committed_replacement() {
+    use hob_protocol::DeltaKind;
+
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("control.sock");
+
+    let daemon: SharedMockDaemon = Arc::new(Mutex::new(MockTuiDaemon::seeded()));
+    let tx = daemon.lock().unwrap().tx.clone();
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let router = build_mock_router(daemon);
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let client = ControlClient::unix(&sock_path);
+    let mut controller = TuiController::new(client, None);
+    let mut terminal = Terminal::new(TestBackend::new(130, 38)).unwrap();
+
+    controller.poll_daemon().await;
+    assert_eq!(controller.app.selected_run_id.as_deref(), Some("run_0001"));
+    pump_sse_until(&mut controller, |c| !c.app.stream_events.is_empty()).await;
+
+    // 1. Broadcast live `ModelDelta` tokens for step #2 on `run_0001`.
+    for ev in [
+        RunStreamEvent::ModelDelta {
+            run_id: "run_0001".into(),
+            step_seq: 2,
+            kind: DeltaKind::Reasoning,
+            delta: "Verifying socket ".into(),
+        },
+        RunStreamEvent::ModelDelta {
+            run_id: "run_0001".into(),
+            step_seq: 2,
+            kind: DeltaKind::Reasoning,
+            delta: "peer credentials.".into(),
+        },
+        RunStreamEvent::ModelDelta {
+            run_id: "run_0001".into(),
+            step_seq: 2,
+            kind: DeltaKind::Text,
+            delta: "UniqueLiveAnswer: ".into(),
+        },
+        RunStreamEvent::ModelDelta {
+            run_id: "run_0001".into(),
+            step_seq: 2,
+            kind: DeltaKind::Text,
+            delta: "DNS proxy blocks non-global IPs.".into(),
+        },
+        RunStreamEvent::ModelDelta {
+            run_id: "run_0001".into(),
+            step_seq: 2,
+            kind: DeltaKind::ToolCall,
+            delta: "fs.read_file".into(),
+        },
+    ] {
+        let _ = tx.send(ev);
+    }
+
+    pump_sse_until(&mut controller, |c| {
+        c.app
+            .in_flight_turn
+            .as_ref()
+            .is_some_and(|t| t.tool_calls.iter().any(|tc| tc == "fs.read_file"))
+    })
+    .await;
+
+    let streaming_screen = render_screen_text(&mut terminal, &mut controller);
+    assert!(
+        streaming_screen.contains("[step #2] STREAMING..."),
+        "expected STREAMING card, got:\n{streaming_screen}"
+    );
+    assert!(streaming_screen.contains("Verifying socket peer credentials."));
+    assert!(streaming_screen.contains("UniqueLiveAnswer: DNS proxy blocks non-global IPs."));
+    assert!(streaming_screen.contains("fs.read_file"));
+
+    // 2. Broadcast `StepCommitted` for step #2 -> replaces `in_flight_turn` with zero duplication!
+    let _ = tx.send(RunStreamEvent::StepCommitted {
+        step: RunStepDto {
+            run_id: "run_0001".into(),
+            seq: 2,
+            kind: "ASSISTANT".into(),
+            model_id: Some("qwen3-coder".into()),
+            turn: CanonicalTurn {
+                role: Role::Assistant,
+                blocks: vec![
+                    ContentBlock::Reasoning {
+                        text: "Verifying socket peer credentials.".into(),
+                        signature: None,
+                    },
+                    ContentBlock::Text {
+                        text: "UniqueLiveAnswer: DNS proxy blocks non-global IPs.".into(),
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_fs_2".into(),
+                        name: "fs.read_file".into(),
+                        input: json!({ "path": "src/proxy.rs" }),
+                    },
+                ],
+            },
+            duration_ms: Some(240),
+            created_at: 1_700_000_050,
+        },
+        prompt_tokens: 2400,
+        cached_tokens: 1920,
+        completion_tokens: 95,
+    });
+
+    pump_sse_until(&mut controller, |c| {
+        c.app.stream_events.iter().any(|ev| {
+            matches!(ev, RunStreamEvent::StepCommitted { step, .. } if step.seq == 2)
+        })
+    })
+    .await;
+
+    assert!(controller.app.in_flight_turn.is_none());
+    let committed_screen = render_screen_text(&mut terminal, &mut controller);
+    assert!(!committed_screen.contains("STREAMING..."));
+    assert!(committed_screen.contains("#2 ASSISTANT (assistant)"));
+    assert_eq!(
+        committed_screen.matches("UniqueLiveAnswer:").count(),
+        1,
+        "committed text must appear exactly once without duplication:\n{committed_screen}"
+    );
+
+    // 3. Verify terminal `StateChanged` also clears any in-flight turn buffer.
+    let _ = tx.send(RunStreamEvent::ModelDelta {
+        run_id: "run_0001".into(),
+        step_seq: 3,
+        kind: DeltaKind::Text,
+        delta: "Partial interrupted token".into(),
+    });
+    pump_sse_until(&mut controller, |c| c.app.in_flight_turn.is_some()).await;
+
+    let _ = tx.send(RunStreamEvent::StateChanged {
+        run_id: "run_0001".into(),
+        state: "CANCELLED".into(),
+        updated_at: 1_700_000_060,
+    });
+    pump_sse_until(&mut controller, |c| c.app.in_flight_turn.is_none()).await;
+
+    let cancelled_screen = render_screen_text(&mut terminal, &mut controller);
+    assert!(!cancelled_screen.contains("STREAMING..."));
+    assert!(!cancelled_screen.contains("Partial interrupted token"));
+
+    server_task.abort();
+}
+

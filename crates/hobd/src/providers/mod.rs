@@ -7,15 +7,198 @@ pub use openai::{
     OpenAiChatProvider, OpenAiCompatibleProvider, OpenAiProvider, OpenAiResponsesProvider,
 };
 
+use crate::StreamDeltaCallback;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use hob_protocol::{
-    ContextPayload, HobConfig, ModelOutput, ProviderProtocol, ToolSpec, canonicalize_tool_specs,
+    ContentBlock, ContextPayload, DeltaKind, HobConfig, ModelOutput, ProviderProtocol, ToolSpec,
+    canonicalize_tool_specs,
 };
 use reqwest::Client;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::Semaphore;
+
+/// Single framed Server-Sent Event (`event:` + joined `data:` lines).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SseEvent {
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// Incremental byte-stream SSE line/frame parser supporting arbitrary UTF-8 multi-byte splits,
+/// `\r\n` / `\n` / `\r` chunk boundaries, `: comment` keep-alives, `event: <name>`, and
+/// multi-line `data: ...` payloads.
+pub(crate) struct SseFrameReader<S> {
+    stream: S,
+    buf: Vec<u8>,
+    eof: bool,
+    first_line: bool,
+    pending_event: Option<String>,
+    pending_data: Vec<String>,
+}
+
+impl<S> SseFrameReader<S> {
+    pub(crate) fn new(stream: S) -> Self {
+        Self {
+            stream,
+            buf: Vec::with_capacity(4096),
+            eof: false,
+            first_line: true,
+            pending_event: None,
+            pending_data: Vec::new(),
+        }
+    }
+
+    fn pop_line(&mut self) -> Option<Vec<u8>> {
+        for i in 0..self.buf.len() {
+            match self.buf[i] {
+                b'\n' => {
+                    let line_end = if i > 0 && self.buf[i - 1] == b'\r' {
+                        i - 1
+                    } else {
+                        i
+                    };
+                    let line = self.buf[..line_end].to_vec();
+                    self.buf.drain(..=i);
+                    return Some(line);
+                }
+                b'\r' => {
+                    if i + 1 < self.buf.len() {
+                        let drain_end = if self.buf[i + 1] == b'\n' { i + 1 } else { i };
+                        let line = self.buf[..i].to_vec();
+                        self.buf.drain(..=drain_end);
+                        return Some(line);
+                    } else if self.eof {
+                        let line = self.buf[..i].to_vec();
+                        self.buf.drain(..=i);
+                        return Some(line);
+                    } else {
+                        // Wait for next chunk in case `\n` immediately follows `\r`.
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.eof && !self.buf.is_empty() {
+            return Some(std::mem::take(&mut self.buf));
+        }
+        None
+    }
+
+    fn process_line(&mut self, raw_line: &[u8]) -> Option<SseEvent> {
+        let decoded = String::from_utf8_lossy(raw_line);
+        let line: &str = if self.first_line {
+            self.first_line = false;
+            decoded.strip_prefix('\u{feff}').unwrap_or(&decoded)
+        } else {
+            &decoded
+        };
+
+        if line.is_empty() {
+            if self.pending_data.is_empty() {
+                self.pending_event = None;
+                return None;
+            }
+            let data = self.pending_data.join("\n");
+            self.pending_data.clear();
+            let event = self.pending_event.take();
+            return Some(SseEvent { event, data });
+        }
+
+        if line.starts_with(':') {
+            return None;
+        }
+
+        let (field, val) = match line.split_once(':') {
+            Some((f, rest)) => (f, rest.strip_prefix(' ').unwrap_or(rest)),
+            None => (line, ""),
+        };
+
+        match field {
+            "event" => {
+                self.pending_event = Some(val.to_string());
+            }
+            "data" => {
+                self.pending_data.push(val.to_string());
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+impl SseFrameReader<futures_util::stream::BoxStream<'static, reqwest::Result<Bytes>>> {
+    pub(crate) fn from_response(resp: reqwest::Response) -> Self {
+        Self::new(resp.bytes_stream().boxed())
+    }
+}
+
+impl<S, E> SseFrameReader<S>
+where
+    S: Stream<Item = std::result::Result<Bytes, E>> + Unpin,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    pub(crate) async fn next_event(&mut self) -> Result<Option<SseEvent>> {
+        loop {
+            if let Some(line_bytes) = self.pop_line() {
+                if let Some(ev) = self.process_line(&line_bytes) {
+                    return Ok(Some(ev));
+                }
+                continue;
+            }
+            if self.eof {
+                if !self.pending_data.is_empty() {
+                    let data = self.pending_data.join("\n");
+                    self.pending_data.clear();
+                    let event = self.pending_event.take();
+                    return Ok(Some(SseEvent { event, data }));
+                }
+                return Ok(None);
+            }
+            match self.stream.next().await {
+                Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        self.buf.extend_from_slice(&chunk);
+                    }
+                }
+                Some(Err(err)) => {
+                    return Err(anyhow::Error::new(err).context("SSE byte stream read error"));
+                }
+                None => {
+                    self.eof = true;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn response_is_event_stream(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
+}
+
+pub(crate) fn emit_output_deltas(out: &ModelOutput, cb: &StreamDeltaCallback) {
+    for block in &out.blocks {
+        match block {
+            ContentBlock::Reasoning { text, .. } if !text.is_empty() => {
+                cb(DeltaKind::Reasoning, text);
+            }
+            ContentBlock::Text { text } if !text.is_empty() => {
+                cb(DeltaKind::Text, text);
+            }
+            ContentBlock::ToolUse { name, .. } => {
+                cb(DeltaKind::ToolCall, name);
+            }
+            _ => {}
+        }
+    }
+}
 
 /// Wraps a `ModelProvider` in a shared per-provider `tokio::sync::Semaphore` (`max_concurrency`)
 /// so local vLLM/Ollama/llama.cpp GPUs and rate-limited cloud APIs are never overloaded.
@@ -51,6 +234,19 @@ impl ModelProvider for SemaphoreProvider {
             .await
             .context("provider concurrency semaphore closed")?;
         self.inner.complete(payload).await
+    }
+
+    async fn complete_streaming(
+        &self,
+        payload: &ContextPayload,
+        on_delta: Option<StreamDeltaCallback>,
+    ) -> Result<ModelOutput> {
+        let _permit = self
+            .semaphore
+            .acquire()
+            .await
+            .context("provider concurrency semaphore closed")?;
+        self.inner.complete_streaming(payload, on_delta).await
     }
 }
 
@@ -576,6 +772,7 @@ mod tests {
                 control_unix_socket: "/tmp/opencode/hob/control.sock".into(),
                 control_tcp_bind: None,
                 control_bearer_token_env: None,
+                webhook_secret_env: None,
             },
             providers,
             models,
@@ -618,5 +815,473 @@ mod tests {
             observed_peak <= 2,
             "shared provider semaphore capped at 2, but peak concurrency reached {observed_peak}"
         );
+    }
+
+    #[tokio::test]
+    async fn sse_frame_reader_handles_utf8_and_crlf_chunk_splits_comments_and_multiline_data() {
+        let raw = concat!(
+            ": keep-alive comment\r\n",
+            "event: custom_ev\r\n",
+            "data: line1 🦀\r\n",
+            "data: line2 — ok\r\n",
+            "\r\n",
+            ": another comment\n",
+            "data: {\"delta\":\" \"}\n\n",
+            "data: [DONE]\r\n\r\n"
+        )
+        .as_bytes();
+
+        // Split deliberately inside 4-byte UTF-8 emoji `🦀` and right between `\r` and `\n`.
+        let mut chunks: Vec<std::result::Result<Bytes, std::io::Error>> = Vec::new();
+        let mut idx = 0;
+        for step in [3, 7, 19, 1, 1, 2, 11, 1, 5, 13, 1, 1, 100] {
+            if idx >= raw.len() {
+                break;
+            }
+            let end = (idx + step).min(raw.len());
+            chunks.push(Ok(Bytes::copy_from_slice(&raw[idx..end])));
+            idx = end;
+        }
+        if idx < raw.len() {
+            chunks.push(Ok(Bytes::copy_from_slice(&raw[idx..])));
+        }
+
+        let stream = futures_util::stream::iter(chunks);
+        let mut reader = SseFrameReader::new(stream);
+
+        let ev1 = reader.next_event().await.unwrap().unwrap();
+        assert_eq!(ev1.event.as_deref(), Some("custom_ev"));
+        assert_eq!(ev1.data, "line1 🦀\nline2 — ok");
+
+        let ev2 = reader.next_event().await.unwrap().unwrap();
+        assert_eq!(ev2.event, None);
+        assert_eq!(ev2.data, "{\"delta\":\" \"}");
+
+        let ev3 = reader.next_event().await.unwrap().unwrap();
+        assert_eq!(ev3.event, None);
+        assert_eq!(ev3.data, "[DONE]");
+
+        assert!(reader.next_event().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn openai_chat_streaming_emits_incremental_deltas_and_reassembles_fragmented_tool_calls()
+    {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(|req: &Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["stream"], json!(true));
+                assert_eq!(body["stream_options"], json!({"include_usage": true}));
+
+                let sse = concat!(
+                    ": router ping\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Checking \"}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"workspace...\"}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Running \"}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"tests now.\"}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_stream_1\",\"type\":\"function\",\"function\":{\"name\":\"shell.exec\",\"arguments\":\"{\\\"cmd\\\":\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"cargo \"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"test\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":640,\"prompt_tokens_details\":{\"cached_tokens\":512},\"completion_tokens\":48}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                ResponseTemplate::new(200)
+                    .set_body_raw(sse.as_bytes().to_vec(), "text/event-stream; charset=utf-8")
+            })
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiProvider::new_chat(
+            Client::new(),
+            format!("{}/v1", server.uri()),
+            Some("sk-test".into()),
+            "Qwen3-Coder",
+            32_768,
+            BTreeMap::new(),
+        );
+
+        let payload = ContextPayload {
+            system_instructions: "sys".into(),
+            repo_map: "src/lib.rs".into(),
+            active_goal_and_notes: "goal".into(),
+            tools: sample_tools_unsorted(),
+            turns: vec![CanonicalTurn::user_text("Run cargo test")],
+            max_output_tokens: 1024,
+            temperature: 0.0,
+            prompt_cache_key: None,
+        };
+
+        let deltas: Arc<std::sync::Mutex<Vec<(DeltaKind, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deltas_cb = deltas.clone();
+        let cb: crate::StreamDeltaCallback = Arc::new(move |kind, chunk| {
+            deltas_cb.lock().unwrap().push((kind, chunk.to_string()));
+        });
+
+        let out = provider
+            .complete_streaming(&payload, Some(cb))
+            .await
+            .unwrap();
+
+        let recorded = deltas.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (DeltaKind::Reasoning, "Checking ".into()),
+                (DeltaKind::Reasoning, "workspace...".into()),
+                (DeltaKind::Text, "Running ".into()),
+                (DeltaKind::Text, "tests now.".into()),
+                (DeltaKind::ToolCall, "shell.exec".into()),
+            ]
+        );
+
+        assert_eq!(out.stop_reason, StopReason::ToolUse);
+        assert_eq!(out.usage.prompt_tokens, 640);
+        assert_eq!(out.usage.cached_tokens, 512);
+        assert_eq!(out.usage.completion_tokens, 48);
+        assert_eq!(
+            out.blocks,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "Checking workspace...".into(),
+                    signature: None,
+                },
+                ContentBlock::Text {
+                    text: "Running tests now.".into(),
+                },
+                ContentBlock::ToolUse {
+                    id: "call_stream_1".into(),
+                    name: "shell.exec".into(),
+                    input: json!({"cmd": "cargo test"}),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_responses_streaming_handles_text_function_call_deltas_and_completed_usage() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/responses"))
+            .respond_with(|req: &Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["stream"], json!(true));
+
+                let sse = concat!(
+                    "event: response.reasoning_summary_text.delta\r\n",
+                    "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Plan: \"}\r\n\r\n",
+                    "event: response.reasoning_summary_text.delta\r\n",
+                    "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"inspect Cargo.toml\"}\r\n\r\n",
+                    "event: response.output_text.delta\r\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Reading \"}\r\n\r\n",
+                    "event: response.output_text.delta\r\n",
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Cargo.toml\"}\r\n\r\n",
+                    "event: response.output_item.added\r\n",
+                    "data: {\"type\":\"response.output_item.added\",\"output_index\":2,\"item\":{\"id\":\"fc_01\",\"type\":\"function_call\",\"call_id\":\"call_resp_stream_1\",\"name\":\"fs.read_range\",\"arguments\":\"\"}}\r\n\r\n",
+                    "event: response.function_call_arguments.delta\r\n",
+                    "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_01\",\"output_index\":2,\"delta\":\"{\\\"path\\\":\"}\r\n\r\n",
+                    "event: response.function_call_arguments.delta\r\n",
+                    "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_01\",\"output_index\":2,\"delta\":\"\\\"Cargo.toml\\\"}\"}\r\n\r\n",
+                    "event: response.completed\r\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_1\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Plan: inspect Cargo.toml\"}],\"encrypted_content\":\"enc_sig_99\"},{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Reading Cargo.toml\"}]},{\"type\":\"function_call\",\"id\":\"fc_01\",\"call_id\":\"call_resp_stream_1\",\"name\":\"fs.read_range\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}],\"usage\":{\"input_tokens\":900,\"input_tokens_details\":{\"cached_tokens\":768},\"output_tokens\":55}}}\r\n\r\n"
+                );
+                ResponseTemplate::new(200)
+                    .set_body_raw(sse.as_bytes().to_vec(), "text/event-stream")
+            })
+            .mount(&server)
+            .await;
+
+        let provider = OpenAiProvider::new_responses(
+            Client::new(),
+            format!("{}/v1", server.uri()),
+            Some("sk-oai-test".into()),
+            "gpt-5-codex",
+            200_000,
+            BTreeMap::new(),
+        );
+
+        let payload = ContextPayload {
+            system_instructions: "sys".into(),
+            repo_map: "Cargo.toml".into(),
+            active_goal_and_notes: "goal".into(),
+            tools: sample_tools_unsorted(),
+            turns: vec![CanonicalTurn::user_text("Read Cargo.toml")],
+            max_output_tokens: 1024,
+            temperature: 0.0,
+            prompt_cache_key: Some("hob:agent1:abc".into()),
+        };
+
+        let deltas: Arc<std::sync::Mutex<Vec<(DeltaKind, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deltas_cb = deltas.clone();
+        let cb: crate::StreamDeltaCallback = Arc::new(move |kind, chunk| {
+            deltas_cb.lock().unwrap().push((kind, chunk.to_string()));
+        });
+
+        let out = provider
+            .complete_streaming(&payload, Some(cb))
+            .await
+            .unwrap();
+
+        let recorded = deltas.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (DeltaKind::Reasoning, "Plan: ".into()),
+                (DeltaKind::Reasoning, "inspect Cargo.toml".into()),
+                (DeltaKind::Text, "Reading ".into()),
+                (DeltaKind::Text, "Cargo.toml".into()),
+                (DeltaKind::ToolCall, "fs.read_range".into()),
+            ]
+        );
+
+        assert_eq!(out.stop_reason, StopReason::ToolUse);
+        assert_eq!(out.usage.prompt_tokens, 900);
+        assert_eq!(out.usage.cached_tokens, 768);
+        assert_eq!(out.usage.completion_tokens, 55);
+        assert_eq!(
+            out.blocks,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "Plan: inspect Cargo.toml".into(),
+                    signature: Some("enc_sig_99".into()),
+                },
+                ContentBlock::Text {
+                    text: "Reading Cargo.toml".into(),
+                },
+                ContentBlock::ToolUse {
+                    id: "call_resp_stream_1".into(),
+                    name: "fs.read_range".into(),
+                    input: json!({"path": "Cargo.toml"}),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_streaming_handles_thinking_signature_text_tool_json_and_json_fallback() {
+        let server = MockServer::start().await;
+
+        // 1. Real `text/event-stream` SSE endpoint
+        Mock::given(method("POST"))
+            .and(path("/sse/v1/messages"))
+            .and(header("x-api-key", "sk-ant-stream"))
+            .respond_with(|req: &Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["stream"], json!(true));
+                // Verify all 3 cache breakpoints and consecutive user turn coalescing remain intact
+                let tools = body["tools"].as_array().unwrap();
+                assert!(tools[0].get("cache_control").is_none());
+                assert_eq!(tools[1]["cache_control"], json!({"type": "ephemeral"}));
+                let system = body["system"].as_array().unwrap();
+                assert_eq!(system[0]["cache_control"], json!({"type": "ephemeral"}));
+                assert_eq!(system[1]["cache_control"], json!({"type": "ephemeral"}));
+                let messages = body["messages"].as_array().unwrap();
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0]["content"].as_array().unwrap().len(), 2);
+
+                let sse = concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":40,\"cache_creation_input_tokens\":160,\"cache_read_input_tokens\":1800,\"output_tokens\":1}}}\n\n",
+                    "event: ping\n",
+                    "data: {\"type\":\"ping\"}\n\n",
+                    "event: content_block_start\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Analyzing \"}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"store.rs\"}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_part1_\"}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"part2\"}}\n\n",
+                    "event: content_block_stop\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: content_block_start\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me \"}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"open it.\"}}\n\n",
+                    "event: content_block_stop\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                    "event: content_block_start\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s1\",\"name\":\"fs.read_range\",\"input\":{}}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\": \"}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"src/store.rs\\\"}\"}}\n\n",
+                    "event: content_block_stop\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+                    "event: content_block_start\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_s2\",\"name\":\"shell.exec\",\"input\":{}}}\n\n",
+                    "event: content_block_stop\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":3}\n\n",
+                    "event: message_delta\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":77}}\n\n",
+                    "event: message_stop\n",
+                    "data: {\"type\":\"message_stop\"}\n\n"
+                );
+                ResponseTemplate::new(200)
+                    .set_body_raw(sse.as_bytes().to_vec(), "text/event-stream")
+            })
+            .mount(&server)
+            .await;
+
+        // 2. Non-streaming `application/json` mock stub even when `"stream": true` is sent
+        Mock::given(method("POST"))
+            .and(path("/json-fallback/v1/messages"))
+            .respond_with(|req: &Request| {
+                let body: Value = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body["stream"], json!(true));
+
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "id": "msg_fb",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "thinking",
+                            "thinking": "Fallback thinking",
+                            "signature": "sig_fb"
+                        },
+                        {
+                            "type": "text",
+                            "text": "Fallback answer"
+                        },
+                        {
+                            "type": "tool_use",
+                            "id": "toolu_fb",
+                            "name": "fs.read_range",
+                            "input": {"path": "README.md"}
+                        }
+                    ],
+                    "stop_reason": "tool_use",
+                    "usage": {
+                        "input_tokens": 10,
+                        "cache_creation_input_tokens": 20,
+                        "cache_read_input_tokens": 300,
+                        "output_tokens": 15
+                    }
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let payload = ContextPayload {
+            system_instructions: "Maintainer".into(),
+            repo_map: "src/store.rs".into(),
+            active_goal_and_notes: "Audit".into(),
+            tools: sample_tools_unsorted(),
+            turns: vec![
+                CanonicalTurn::user_text("Compaction summary"),
+                CanonicalTurn::user_text("Inspect store.rs"),
+            ],
+            max_output_tokens: 4096,
+            temperature: 0.0,
+            prompt_cache_key: None,
+        };
+
+        let sse_provider = SemaphoreProvider::new(
+            Arc::new(AnthropicProvider::new(
+                Client::new(),
+                format!("{}/sse/v1", server.uri()),
+                "sk-ant-stream",
+                "claude-sonnet-4-5",
+                200_000,
+                true,
+                BTreeMap::new(),
+            )),
+            Arc::new(Semaphore::new(1)),
+        );
+
+        let deltas: Arc<std::sync::Mutex<Vec<(DeltaKind, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deltas_cb = deltas.clone();
+        let cb: crate::StreamDeltaCallback = Arc::new(move |kind, chunk| {
+            deltas_cb.lock().unwrap().push((kind, chunk.to_string()));
+        });
+
+        let out = sse_provider
+            .complete_streaming(&payload, Some(cb))
+            .await
+            .unwrap();
+        assert_eq!(sse_provider.available_permits(), 1);
+
+        assert_eq!(
+            deltas.lock().unwrap().clone(),
+            vec![
+                (DeltaKind::Reasoning, "Analyzing ".into()),
+                (DeltaKind::Reasoning, "store.rs".into()),
+                (DeltaKind::Text, "Let me ".into()),
+                (DeltaKind::Text, "open it.".into()),
+                (DeltaKind::ToolCall, "fs.read_range".into()),
+                (DeltaKind::ToolCall, "shell.exec".into()),
+            ]
+        );
+
+        assert_eq!(out.stop_reason, StopReason::ToolUse);
+        assert_eq!(out.usage.prompt_tokens, 2000);
+        assert_eq!(out.usage.cached_tokens, 1800);
+        assert_eq!(out.usage.completion_tokens, 77);
+        assert_eq!(
+            out.blocks,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "Analyzing store.rs".into(),
+                    signature: Some("sig_part1_part2".into()),
+                },
+                ContentBlock::Text {
+                    text: "Let me open it.".into(),
+                },
+                ContentBlock::ToolUse {
+                    id: "toolu_s1".into(),
+                    name: "fs.read_range".into(),
+                    input: json!({"path": "src/store.rs"}),
+                },
+                ContentBlock::ToolUse {
+                    id: "toolu_s2".into(),
+                    name: "shell.exec".into(),
+                    input: json!({}),
+                },
+            ]
+        );
+
+        // Verify fallback when mock returns `application/json`
+        let fb_provider = AnthropicProvider::new(
+            Client::new(),
+            format!("{}/json-fallback/v1", server.uri()),
+            "sk-ant-stream",
+            "claude-sonnet-4-5",
+            200_000,
+            true,
+            BTreeMap::new(),
+        );
+        let fb_deltas: Arc<std::sync::Mutex<Vec<(DeltaKind, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fb_deltas_cb = fb_deltas.clone();
+        let fb_cb: crate::StreamDeltaCallback = Arc::new(move |kind, chunk| {
+            fb_deltas_cb.lock().unwrap().push((kind, chunk.to_string()));
+        });
+
+        let fb_out = fb_provider
+            .complete_streaming(&payload, Some(fb_cb))
+            .await
+            .unwrap();
+        assert_eq!(
+            fb_deltas.lock().unwrap().clone(),
+            vec![
+                (DeltaKind::Reasoning, "Fallback thinking".into()),
+                (DeltaKind::Text, "Fallback answer".into()),
+                (DeltaKind::ToolCall, "fs.read_range".into()),
+            ]
+        );
+        assert_eq!(fb_out.usage.prompt_tokens, 330);
+        assert_eq!(fb_out.usage.cached_tokens, 300);
+        assert_eq!(fb_out.usage.completion_tokens, 15);
     }
 }

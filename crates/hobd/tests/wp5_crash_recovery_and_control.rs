@@ -205,8 +205,10 @@ fn default_agent_config(lease_ms: i64, webhook_urls: Vec<String>) -> AgentConfig
             watch_branches: vec!["main".into()],
             repomap_token_budget: 2048,
             docs_globs: vec!["README.md".into()],
+            scm_kind: None,
             scm_token_env: None,
             scm_api_base_url: None,
+            webhook_secret_env: None,
         }],
         policy: PolicyConfig {
             autonomous: vec![
@@ -1415,6 +1417,7 @@ async fn unix_0600_socket_bearer_tcp_auth_run_cancellation_and_pairing_safe_comp
         control_unix_socket: sock_path.to_string_lossy().into_owned(),
         control_tcp_bind: Some("127.0.0.1:0".into()),
         control_bearer_token_env: Some(token_env.into()),
+        webhook_secret_env: None,
     };
 
     let store = StateStore::open(Path::new(&daemon_cfg.state_db))

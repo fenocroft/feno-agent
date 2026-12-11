@@ -1,9 +1,10 @@
+use crate::onboarding::{DoctorReport, InitReport};
 use hob_protocol::{
-    ApprovalDecisionResponse, ApprovalItem, CancelRunResponse, ContentBlock, HealthResponse,
-    ListApprovalsResponse, ListRunsResponse, PostEventResponse, Role, RunDetailResponse,
-    RunStreamEvent, RunSummary, SteerResponse,
+    ApprovalDecisionResponse, ApprovalItem, CancelRunResponse, ContentBlock, DeltaKind,
+    HealthResponse, ListApprovalsResponse, ListRunsResponse, PostEventResponse, Role,
+    RunDetailResponse, RunStepDto, RunStreamEvent, RunSummary, SteerResponse,
 };
-use std::fmt::Write as _;
+use std::{collections::HashMap, fmt::Write as _};
 
 const MAX_PREVIEW_LINES: usize = 30;
 const MAX_PREVIEW_CHARS: usize = 1600;
@@ -183,6 +184,185 @@ pub fn format_approval_decision(resp: &ApprovalDecisionResponse) -> String {
     )
 }
 
+pub fn format_init_report(report: &InitReport) -> String {
+    let mut out = String::new();
+    for path in &report.created {
+        let _ = writeln!(out, "[CREATED] {path}");
+    }
+    for path in &report.skipped {
+        let _ = writeln!(
+            out,
+            "[SKIPPED] {path} (already exists; pass --force to overwrite)"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "summary:  created={} skipped={}",
+        report.created.len(),
+        report.skipped.len()
+    );
+    out
+}
+
+pub fn format_doctor_report(report: &DoctorReport) -> String {
+    let mut out = String::new();
+    let mut ok_count = 0usize;
+    let mut warn_count = 0usize;
+    let mut fail_count = 0usize;
+
+    for check in &report.checks {
+        let badge = match check.status.as_str() {
+            "ok" => {
+                ok_count += 1;
+                "[OK]  "
+            }
+            "warn" => {
+                warn_count += 1;
+                "[WARN]"
+            }
+            _ => {
+                fail_count += 1;
+                "[FAIL]"
+            }
+        };
+        let _ = writeln!(out, "{badge} {:<13} {}", check.name, check.detail);
+    }
+
+    let overall = if report.ok { "PASS" } else { "FAIL" };
+    let _ = writeln!(
+        out,
+        "result: {overall} (ok={ok_count}, warn={warn_count}, fail={fail_count})"
+    );
+    out
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct StreamedDeltaFlags {
+    reasoning: bool,
+    text: bool,
+}
+
+/// Stateful human-mode formatter for `hob logs [-f]` that smoothly renders incremental
+/// `RunStreamEvent::ModelDelta` chunks and avoids re-dumping already-streamed reasoning/text
+/// walls once the corresponding `RunStreamEvent::StepCommitted` frame arrives.
+#[derive(Debug, Default)]
+pub struct LogStreamFormatter {
+    active_delta: Option<(i64, DeltaKind)>,
+    at_line_start: bool,
+    streamed_steps: HashMap<i64, StreamedDeltaFlags>,
+}
+
+impl LogStreamFormatter {
+    pub fn new() -> Self {
+        Self {
+            active_delta: None,
+            at_line_start: true,
+            streamed_steps: HashMap::new(),
+        }
+    }
+
+    pub fn format_event(&mut self, event: &RunStreamEvent) -> String {
+        if let RunStreamEvent::ModelDelta {
+            step_seq,
+            kind,
+            delta,
+            ..
+        } = event
+        {
+            if delta.is_empty() {
+                return String::new();
+            }
+
+            let entry = self.streamed_steps.entry(*step_seq).or_default();
+            match kind {
+                DeltaKind::Reasoning => entry.reasoning = true,
+                DeltaKind::Text => entry.text = true,
+                DeltaKind::ToolCall => {}
+            }
+
+            let mut out = String::new();
+            match self.active_delta {
+                Some((prev_seq, prev_kind)) if prev_seq == *step_seq && prev_kind == *kind => {
+                    if *kind == DeltaKind::ToolCall {
+                        let _ = write!(out, ", {}", delta.trim());
+                    } else {
+                        out.push_str(delta);
+                    }
+                }
+                _ => {
+                    if !self.at_line_start {
+                        out.push('\n');
+                    }
+                    let header = match kind {
+                        DeltaKind::Reasoning => "  [streaming reasoning] ",
+                        DeltaKind::Text => "  [streaming] ",
+                        DeltaKind::ToolCall => "  [streaming tool_call] ",
+                    };
+                    out.push_str(header);
+                    if *kind == DeltaKind::ToolCall {
+                        out.push_str(delta.trim());
+                    } else {
+                        out.push_str(delta);
+                    }
+                    self.active_delta = Some((*step_seq, *kind));
+                }
+            }
+
+            self.at_line_start = out.ends_with('\n');
+            return out;
+        }
+
+        let mut out = String::new();
+        if self.active_delta.take().is_some() && !self.at_line_start {
+            out.push('\n');
+            self.at_line_start = true;
+        }
+
+        match event {
+            RunStreamEvent::StepCommitted {
+                step,
+                prompt_tokens,
+                cached_tokens,
+                completion_tokens,
+            } => {
+                if let Some(flags) = self.streamed_steps.remove(&step.seq) {
+                    out.push_str(&format_step_committed_inner(
+                        step,
+                        *prompt_tokens,
+                        *cached_tokens,
+                        *completion_tokens,
+                        Some(flags),
+                    ));
+                } else {
+                    out.push_str(&format_step_committed_inner(
+                        step,
+                        *prompt_tokens,
+                        *cached_tokens,
+                        *completion_tokens,
+                        None,
+                    ));
+                }
+            }
+            _ => {
+                out.push_str(&format_stream_event(event));
+            }
+        }
+
+        self.at_line_start = out.is_empty() || out.ends_with('\n');
+        out
+    }
+
+    /// Ensures a trailing newline is emitted if the stream closes mid-delta.
+    pub fn finish(&mut self) -> &'static str {
+        if self.active_delta.take().is_some() && !self.at_line_start {
+            self.at_line_start = true;
+            "\n"
+        } else {
+            ""
+        }
+    }
+}
+
 pub fn format_approval_banner(item: &ApprovalItem) -> String {
     let mut out = String::new();
     let args_json = serde_json::to_string(&item.tool_args).unwrap_or_else(|_| "{}".to_string());
@@ -217,6 +397,98 @@ pub fn format_approval_banner(item: &ApprovalItem) -> String {
     out
 }
 
+fn format_step_committed_inner(
+    step: &RunStepDto,
+    prompt_tokens: i64,
+    cached_tokens: i64,
+    completion_tokens: i64,
+    already_streamed: Option<StreamedDeltaFlags>,
+) -> String {
+    let mut out = String::new();
+    let role_label = match step.turn.role {
+        Role::User => "user",
+        Role::Assistant => "assistant",
+    };
+
+    let mut meta = Vec::new();
+    if already_streamed.is_some() {
+        meta.push("committed".to_string());
+    }
+    if let Some(model) = step.model_id.as_deref() {
+        meta.push(format!("model={model}"));
+    }
+    if let Some(ms) = step.duration_ms {
+        meta.push(format!("{ms}ms"));
+    }
+    if prompt_tokens > 0 || completion_tokens > 0 || cached_tokens > 0 {
+        let pct = kv_cache_hit_pct(prompt_tokens, cached_tokens);
+        meta.push(format!(
+            "tokens=in:{prompt_tokens}/cached:{cached_tokens}({pct:.1}% kv-cache)/out:{completion_tokens}"
+        ));
+    }
+
+    if meta.is_empty() {
+        let _ = writeln!(out, "[step #{}] {} ({})", step.seq, step.kind, role_label);
+    } else {
+        let _ = writeln!(
+            out,
+            "[step #{}] {} ({}) [{}]",
+            step.seq,
+            step.kind,
+            role_label,
+            meta.join(", ")
+        );
+    }
+
+    let skip_reasoning = already_streamed.is_some_and(|f| f.reasoning);
+    let skip_text = already_streamed.is_some_and(|f| f.text);
+
+    for block in &step.turn.blocks {
+        match block {
+            ContentBlock::Reasoning { text, .. } => {
+                if !skip_reasoning {
+                    let _ = writeln!(out, "  [reasoning]");
+                    let _ = write!(out, "{}", indent_block(&truncate_multiline(text), "    "));
+                }
+            }
+            ContentBlock::Text { text } => {
+                if text.starts_with("[USER STEERING]:") {
+                    let _ = writeln!(out, "  [steering] {}", text.trim());
+                } else if !skip_text {
+                    let _ = write!(out, "{}", indent_block(text, "  "));
+                }
+            }
+            ContentBlock::ToolUse { id, name, input } => {
+                let args = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string());
+                let _ = writeln!(
+                    out,
+                    "  [tool_call] {} (id={}) args={}",
+                    name,
+                    id,
+                    truncate_single_line(&args, 300)
+                );
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                let status = if *is_error { "ERROR" } else { "ok" };
+                let _ = writeln!(out, "  [tool_result] id={tool_use_id} status={status}");
+                if !content.trim().is_empty() {
+                    let _ = write!(
+                        out,
+                        "{}",
+                        indent_block(&truncate_multiline(content), "    ")
+                    );
+                }
+            }
+        }
+    }
+
+    out
+}
+
 pub fn format_stream_event(event: &RunStreamEvent) -> String {
     match event {
         RunStreamEvent::StepCommitted {
@@ -224,87 +496,14 @@ pub fn format_stream_event(event: &RunStreamEvent) -> String {
             prompt_tokens,
             cached_tokens,
             completion_tokens,
-        } => {
-            let mut out = String::new();
-            let role_label = match step.turn.role {
-                Role::User => "user",
-                Role::Assistant => "assistant",
-            };
-
-            let mut meta = Vec::new();
-            if let Some(model) = step.model_id.as_deref() {
-                meta.push(format!("model={model}"));
-            }
-            if let Some(ms) = step.duration_ms {
-                meta.push(format!("{ms}ms"));
-            }
-            if *prompt_tokens > 0 || *completion_tokens > 0 || *cached_tokens > 0 {
-                let pct = kv_cache_hit_pct(*prompt_tokens, *cached_tokens);
-                meta.push(format!(
-                    "tokens=in:{prompt_tokens}/cached:{cached_tokens}({pct:.1}% kv-cache)/out:{completion_tokens}"
-                ));
-            }
-
-            if meta.is_empty() {
-                let _ = writeln!(out, "[step #{}] {} ({})", step.seq, step.kind, role_label);
-            } else {
-                let _ = writeln!(
-                    out,
-                    "[step #{}] {} ({}) [{}]",
-                    step.seq,
-                    step.kind,
-                    role_label,
-                    meta.join(", ")
-                );
-            }
-
-            for block in &step.turn.blocks {
-                match block {
-                    ContentBlock::Reasoning { text, .. } => {
-                        let _ = writeln!(out, "  [reasoning]");
-                        let _ = write!(out, "{}", indent_block(&truncate_multiline(text), "    "));
-                    }
-                    ContentBlock::Text { text } => {
-                        if text.starts_with("[USER STEERING]:") {
-                            let _ = writeln!(out, "  [steering] {}", text.trim());
-                        } else {
-                            let _ = write!(out, "{}", indent_block(text, "  "));
-                        }
-                    }
-                    ContentBlock::ToolUse { id, name, input } => {
-                        let args =
-                            serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string());
-                        let _ = writeln!(
-                            out,
-                            "  [tool_call] {} (id={}) args={}",
-                            name,
-                            id,
-                            truncate_single_line(&args, 300)
-                        );
-                    }
-                    ContentBlock::ToolResult {
-                        tool_use_id,
-                        content,
-                        is_error,
-                    } => {
-                        let status = if *is_error { "ERROR" } else { "ok" };
-                        let _ = writeln!(
-                            out,
-                            "  [tool_result] id={tool_use_id} status={status}"
-                        );
-                        if !content.trim().is_empty() {
-                            let _ = write!(
-                                out,
-                                "{}",
-                                indent_block(&truncate_multiline(content), "    ")
-                            );
-                        }
-                    }
-                }
-            }
-
-            out
-        }
+        } => format_step_committed_inner(
+            step,
+            *prompt_tokens,
+            *cached_tokens,
+            *completion_tokens,
+            None,
+        ),
+        RunStreamEvent::ModelDelta { delta, .. } => delta.clone(),
         RunStreamEvent::ApprovalRequested { approval } => format_approval_banner(approval),
         RunStreamEvent::SteeringQueued {
             steering_id,
@@ -451,5 +650,86 @@ mod tests {
         assert!(banner.contains("hob approve 01JAPP123"));
         assert!(banner.contains("hob deny 01JAPP123 --note \"<reason>\""));
         assert!(banner.contains("+fn fixed() {}"));
+    }
+
+    #[test]
+    fn log_stream_formatter_streams_deltas_and_commits_without_duplicating_text() {
+        let mut fmt = LogStreamFormatter::new();
+        let mut buf = String::new();
+
+        for ev in [
+            RunStreamEvent::ModelDelta {
+                run_id: "run_1".into(),
+                step_seq: 1,
+                kind: DeltaKind::Reasoning,
+                delta: "Analyzing ".into(),
+            },
+            RunStreamEvent::ModelDelta {
+                run_id: "run_1".into(),
+                step_seq: 1,
+                kind: DeltaKind::Reasoning,
+                delta: "patch.".into(),
+            },
+            RunStreamEvent::ModelDelta {
+                run_id: "run_1".into(),
+                step_seq: 1,
+                kind: DeltaKind::Text,
+                delta: "Hello ".into(),
+            },
+            RunStreamEvent::ModelDelta {
+                run_id: "run_1".into(),
+                step_seq: 1,
+                kind: DeltaKind::Text,
+                delta: "world!".into(),
+            },
+            RunStreamEvent::ModelDelta {
+                run_id: "run_1".into(),
+                step_seq: 1,
+                kind: DeltaKind::ToolCall,
+                delta: "fs.read_file".into(),
+            },
+            RunStreamEvent::StepCommitted {
+                step: RunStepDto {
+                    run_id: "run_1".into(),
+                    seq: 1,
+                    kind: "ASSISTANT".into(),
+                    model_id: Some("sonnet".into()),
+                    turn: CanonicalTurn {
+                        role: Role::Assistant,
+                        blocks: vec![
+                            ContentBlock::Reasoning {
+                                text: "Analyzing patch.".into(),
+                                signature: None,
+                            },
+                            ContentBlock::Text {
+                                text: "Hello world!".into(),
+                            },
+                            ContentBlock::ToolUse {
+                                id: "c1".into(),
+                                name: "fs.read_file".into(),
+                                input: json!({"path": "README.md"}),
+                            },
+                        ],
+                    },
+                    duration_ms: Some(180),
+                    created_at: 10,
+                },
+                prompt_tokens: 1000,
+                cached_tokens: 800,
+                completion_tokens: 45,
+            },
+        ] {
+            buf.push_str(&fmt.format_event(&ev));
+        }
+        buf.push_str(fmt.finish());
+
+        assert!(buf.contains("  [streaming reasoning] Analyzing patch.\n"));
+        assert!(buf.contains("  [streaming] Hello world!\n"));
+        assert!(buf.contains("  [streaming tool_call] fs.read_file\n"));
+        assert!(buf.contains("[step #1] ASSISTANT (assistant) [committed, model=sonnet"));
+        assert!(buf.contains("  [tool_call] fs.read_file (id=c1) args={\"path\":\"README.md\"}"));
+        // Ensure neither the reasoning nor the text body was dumped a second time on StepCommitted.
+        assert_eq!(buf.matches("Analyzing patch.").count(), 1);
+        assert_eq!(buf.matches("Hello world!").count(), 1);
     }
 }

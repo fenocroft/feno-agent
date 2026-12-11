@@ -551,8 +551,10 @@ mod tests {
             watch_branches: vec!["main".into()],
             repomap_token_budget: 1024,
             docs_globs: vec![],
+            scm_kind: None,
             scm_token_env: None,
             scm_api_base_url: None,
+            webhook_secret_env: None,
         };
         let agent = AgentConfig {
             id: "agent-s".into(),

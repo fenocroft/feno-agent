@@ -8,7 +8,7 @@ use hobd::{
     hearth::PodmanHearthManager,
     ingress::{IngressEngine, schedulers::spawn_ingress_schedulers},
     orchestrator::{Orchestrator, load_system_instructions},
-    policy::{GitHubScmProvider, HostAndHearthToolRouter, host_tool_specs},
+    policy::{HostAndHearthToolRouter, MultiForgeScmProvider, host_tool_specs},
     providers::{build_provider_registry, compute_static_prefix_sha},
     store::StateStore,
 };
@@ -76,7 +76,7 @@ async fn main() -> Result<()> {
         Arc::new(ZeroVectorContextEngine::from_config(store.clone(), &cfg));
     let podman_hearth = Arc::new(PodmanHearthManager::from_config(&cfg)?);
     let hearth: Arc<dyn HearthManager> = podman_hearth.clone();
-    let scm: Arc<dyn ScmProvider> = Arc::new(GitHubScmProvider::new(http_client.clone()));
+    let scm: Arc<dyn ScmProvider> = Arc::new(MultiForgeScmProvider::new(http_client.clone()));
     let tool_router: Arc<dyn ToolRouter> = Arc::new(HostAndHearthToolRouter::from_config(
         store.clone(),
         Arc::clone(&context),

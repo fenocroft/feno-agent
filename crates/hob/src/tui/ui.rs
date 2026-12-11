@@ -1,6 +1,6 @@
 use crate::{
     format::{format_duration_ms, kv_cache_hit_pct},
-    tui::state::{FocusPane, ModalState, RunFilter, TextInput, ToastLevel, TuiApp},
+    tui::state::{FocusPane, InFlightTurn, ModalState, RunFilter, TextInput, ToastLevel, TuiApp},
 };
 use hob_protocol::{ApprovalItem, ContentBlock, Role, RunMode, RunStreamEvent, RunSummary};
 use ratatui::{
@@ -684,7 +684,11 @@ fn render_stream_events(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
     }
 
     let wrap_width = (inner.width as usize).saturating_sub(1).max(10);
-    let lines = build_stream_lines(&app.stream_events, wrap_width);
+    let in_flight = app
+        .in_flight_turn
+        .as_ref()
+        .filter(|t| app.selected_run_id.as_deref() == Some(t.run_id.as_str()));
+    let lines = build_stream_lines(&app.stream_events, in_flight, wrap_width);
 
     if lines.is_empty() {
         app.sync_viewport_metrics(0, inner.height as usize);
@@ -712,7 +716,11 @@ fn render_stream_events(frame: &mut Frame, area: Rect, app: &mut TuiApp) {
     }
 }
 
-fn build_stream_lines(events: &[RunStreamEvent], width: usize) -> Vec<Line<'static>> {
+fn build_stream_lines(
+    events: &[RunStreamEvent],
+    in_flight: Option<&InFlightTurn>,
+    width: usize,
+) -> Vec<Line<'static>> {
     let mut out = Vec::new();
 
     for ev in events {
@@ -861,6 +869,7 @@ fn build_stream_lines(events: &[RunStreamEvent], width: usize) -> Vec<Line<'stat
                     width,
                 );
             }
+            RunStreamEvent::ModelDelta { .. } => {}
             RunStreamEvent::ApprovalRequested { approval } => {
                 let text = format!(
                     "{} — {} ({})",
@@ -890,6 +899,79 @@ fn build_stream_lines(events: &[RunStreamEvent], width: usize) -> Vec<Line<'stat
                 ]));
             }
         }
+    }
+
+    if let Some(turn) = in_flight {
+        out.push(Line::from(vec![
+            Span::styled(
+                format!("┌─ [step #{}] ", turn.step_seq),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "STREAMING... ▍",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+
+        if !turn.reasoning.is_empty() {
+            let reason_style = Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::ITALIC);
+            push_wrapped_prefixed(
+                &mut out,
+                "│ [reasoning] ",
+                "│   ",
+                &turn.reasoning,
+                reason_style,
+                width,
+            );
+        }
+
+        if !turn.text.is_empty() {
+            let live_text = format!("{}▍", turn.text);
+            push_wrapped_prefixed(
+                &mut out,
+                "│ ",
+                "│ ",
+                &live_text,
+                Style::default().fg(Color::Cyan),
+                width,
+            );
+        }
+
+        if !turn.tool_calls.is_empty() {
+            let mut spans = vec![
+                Span::styled("│ ", Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    "[tool_call] ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            for (idx, tool_name) in turn.tool_calls.iter().enumerate() {
+                if idx > 0 {
+                    spans.push(Span::raw(" "));
+                }
+                spans.push(Span::styled(
+                    format!(" {tool_name} "),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            out.push(Line::from(spans));
+        }
+
+        out.push(Line::from(Span::styled(
+            "└────────────────────────────",
+            Style::default().fg(Color::Cyan),
+        )));
     }
 
     out

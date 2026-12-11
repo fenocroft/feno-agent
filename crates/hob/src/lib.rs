@@ -2,6 +2,7 @@ pub mod cli;
 pub mod client;
 pub mod format;
 pub mod sse;
+pub mod tui;
 
 pub use cli::{Cli, Commands, execute_cli, execute_with_client};
 pub use client::{

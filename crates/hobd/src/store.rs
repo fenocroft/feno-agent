@@ -655,6 +655,13 @@ impl StateStore {
         Ok(count.max(0) as usize)
     }
 
+    pub async fn list_agent_ids(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT id FROM agents ORDER BY id ASC")
+            .fetch_all(&self.reader)
+            .await?;
+        Ok(rows.into_iter().map(|r| sqlx::Row::get(&r, "id")).collect())
+    }
+
     pub async fn renew_lease(&self, run_id: &str, lease_ms: i64) -> Result<()> {
         let now = Self::now_ms();
         sqlx::query("UPDATE runs SET lease_expires_at = ?1, updated_at = ?2 WHERE id = ?3")

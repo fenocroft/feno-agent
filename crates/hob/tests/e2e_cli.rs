@@ -136,6 +136,7 @@ async fn handle_health(State(daemon): State<SharedDaemon>) -> Json<HealthRespons
         active_primary_hearths: 1,
         active_ephemeral_hearths: 0,
         running_runs,
+        agents: vec!["core-maintainer".into()],
     })
 }
 

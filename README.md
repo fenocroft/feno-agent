@@ -148,7 +148,34 @@ hob deny <APPROVAL_ID> --note "Target branch feat/docs-troubleshooting instead"
 
 # Cooperatively cancel an active run (kills in-flight guest process groups via MCP cancellation)
 hob cancel <RUN_ID>
+
+# Launch the interactive full-screen terminal dashboard
+hob tui
+hob tui --refresh-ms 1000 --agent core-maintainer
 ```
+
+### `hob tui` Interactive Dashboard
+
+`hob tui` opens a live full-screen terminal interface over the Unix control socket (`control.sock`) or remote Bearer-authenticated TCP (`--url` + `--token`):
+* **Top Health & KV-Cache Bar:** Live online/offline badge, SQLite WAL status, active primary/ephemeral hearths, aggregate KV-cache hit rate, and filter tabs.
+* **Runs & Approvals Queue (Left Pane):** Color-coded state badges (`RUNNING`, `!APPROVAL`, `QUEUED`, `SLEEPING`, `COMPLETED`, `FAILED`, `CANCELLED`), mode (`RW`/`RO`), step counts, KV-cache %, and a highlighted pending approvals queue.
+* **Live SSE Inspector & Diff Card (Right Pane):** Real-time `RunStreamEvent` step replay & tailing (reasoning, tool calls/results, live steering notices) plus syntax-highlighted unified `diff_preview` approval cards.
+
+| Key | Action |
+| :--- | :--- |
+| `Tab` / `Shift+Tab` / `h` / `l` | Switch focus between Runs list (left) and Stream Inspector (right) |
+| `1` / `2` / `3` / `4` | Filter runs: `All` / `Active` / `Waiting Approval` / `Done` |
+| `A` | Cycle discovered agent filter (`All Agents` / per-agent) |
+| `j` / `k` / `↑` / `↓` | Move selected run (re-attaching live SSE) or scroll stream viewport |
+| `PgUp` / `PgDn` / `g` / `G` | Page scroll or jump to top (`g`, pauses follow) / bottom (`G`, resumes follow) |
+| `f` | Toggle live stream tailing (`[FOLLOW]` vs `[PAUSED]`) |
+| `t` | Open **Trigger Run** modal (`↑`/`↓` agent, `Tab`/`Ctrl+t` `readonly` ⇄ `mutating`) |
+| `s` | Open **Steer Run** modal to queue mid-run instructions |
+| `a` / `d` | Open **Approve** (optional note) or **Deny** (required reason note) modal |
+| `c` | Open **Cancel Run** confirmation modal for an active run |
+| `r` | Force immediate daemon poll / reconnect |
+| `?` | Toggle keyboard shortcuts help overlay |
+| `q` / `Ctrl+c` | Quit `hob tui` |
 
 ---
 

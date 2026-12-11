@@ -324,6 +324,7 @@ async fn handle_health(
     let wal_ok = state.store.wal_health_check().await.unwrap_or(false);
     let (active_primary_hearths, active_ephemeral_hearths) = state.hearth.active_counts();
     let running_runs = state.store.count_running_runs().await.unwrap_or(0);
+    let agents = state.store.list_agent_ids().await.unwrap_or_default();
 
     Ok(Json(HealthResponse {
         status: if wal_ok {
@@ -336,6 +337,7 @@ async fn handle_health(
         active_primary_hearths,
         active_ephemeral_hearths,
         running_runs,
+        agents,
     }))
 }
 

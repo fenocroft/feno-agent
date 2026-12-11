@@ -20,7 +20,7 @@ Before implementing or modifying any subsystem, read:
 - **`crates/hob-protocol`** — Pure-data shared crate (canonical turns/blocks, `BTreeMap` JSON schema canonicalization, `hobd.toml` config structs & validation, stateless MCP `2026-07-28` JSON-RPC 2.0 types, control-plane REST/SSE DTOs). **Zero async runtime or DB dependencies.**
 - **`crates/hob-hearth`** — Unprivileged stateless MCP guest server baked into `Containerfile.hearth` (`localhost/hob-hearth:latest`). Exposes `fs.*`, `search.*`, and `shell.*` tools with `/tmp/artifacts/{call_id}.log` spillover truncation and process-group cancellation.
 - **`crates/hobd`** — Privileged host daemon: SQLite WAL `StateStore`, BYOM HTTP `ModelProvider`s (`SemaphoreProvider`), Git mirror + Tree-sitter + FTS5 context engine, `PodmanHearthManager` (`crun` containers + `krun` KVM MicroVMs) & DNS-safe `CONNECT` allowlist proxy, house-rule `PolicyEvaluator`, crash-only `Orchestrator`, and `axum` Unix/TCP HTTP + SSE control plane.
-- **`crates/hob`** — Thin CLI client (`status`, `trigger`, `runs`, `logs -f`, `steer`, `approvals`, `approve`, `deny`) talking exclusively to `control.sock` or Bearer-authenticated TCP.
+- **`crates/hob`** — Thin CLI & `ratatui` TUI client (`tui`, `status`, `trigger`, `runs`, `logs -f`, `steer`, `approvals`, `approve`, `deny`, `cancel`) talking exclusively to `control.sock` or Bearer-authenticated TCP.
 
 ---
 

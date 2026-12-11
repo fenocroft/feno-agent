@@ -146,6 +146,17 @@ pub enum Commands {
         #[arg(long)]
         note: String,
     },
+
+    /// Launch interactive terminal dashboard for runs, live SSE streams, steering, and approvals.
+    Tui {
+        /// Daemon poll interval in milliseconds for health, runs, and pending approvals.
+        #[arg(long, default_value_t = 1500)]
+        refresh_ms: u64,
+
+        /// Optional initial agent ID filter.
+        #[arg(long)]
+        agent: Option<String>,
+    },
 }
 
 pub fn is_terminal_run_state(state: &str) -> bool {
@@ -268,6 +279,9 @@ where
             };
             let resp = client.decide_approval(approval_id, &req).await?;
             write_output(out, json_mode, &resp, format_approval_decision)?;
+        }
+        Commands::Tui { refresh_ms, agent } => {
+            crate::tui::run_tui(client, *refresh_ms, agent.clone()).await?;
         }
     }
 

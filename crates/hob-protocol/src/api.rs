@@ -10,6 +10,8 @@ pub struct HealthResponse {
     pub active_primary_hearths: usize,
     pub active_ephemeral_hearths: usize,
     pub running_runs: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,32 +1,32 @@
-# Work Package 7 (`WP-7`): Host-Side MCP Plugin Subsystem (`hobd` External Integrations)
+# Work Package 7 (`WP-7`): Host-Side MCP Plugin Subsystem (`fenod` External Integrations)
 
 ## 1. Objective & Architectural Context
 
-Extend `hobd` so users can attach arbitrary external **Model Context Protocol (MCP)** servers (Jira, Linear, GitHub, GitLab, Forgejo, Plane, Notion, Sentry, etc.) directly in `hobd.toml` without baking bespoke REST/GraphQL clients into `hobd` or exposing API tokens inside `hob-hearth` sandboxes.
+Extend `fenod` so users can attach arbitrary external **Model Context Protocol (MCP)** servers (Jira, Linear, GitHub, GitLab, Forgejo, Plane, Notion, Sentry, etc.) directly in `fenod.toml` without baking bespoke REST/GraphQL clients into `fenod` or exposing API tokens inside `feno-croft` sandboxes.
 
 ### Hard Invariants (MUST NOT Be Violated)
-1. **Host-Only Execution & Credential Isolation:** Host MCP plugins execute *exclusively* as child processes of `hobd` (stdio transport) or remote HTTP/SSE endpoints called by `hobd`. `hob-hearth` containers/microVMs NEVER receive plugin environment variables, tokens, or direct network routes to plugin processes.
-2. **Deterministic Tool Prefixing & KV-Cache Stability:** Tools discovered from plugin `<id>` MUST be namespaced as `mcp.<id>.<tool_name>`. Tool lists MUST be sorted lexicographically by full namespaced name and have their `inputSchema` keys recursively sorted via `hob_protocol::canonical::canonicalize_json` before prompt assembly so OpenAI/vLLM prefix caches and Anthropic `cache_control` breakpoints never invalidate across turns.
-3. **Mandatory Policy Interception:** Every `mcp.<id>.*` call passes through `hobd`'s `PolicyEvaluator` (`Autonomous`, `RequireApproval`, `Deny`) prior to dispatch—identical to built-in host tools.
-4. **Read-Only Run Filtering (`readonly` vs `mutating`):** For `runs.mode == "readonly"` (ephemeral worker runs), `hobd` MUST omit mutating plugin tools from the LLM tool schema *and* reject execution if invoked, using explicit config allowlists (`readonly_tools`) paired with MCP `ToolAnnotations` (`readOnlyHint == true` only when `trust_readonly_annotations = true`).
-5. **Dual MCP Wire Compatibility:** Unlike `hob-hearth` (which uses our internal stateless `2026-07-28` NDJSON framing), third-party community MCP servers overwhelmingly speak stateful **`2024-11-05` / `2025-03-26`** MCP (`initialize` -> `notifications/initialized` handshake) over stdio or Streamable HTTP, alongside newer **`2026-07-28`** servers. The host plugin client MUST support the standard `initialize` handshake automatically.
+1. **Host-Only Execution & Credential Isolation:** Host MCP plugins execute *exclusively* as child processes of `fenod` (stdio transport) or remote HTTP/SSE endpoints called by `fenod`. `feno-croft` containers/microVMs NEVER receive plugin environment variables, tokens, or direct network routes to plugin processes.
+2. **Deterministic Tool Prefixing & KV-Cache Stability:** Tools discovered from plugin `<id>` MUST be namespaced as `mcp.<id>.<tool_name>`. Tool lists MUST be sorted lexicographically by full namespaced name and have their `inputSchema` keys recursively sorted via `feno_protocol::canonical::canonicalize_json` before prompt assembly so OpenAI/vLLM prefix caches and Anthropic `cache_control` breakpoints never invalidate across turns.
+3. **Mandatory Policy Interception:** Every `mcp.<id>.*` call passes through `fenod`'s `PolicyEvaluator` (`Autonomous`, `RequireApproval`, `Deny`) prior to dispatch—identical to built-in host tools.
+4. **Read-Only Run Filtering (`readonly` vs `mutating`):** For `runs.mode == "readonly"` (ephemeral worker runs), `fenod` MUST omit mutating plugin tools from the LLM tool schema *and* reject execution if invoked, using explicit config allowlists (`readonly_tools`) paired with MCP `ToolAnnotations` (`readOnlyHint == true` only when `trust_readonly_annotations = true`).
+5. **Dual MCP Wire Compatibility:** Unlike `feno-croft` (which uses our internal stateless `2026-07-28` NDJSON framing), third-party community MCP servers overwhelmingly speak stateful **`2024-11-05` / `2025-03-26`** MCP (`initialize` -> `notifications/initialized` handshake) over stdio or Streamable HTTP, alongside newer **`2026-07-28`** servers. The host plugin client MUST support the standard `initialize` handshake automatically.
 
 ---
 
 ## 2. File Ownership Boundaries
 
-* **Depends On:** `WP-1` (`crates/hob-protocol`), integrates cleanly alongside `WP-5` (`policy.rs` / `orchestrator.rs`).
+* **Depends On:** `WP-1` (`crates/feno-protocol`), integrates cleanly alongside `WP-5` (`policy.rs` / `orchestrator.rs`).
 * **Files Created / Modified:**
-  * `crates/hob-protocol/src/config.rs` — Add `McpPluginConfig`, `McpTransportKind`, and `AgentMcpAttachment`.
-  * `crates/hobd/src/mcp_host/mod.rs` — `McpPluginManager` registry, tool schema caching (`ttl`), namespace routing, and `RunMode` filtering.
-  * `crates/hobd/src/mcp_host/stdio.rs` — Managed child-process stdio transport (clean env scrub, stderr tracing capture, crash backoff restart, `initialize` handshake).
-  * `crates/hobd/src/mcp_host/http.rs` — Streamable HTTP / JSON-RPC client transport with custom bearer/header injection from host env vars (and `Mcp-Session-Id` session header tracking).
-  * `crates/hobd/src/providers/{mod.rs,openai.rs,anthropic.rs}` — Bidirectional `^[a-zA-Z0-9_-]{1,64}$` wire tool-name codec (`mcp.linear.get_issue` <-> `mcp__linear__get_issue`).
-  * `crates/hobd/src/policy.rs` & `crates/hobd/src/main.rs` — Register `mcp.<id>.*` inside the host `ToolRouter` dispatch table and `hob doctor`.
+  * `crates/feno-protocol/src/config.rs` — Add `McpPluginConfig`, `McpTransportKind`, and `AgentMcpAttachment`.
+  * `crates/fenod/src/mcp_host/mod.rs` — `McpPluginManager` registry, tool schema caching (`ttl`), namespace routing, and `RunMode` filtering.
+  * `crates/fenod/src/mcp_host/stdio.rs` — Managed child-process stdio transport (clean env scrub, stderr tracing capture, crash backoff restart, `initialize` handshake).
+  * `crates/fenod/src/mcp_host/http.rs` — Streamable HTTP / JSON-RPC client transport with custom bearer/header injection from host env vars (and `Mcp-Session-Id` session header tracking).
+  * `crates/fenod/src/providers/{mod.rs,openai.rs,anthropic.rs}` — Bidirectional `^[a-zA-Z0-9_-]{1,64}$` wire tool-name codec (`mcp.linear.get_issue` <-> `mcp__linear__get_issue`).
+  * `crates/fenod/src/policy.rs` & `crates/fenod/src/main.rs` — Register `mcp.<id>.*` inside the host `ToolRouter` dispatch table and `feno doctor`.
 
 ---
 
-## 3. Configuration Contract (`hobd.toml` Additions)
+## 3. Configuration Contract (`fenod.toml` Additions)
 
 Add top-level `[mcp_plugins.<id>]` definitions and per-agent `[[agents.mcp]]` attachments:
 
@@ -43,12 +43,12 @@ call_timeout_ms = 30000
 schema_cache_ttl_sec = 3600
 max_output_bytes = 16384                    # Head/tail truncate oversized JSON payloads
 [mcp_plugins.linear.env_from_host]          # Maps child_env_key = "HOST_ENV_VAR_NAME"
-LINEAR_API_KEY = "HOB_LINEAR_API_KEY"
+LINEAR_API_KEY = "FENO_LINEAR_API_KEY"
 
 [mcp_plugins.jira]
 transport = "http"
 url = "http://127.0.0.1:9100/mcp"
-bearer_token_env = "HOB_JIRA_MCP_TOKEN"
+bearer_token_env = "FENO_JIRA_MCP_TOKEN"
 extra_headers = {}
 call_timeout_ms = 30000
 schema_cache_ttl_sec = 3600
@@ -60,7 +60,7 @@ command = "/usr/local/bin/forgejo-mcp"
 args = ["--url", "https://git.homelab.local"]
 env_passthrough = ["PATH"]
 [mcp_plugins.forgejo.env_from_host]
-FORGEJO_TOKEN = "HOB_FORGEJO_TOKEN"
+FORGEJO_TOKEN = "FENO_FORGEJO_TOKEN"
 
 # --- Per-Agent Attachment & Read-Only Safety ---
 
@@ -98,13 +98,13 @@ deny = [
 
 ### 4.1 Child Environment Scrubbing (`stdio.rs`)
 When spawning a `transport = "stdio"` plugin via `tokio::process::Command`:
-1. Call `cmd.env_clear()` immediately so `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `HOBD_CONTROL_TOKEN`, and SSH agent sockets are **never** inherited by third-party Node/Python MCP binaries.
+1. Call `cmd.env_clear()` immediately so `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `FENOD_CONTROL_TOKEN`, and SSH agent sockets are **never** inherited by third-party Node/Python MCP binaries.
 2. Re-inject only keys listed in `env_passthrough` plus resolved variables from `env_from_host` (fail plugin startup clearly if a required host env var is missing or empty).
 3. Set `kill_on_drop(true)` and place the child in its own process group (`process_group(0)` on Unix) so daemon shutdown or plugin restarts never leave orphaned `npx` / Python subprocesses.
 4. Pipe `stdout` to the newline-delimited JSON-RPC reader, `stdin` to the request writer, and spawn a background task draining `stderr` line-by-line into `tracing::warn!(plugin = %id, "{line}")`.
 
 ### 4.2 Lifecycle, Handshake, Wire Tool-Name Codec & Schema Caching
-1. **Standard MCP Handshake:** Send JSON-RPC `initialize` (`protocolVersion = "2025-03-26"`, `capabilities: {}`, `clientInfo: {"name": "hobd", "version": "0.1.0"}`), followed immediately by `{"jsonrpc": "2.0", "method": "notifications/initialized"}`.
+1. **Standard MCP Handshake:** Send JSON-RPC `initialize` (`protocolVersion = "2025-03-26"`, `capabilities: {}`, `clientInfo: {"name": "fenod", "version": "0.1.0"}`), followed immediately by `{"jsonrpc": "2.0", "method": "notifications/initialized"}`.
 2. **Schema Discovery & Normalization:**
    * Call `tools/list` (handling pagination `nextCursor` if present).
    * Filter against `expose_tools` globs.

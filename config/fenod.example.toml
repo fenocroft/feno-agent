@@ -1,0 +1,167 @@
+[daemon]
+state_db = "~/.local/share/feno/state.db"
+mirror_dir = "~/.local/share/feno/mirrors"
+worktree_dir = "~/.local/share/feno/worktrees"
+socket_dir = "/run/user/1000/feno"            # Fallback to $XDG_RUNTIME_DIR/feno
+control_unix_socket = "/run/user/1000/feno/control.sock"
+control_tcp_bind = "127.0.0.1:8420"          # Optional; requires control_bearer_token_env if non-loopback
+control_bearer_token_env = "FENOD_CONTROL_TOKEN"
+# webhook_secret_env = "FENOD_WEBHOOK_SECRET" # Optional HMAC/token secret for POST /v1/webhooks/{github|forgejo|gitea|gitlab}
+public_webhook_base_url = ""                 # Optional public HTTPS URL (e.g. Tailscale Funnel / Cloudflare Tunnel) for SEP-3415 /v1/mcp-webhooks/*; empty = NAT-first outbound push/poll
+
+# --- External / Self-Hosted Inference Providers ---
+[providers.local_vllm]
+protocol = "openai_chat"                     # "openai_chat" | "openai_responses" | "anthropic_messages"
+base_url = "http://127.0.0.1:8000/v1"
+api_key_env = ""                             # Empty allowed for local endpoints
+max_concurrency = 2                          # Enforced via tokio::sync::Semaphore
+extra_headers = {}
+
+[providers.anthropic]
+protocol = "anthropic_messages"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+max_concurrency = 4
+enable_explicit_cache_breakpoints = true
+
+[providers.openai]
+protocol = "openai_responses"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+max_concurrency = 4
+
+# --- Named Model Profiles ---
+[models.local_primary]
+provider = "local_vllm"
+model = "Qwen3-30B-A3B"
+max_context_tokens = 32768
+max_output_tokens = 4096
+temperature = 0.0
+compaction_trigger_ratio = 0.70
+
+[models.cloud_frontier]
+provider = "anthropic"
+model = "claude-sonnet-4-5"
+max_context_tokens = 200000
+max_output_tokens = 8192
+temperature = 0.0
+compaction_trigger_ratio = 0.75
+
+# --- Host-Side External MCP Plugins (Optional; credentials stay on host inside fenod) ---
+# [mcp_plugins.linear]
+# transport = "stdio"                        # "stdio" | "http"
+# command = "npx"
+# args = ["-y", "@linear/mcp-server"]
+# env_passthrough = ["PATH", "HOME"]         # cmd.env_clear() scrubs all other host secrets
+# startup_timeout_ms = 15000
+# call_timeout_ms = 30000
+# schema_cache_ttl_sec = 3600
+# max_output_bytes = 16384
+# [mcp_plugins.linear.env_from_host]         # Maps child_env_key = "HOST_ENV_VAR_NAME"
+# LINEAR_API_KEY = "FENO_LINEAR_API_KEY"
+#
+# [mcp_plugins.jira]
+# transport = "http"
+# url = "http://127.0.0.1:9100/mcp"
+# bearer_token_env = "FENO_JIRA_MCP_TOKEN"
+# extra_headers = {}
+# call_timeout_ms = 30000
+# schema_cache_ttl_sec = 3600
+# max_output_bytes = 16384
+#
+# # --- Chat Channel MCP Plugins (WP-8: Slack / Discord / WhatsApp / Telegram / Matrix) ---
+# # Stateless polyglot MCP plugins; `feno_chat.*` tools are invoked deterministically by fenod and stripped from LLM prompts.
+# [mcp_plugins.slack_chat]
+# transport = "stdio"
+# command = "node"
+# args = ["/opt/feno-plugins/mcp-slack/dist/index.js"]
+# chat_platform = "slack"                    # Pins inbound actor identities to 'slack:<actor_id>' (anti-spoofing)
+# supports_live_edits = true                 # true = coalesced 3s live status card edits; false = milestones + [#XXXX] short-codes (WhatsApp)
+# env_passthrough = ["PATH"]
+# [mcp_plugins.slack_chat.env_from_host]
+# SLACK_APP_TOKEN = "FENO_SLACK_APP_TOKEN"    # Socket Mode: zero open firewall ports
+# SLACK_BOT_TOKEN = "FENO_SLACK_BOT_TOKEN"
+#
+# [chat]
+# status_edit_interval_ms = 3000             # Per-thread token bucket for feno_chat.upsert_status
+# diff_preview_max_chars = 1800              # Truncate unified git diff previews inside chat approval cards
+#
+# [chat.rbac]
+# # Format: "<chat_platform>:<immutable_actor_id>"
+# approvers = ["slack:U049XYZ123", "whatsapp:+16035550199"]
+# steerers = ["slack:U051TEAMMATE"]
+# viewers = ["*"]
+
+# --- Agent (Feno) Definitions ---
+[[agents]]
+id = "core-maintainer"
+system_prompt_file = "~/.config/feno/prompts/core-maintainer.md"
+gate_model = "local_primary"                 # Reuses resident local model by default (zero VRAM swap)
+worker_model = "local_primary"
+compactor_model = "local_primary"            # Optional; defaults to worker_model
+escalation_model = "cloud_frontier"          # Optional ("boggart" escalation after repeated tool errors)
+escalation_failure_threshold = 3
+heartbeat_interval = "20m"                   # Built-in heartbeat scheduler (runs natively alongside any [[agents.mcp_events]])
+max_steps_per_wake = 25
+lease_ms = 180000
+
+[agents.croft]
+kind = "podman"                              # "native" | "podman" | "microvm"
+image = "localhost/feno-croft:latest"        # Container image ("podman"/"microvm") or optional feno-croft path ("native")
+cpus = 4
+memory_mb = 8192
+max_ephemeral_workers = 3
+network_mode = "allowlist"                   # "none" | "allowlist" | "public_only" | "unrestricted"
+allowed_domains = [
+    "crates.io",
+    "static.crates.io",
+    "index.crates.io",
+    "proxy.golang.org",
+    "sum.golang.org",
+    "registry.npmjs.org",
+    "pypi.org",
+    "files.pythonhosted.org"
+]
+
+[[agents.repos]]
+id = "core-repo"
+remote = "git@github.com:org/core-repo.git"
+poll_interval = "5m"                         # Built-in git ls-remote poller (runs natively alongside any [[agents.mcp_events]])
+watch_branches = ["main"]
+repomap_token_budget = 3072
+docs_globs = ["README.md", "docs/**/*.md", "ARCHITECTURE.md"]
+# scm_kind = "github"                        # "github" | "forgejo" | "gitea" | "gitlab"
+# scm_token_env = "GITHUB_TOKEN"             # Host PAT env var for scm.open_pull_request
+# scm_api_base_url = "https://api.github.com" # Optional self-hosted forge API URL
+# webhook_secret_env = "FENOD_WEBHOOK_SECRET" # Optional per-repo webhook secret override
+
+# [[agents.mcp]]
+# plugin = "linear"                          # Attaches [mcp_plugins.linear] as `mcp.linear.<tool>`
+# readonly_tools = ["get_*", "list_*", "search_*"]
+# expose_tools = ["get_*", "list_*", "search_*", "create_comment", "update_issue"]
+# trust_readonly_annotations = false         # Require explicit `readonly_tools` allowlist unless opted in
+#
+# # --- Per-Agent Chat Routing (WP-8) ---
+# [agents.chat]
+# announce_channels = ["slack_chat:C06ABC123"] # "<plugin_id>:<channel_id>" notified for non-chat triggers
+# mention_approvers_on_gate = true
+#
+# # --- Additive MCP Event Sources (WP-9: SEP-3415 `io.modelcontextprotocol/events`) ---
+# # Strictly additive alongside built-in `heartbeat_interval`, `[[agents.repos]]` `poll_interval`, `watch_dirs`, and `/v1/webhooks/*`:
+# [[agents.mcp_events]]
+# plugin = "linear"                          # Key in [mcp_plugins.<id>] advertising io.modelcontextprotocol/events
+# event = "issue.labeled"
+# arguments = { team = "CORE", label = "feno-investigate" }
+# delivery = "auto"                          # "auto" (NAT-first push -> poll, or webhook if public_webhook_base_url set) | "push" | "poll" | "webhook"
+# max_replay_age_ms = 300000                 # Bounded reconnect replay window (5m) using SQLite cursor watermarks
+# max_run_mode = "readonly"                  # Privilege ceiling clamp ("readonly" | "mutating") on untrusted external payloads
+# bypass_triage_gate = false
+
+[agents.policy]
+# Host MCP plugin tools use `mcp.<plugin_id>.<tool>` globs (e.g. "mcp.linear.*", "mcp.linear.get_*",
+# "mcp.linear.create_comment", "mcp.linear.delete_*") across autonomous / require_approval / deny:
+autonomous = ["fs.*", "search.*", "shell.*", "git.history", "memory.*"]
+require_approval = ["git.remote.push_branch", "scm.open_pull_request"]
+deny = ["git.remote.force_push", "scm.merge_pull_request"]
+approval_ttl_ms = 86400000
+notify_webhooks = ["http://127.0.0.1:9090/feno-hook"]

@@ -1,13 +1,13 @@
 # Work Package 3 (`WP-3`): SQLite Store, Model Providers & Zero-Vector Context Engine
 
 ## Role & Scope
-You own persistence, BYOM HTTP inference adapters, and the Git/Tree-sitter/FTS5 context stack inside `hobd`.
-**Depends On:** `WP-1` (`hob-protocol`), `reference-sketch/*`.
+You own persistence, BYOM HTTP inference adapters, and the Git/Tree-sitter/FTS5 context stack inside `fenod`.
+**Depends On:** `WP-1` (`feno-protocol`), `reference-sketch/*`.
 **Strict File Ownership (ONLY touch these paths):**
 - `migrations/0001_v1_schema.sql`
-- `crates/hobd/src/store.rs`
-- `crates/hobd/src/providers/**`
-- `crates/hobd/src/context/**`
+- `crates/fenod/src/store.rs`
+- `crates/fenod/src/providers/**`
+- `crates/fenod/src/context/**`
 
 ## Requirements
 1. Read `SPEC.md` Sections 4, 5.1, and 5.4, and review `reference-sketch/store.rs` and `reference-sketch/providers.rs`.

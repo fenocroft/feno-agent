@@ -2,10 +2,10 @@
 
 ## 1. Objective & Architectural Context
 
-Extend `hobd`’s event ingress subsystem (`crates/hobd/src/ingress/`) with an **additive** MCP Events Beta (`io.modelcontextprotocol/events`, SEP-3415) consumer built atop the Host MCP Plugin runtime (`WP-7`).
+Extend `fenod`’s event ingress subsystem (`crates/fenod/src/ingress/`) with an **additive** MCP Events Beta (`io.modelcontextprotocol/events`, SEP-3415) consumer built atop the Host MCP Plugin runtime (`WP-7`).
 
 **Crucial Design Constraint — Additive, Not Replacement:**
-`hobd`’s built-in zero-dependency event sources (`git_poll`, `heartbeat`, `inotify`, `webhook`, and `cli`) **MUST remain untouched, first-class, and fully operational with zero MCP plugins configured.** MCP event sources act purely as an additional producer feeding the exact same `IngressSink` -> `events` SQLite table -> `TriageGate` pipeline as built-in triggers, plus an optional dynamic `events.watch_and_sleep` tool so active runs can yield while waiting on external MCP occurrences (such as CI completion).
+`fenod`’s built-in zero-dependency event sources (`git_poll`, `heartbeat`, `inotify`, `webhook`, and `cli`) **MUST remain untouched, first-class, and fully operational with zero MCP plugins configured.** MCP event sources act purely as an additional producer feeding the exact same `IngressSink` -> `events` SQLite table -> `TriageGate` pipeline as built-in triggers, plus an optional dynamic `events.watch_and_sleep` tool so active runs can yield while waiting on external MCP occurrences (such as CI completion).
 
 ```text
   Built-in Sources (WP-5 — Unchanged)
@@ -19,25 +19,25 @@ Extend `hobd`’s event ingress subsystem (`crates/hobd/src/ingress/`) with an *
 ```
 
 ### Hard Invariants (MUST NOT Be Violated)
-1. **Zero Regression to Built-In Ingress:** Built-in schedulers (`crates/hobd/src/ingress/schedulers.rs`) continue running natively in Rust without wrapping them in MCP subprocesses. If `[agents.mcp_events]` is empty or omitted, `McpEventSupervisor` performs zero work and spawns zero tasks.
+1. **Zero Regression to Built-In Ingress:** Built-in schedulers (`crates/fenod/src/ingress/schedulers.rs`) continue running natively in Rust without wrapping them in MCP subprocesses. If `[agents.mcp_events]` is empty or omitted, `McpEventSupervisor` performs zero work and spawns zero tasks.
 2. **Unified `events` Table & Deduplication:** Every static MCP event occurrence normalizes into the existing `events` table (`source = 'mcp_event'`) with `dedupe_key = "mcp:{plugin_id}:{sub_id}:{event_id}"` so deduplication, audit logging, and Triage Gate logic remain single-path.
-3. **Privilege Ceiling (`max_run_mode`):** Because upstream MCP event payloads (e.g., public GitHub issues, Sentry stack traces) are untrusted external input, each `[[agents.mcp_events]]` entry defines `max_run_mode` (`"readonly"` or `"mutating"`). Even if prompt-injected text inside `occurrence.data` convinces the `gate_model` to request `"mutating"`, `hobd` clamps the resulting run's mode to `min(inferred_mode, max_run_mode)`.
-4. **Client-Owned Durable Watermarks:** Per SEP-3415, servers do not store client cursors across restarts. `hobd` MUST persist the latest `cursor` in SQLite *within the same transaction* that inserts the `events` row (or updates a `notifications/events/active` heartbeat) so crashes neither drop events nor re-trigger duplicate runs.
-5. **NAT-First Delivery Negotiation:** Unless `daemon.public_webhook_base_url` is explicitly configured (e.g., Tailscale Funnel / Cloudflare Tunnel) or `"webhook"` is the server's sole supported delivery mode, `hobd` negotiates **`push` (`events/stream`) -> `poll` (`events/poll`)** so homelabs work with zero open firewall ports.
+3. **Privilege Ceiling (`max_run_mode`):** Because upstream MCP event payloads (e.g., public GitHub issues, Sentry stack traces) are untrusted external input, each `[[agents.mcp_events]]` entry defines `max_run_mode` (`"readonly"` or `"mutating"`). Even if prompt-injected text inside `occurrence.data` convinces the `gate_model` to request `"mutating"`, `fenod` clamps the resulting run's mode to `min(inferred_mode, max_run_mode)`.
+4. **Client-Owned Durable Watermarks:** Per SEP-3415, servers do not store client cursors across restarts. `fenod` MUST persist the latest `cursor` in SQLite *within the same transaction* that inserts the `events` row (or updates a `notifications/events/active` heartbeat) so crashes neither drop events nor re-trigger duplicate runs.
+5. **NAT-First Delivery Negotiation:** Unless `daemon.public_webhook_base_url` is explicitly configured (e.g., Tailscale Funnel / Cloudflare Tunnel) or `"webhook"` is the server's sole supported delivery mode, `fenod` negotiates **`push` (`events/stream`) -> `poll` (`events/poll`)** so homelabs work with zero open firewall ports.
 
 ---
 
 ## 2. File Ownership Boundaries
 
-* **Depends On:** `WP-1` (`crates/hob-protocol`), `WP-5` (`crates/hobd/src/ingress/`), and `WP-7` (`crates/hobd/src/mcp_host/`).
-* **Files Untouched:** `crates/hobd/src/ingress/schedulers.rs` (built-in `heartbeat`, `git_poll`, `inotify` stay intact).
+* **Depends On:** `WP-1` (`crates/feno-protocol`), `WP-5` (`crates/fenod/src/ingress/`), and `WP-7` (`crates/fenod/src/mcp_host/`).
+* **Files Untouched:** `crates/fenod/src/ingress/schedulers.rs` (built-in `heartbeat`, `git_poll`, `inotify` stay intact).
 * **Files Created / Modified:**
   * `migrations/0003_mcp_events.sql` — Adds `mcp_event_subscriptions` table (no breaking changes to `events`; `events.source` already accepts `'mcp_event'` as `TEXT`).
-  * `crates/hob-protocol/src/config.rs` — Adds optional `public_webhook_base_url: Option<String>` on `DaemonConfig` and `mcp_events: Vec<AgentMcpEventSourceConfig>` on `AgentConfig`.
-  * `crates/hob-protocol/src/mcp_events.rs` — SEP-3415 wire DTOs (`EventDescriptor`, `EventOccurrence`, `EventsListResult`, `EventsPollParams/Result`, `EventsStreamParams`, `EventsSubscribeParams/Result`, Standard Webhooks verification helpers).
-  * `crates/hobd/src/mcp_host/events_client.rs` — Extends `McpTransport` (`stdio` + Streamable HTTP) with `events/list`, `events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`, `Mcp-Name` HTTP header injection, and `io.modelcontextprotocol/events` capability negotiation.
-  * `crates/hobd/src/ingress/mcp_events.rs` — `McpEventSupervisor` managing per-subscription Push tasks, Poll scheduler loop, Webhook TTL renewal loop, `truncated` gap reconciliation, and dynamic `events.watch_and_sleep` tool handler.
-  * `crates/hobd/src/control.rs` — Adds optional `POST /v1/mcp-webhooks/{sub_ulid}` endpoint (mounted only when `public_webhook_base_url` is set) with Standard Webhooks synchronous challenge + HMAC-SHA256 verification.
+  * `crates/feno-protocol/src/config.rs` — Adds optional `public_webhook_base_url: Option<String>` on `DaemonConfig` and `mcp_events: Vec<AgentMcpEventSourceConfig>` on `AgentConfig`.
+  * `crates/feno-protocol/src/mcp_events.rs` — SEP-3415 wire DTOs (`EventDescriptor`, `EventOccurrence`, `EventsListResult`, `EventsPollParams/Result`, `EventsStreamParams`, `EventsSubscribeParams/Result`, Standard Webhooks verification helpers).
+  * `crates/fenod/src/mcp_host/events_client.rs` — Extends `McpTransport` (`stdio` + Streamable HTTP) with `events/list`, `events/poll`, `events/stream`, `events/subscribe`, `events/unsubscribe`, `Mcp-Name` HTTP header injection, and `io.modelcontextprotocol/events` capability negotiation.
+  * `crates/fenod/src/ingress/mcp_events.rs` — `McpEventSupervisor` managing per-subscription Push tasks, Poll scheduler loop, Webhook TTL renewal loop, `truncated` gap reconciliation, and dynamic `events.watch_and_sleep` tool handler.
+  * `crates/fenod/src/control.rs` — Adds optional `POST /v1/mcp-webhooks/{sub_ulid}` endpoint (mounted only when `public_webhook_base_url` is set) with Standard Webhooks synchronous challenge + HMAC-SHA256 verification.
 
 ---
 
@@ -52,13 +52,13 @@ CREATE TABLE IF NOT EXISTS mcp_event_subscriptions (
     plugin_id           TEXT NOT NULL,            -- Key in [mcp_plugins.<id>]
     event_name          TEXT NOT NULL,            -- Remote SEP-3415 event name (e.g., 'issue.labeled')
     args_json           TEXT NOT NULL,            -- Canonicalized JSON filter validated against inputSchema
-    config_hash         TEXT,                     -- Non-null for static hobd.toml rows (reconciled on reload)
+    config_hash         TEXT,                     -- Non-null for static fenod.toml rows (reconciled on reload)
     delivery_mode       TEXT NOT NULL CHECK (delivery_mode IN ('push', 'poll', 'webhook')),
     max_run_mode        TEXT NOT NULL DEFAULT 'readonly'
                         CHECK (max_run_mode IN ('readonly', 'mutating')),
     bypass_triage       INTEGER NOT NULL DEFAULT 0,
     remote_sub_id       TEXT,                     -- Server-assigned ID (matched against X-MCP-Subscription-Id)
-    webhook_secret      TEXT,                     -- 'whsec_<base64>' secret generated by hobd for webhook HMAC
+    webhook_secret      TEXT,                     -- 'whsec_<base64>' secret generated by fenod for webhook HMAC
     cursor              TEXT,                     -- Client-owned opaque SEP-3415 watermark (NULL = live from now)
     max_age_ms          INTEGER NOT NULL DEFAULT 300000, -- Bounded replay window on reconnect (default 5m)
     wake_run_id         TEXT REFERENCES runs(id) ON DELETE CASCADE, -- Non-null for dynamic watch_and_sleep
@@ -83,7 +83,7 @@ CREATE INDEX IF NOT EXISTS idx_mcp_subs_remote_id
 
 ---
 
-## 4. Configuration Contract (`hobd.toml` Additions)
+## 4. Configuration Contract (`fenod.toml` Additions)
 
 Built-in fields (`heartbeat_interval`, `[[agents.repos]]` `poll_interval`, local `inotify` watches) remain exactly as specified in `SPEC.md`. Users opt into MCP event sources per agent via `[[agents.mcp_events]]`:
 
@@ -91,7 +91,7 @@ Built-in fields (`heartbeat_interval`, `[[agents.repos]]` `poll_interval`, local
 [daemon]
 # ... existing daemon settings ...
 # Optional: set ONLY if exposing `/v1/mcp-webhooks/*` via Tailscale Funnel / Cloudflare Tunnel.
-# When empty/omitted, hobd strictly uses outbound-only 'push' (events/stream) or 'poll' (events/poll).
+# When empty/omitted, fenod strictly uses outbound-only 'push' (events/stream) or 'poll' (events/poll).
 public_webhook_base_url = ""
 
 # --- Existing Host MCP Plugins (WP-7) ---
@@ -101,12 +101,12 @@ command = "/usr/local/bin/github-mcp-server"
 args = ["stdio"]
 env_passthrough = ["PATH"]
 [mcp_plugins.github.env_from_host]
-GITHUB_PERSONAL_ACCESS_TOKEN = "HOB_GITHUB_PAT"
+GITHUB_PERSONAL_ACCESS_TOKEN = "FENO_GITHUB_PAT"
 
 [mcp_plugins.sentry]
 transport = "http"
 url = "https://mcp.sentry.io/mcp"
-bearer_token_env = "HOB_SENTRY_TOKEN"
+bearer_token_env = "FENO_SENTRY_TOKEN"
 
 [[agents]]
 id = "core-maintainer"
@@ -122,7 +122,7 @@ watch_branches = ["main"]
 [[agents.mcp_events]]
 plugin = "github"
 event = "issue.labeled"
-arguments = { owner = "org", repo = "core-repo", label = "hob-investigate" }
+arguments = { owner = "org", repo = "core-repo", label = "feno-investigate" }
 delivery = "auto"                           # "auto" | "push" | "poll" | "webhook"
 max_replay_age_ms = 600000                  # Cap reconnect replay to 10 minutes
 max_run_mode = "readonly"                   # Untrusted public issues clamped to ephemeral readonly worker
@@ -234,14 +234,14 @@ Expose `events.watch_and_sleep` to `mutating` and `readonly` runs whenever at le
 
 ## 7. Verification & Acceptance Tests (`Done Criteria`)
 
-Coding agents implementing `WP-9` MUST build a mock SEP-3415 server (`crates/hobd/tests/fixtures/mock_events_mcp.rs`) supporting `events/list`, `events/poll`, `events/stream`, and `events/subscribe` and verify all six tests:
+Coding agents implementing `WP-9` MUST build a mock SEP-3415 server (`crates/fenod/tests/fixtures/mock_events_mcp.rs`) supporting `events/list`, `events/poll`, `events/stream`, and `events/subscribe` and verify all six tests:
 
 1. **Coexistence with Built-In Schedulers (`builtin_and_mcp_events_coexist_test`):**
-   Boot `hobd` ingress with both a built-in `heartbeat` + `git_poll` source AND an MCP `push` event source active simultaneously. Verify all three insert normalized rows into `events` with their respective `source` tags (`'heartbeat'`, `'git_poll'`, `'mcp_event'`) and zero interference when `[agents.mcp_events]` is empty.
+   Boot `fenod` ingress with both a built-in `heartbeat` + `git_poll` source AND an MCP `push` event source active simultaneously. Verify all three insert normalized rows into `events` with their respective `source` tags (`'heartbeat'`, `'git_poll'`, `'mcp_event'`) and zero interference when `[agents.mcp_events]` is empty.
 2. **Push Stream Watermark & `InvalidCursor` Recovery (`push_stream_cursor_and_reset_test`):**
-   Stream 3 occurrences + 1 `notifications/events/active` heartbeat over `stdio`, kill the stream, assert SQLite holds cursor `#4`, reconnect asserting `hobd` sends `cursor = "#4"` + `maxAgeMs`, then have the mock return JSON-RPC `-32023 (InvalidCursor)` and verify `hobd` clears `cursor = NULL` and recovers automatically.
+   Stream 3 occurrences + 1 `notifications/events/active` heartbeat over `stdio`, kill the stream, assert SQLite holds cursor `#4`, reconnect asserting `fenod` sends `cursor = "#4"` + `maxAgeMs`, then have the mock return JSON-RPC `-32023 (InvalidCursor)` and verify `fenod` clears `cursor = NULL` and recovers automatically.
 3. **Adaptive Poll Drain & `Mcp-Name` Header Test (`http_poll_burst_and_header_test`):**
-   Against an HTTP mock server that rejects requests missing `Mcp-Name: ci.completed` with `-32020`, return `hasMore: true` on page 1 and `hasMore: false, nextPollMs: 15000` on page 2. Assert `hobd` drains page 2 immediately without sleeping, deduplicates repeated `eventId`s via `events.dedupe_key`, and schedules `next_action_at` ~15s out.
+   Against an HTTP mock server that rejects requests missing `Mcp-Name: ci.completed` with `-32020`, return `hasMore: true` on page 1 and `hasMore: false, nextPollMs: 15000` on page 2. Assert `fenod` drains page 2 immediately without sleeping, deduplicates repeated `eventId`s via `events.dedupe_key`, and schedules `next_action_at` ~15s out.
 4. **Standard Webhooks HMAC & Replay Protection (`webhook_hmac_and_challenge_test`):**
    Verify `events/subscribe` passes the synchronous challenge handshake, accepts valid `v1,<hmac>` deliveries, rejects tampered bodies (`401`), rejects timestamps older than 5 minutes (`401`), rejects mismatched `X-MCP-Subscription-Id` (`400`), and renews TTL at 80% expiry.
 5. **Privilege Ceiling Clamp (`untrusted_event_mode_clamp_test`):**

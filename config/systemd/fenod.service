@@ -1,0 +1,17 @@
+[Unit]
+Description=fenod Self-Hosted Always-On Agent Daemon
+After=network-online.target podman.socket
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/fenod --config %h/.config/feno/fenod.toml
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=fenod=info
+RuntimeDirectory=feno
+RuntimeDirectoryMode=0700
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

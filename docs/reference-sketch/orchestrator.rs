@@ -53,7 +53,7 @@ impl Orchestrator {
         loop {
             match self.store.claim_next_run(self.cfg.lease_ms).await? {
                 Some(run) => {
-                    info!(run_id = %run.id, agent = %run.agent_id, mode = %run.mode, "Hob claimed run");
+                    info!(run_id = %run.id, agent = %run.agent_id, mode = %run.mode, "Feno claimed run");
                     if let Err(err) = self.execute_run(&run).await {
                         error!(run_id = %run.id, error = ?err, "Run failed; marking FAILED");
                         let _ = self.store.transition_run_state(&run.id, "FAILED").await;

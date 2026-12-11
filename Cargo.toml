@@ -1,10 +1,10 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/hob-protocol",
-    "crates/hob-hearth",
-    "crates/hobd",
-    "crates/hob",
+    "crates/feno-protocol",
+    "crates/feno-croft",
+    "crates/fenod",
+    "crates/feno",
 ]
 
 [workspace.package]
@@ -12,9 +12,10 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/fenocroft/feno-agent"
 
 [workspace.dependencies]
-hob-protocol = { path = "crates/hob-protocol" }
+feno-protocol = { path = "crates/feno-protocol" }
 
 anyhow = "1.0"
 async-trait = "0.1"

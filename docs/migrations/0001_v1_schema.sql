@@ -6,12 +6,12 @@
 -- PRAGMA mmap_size = 268435456;
 -- PRAGMA busy_timeout = 5000;
 
--- 1. Agent (Hob) runtime state
+-- 1. Agent (Feno) runtime state
 CREATE TABLE IF NOT EXISTS agents (
     id                TEXT PRIMARY KEY,
     name              TEXT NOT NULL UNIQUE,
-    hearth_kind       TEXT NOT NULL CHECK (hearth_kind IN ('podman', 'microvm', 'kvm')),
-    primary_ref       TEXT,                     -- Container/VM ID of persistent primary hearth
+    croft_kind       TEXT NOT NULL CHECK (croft_kind IN ('podman', 'microvm', 'kvm')),
+    primary_ref       TEXT,                     -- Container/VM ID of persistent primary croft
     status            TEXT NOT NULL CHECK (status IN ('IDLE', 'RUNNING', 'PAUSED', 'ERROR')),
     static_prefix_sha TEXT,
     next_heartbeat_at INTEGER,
@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS events (
     created_at        INTEGER NOT NULL
 );
 
--- 3. Execution runs (mutating = sequential on primary hearth; readonly = parallel ephemeral workers)
+-- 3. Execution runs (mutating = sequential on primary croft; readonly = parallel ephemeral workers)
 CREATE TABLE IF NOT EXISTS runs (
     id                TEXT PRIMARY KEY,         -- ULID
     agent_id          TEXT NOT NULL REFERENCES agents(id),

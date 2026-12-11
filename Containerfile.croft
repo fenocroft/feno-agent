@@ -1,0 +1,54 @@
+# syntax=docker/dockerfile:1
+# Rootless croft guest image (`localhost/feno-croft:latest`) compatible with both
+# `podman --runtime=crun` (containers) and `podman --runtime=krun` (libkrun KVM MicroVMs).
+
+ARG RUST_IMAGE=docker.io/library/rust:1-slim-bookworm
+ARG RUNTIME_IMAGE=docker.io/library/debian:bookworm-slim
+
+FROM ${RUST_IMAGE} AS builder
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential \
+        pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo build --release -p feno-croft --bin feno-croft \
+    && strip /src/target/release/feno-croft
+
+FROM ${RUNTIME_IMAGE}
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        build-essential \
+        ca-certificates \
+        git \
+        patch \
+        procps \
+        ripgrep \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN groupadd --gid 1000 feno \
+    && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash feno \
+    && install -d -m 0755 -o 1000 -g 1000 /workspace /cache /run/feno /tmp/artifacts
+
+COPY --from=builder --chown=0:0 /src/target/release/feno-croft /usr/local/bin/feno-croft
+RUN chmod 0755 /usr/local/bin/feno-croft
+
+ENV HOME=/home/feno \
+    USER=feno \
+    CARGO_HOME=/cache/cargo \
+    GOMODCACHE=/cache/gomod \
+    npm_config_cache=/cache/npm \
+    PATH="/usr/local/bin:/usr/bin:/bin"
+
+WORKDIR /workspace
+USER 1000:1000
+
+ENTRYPOINT ["/usr/local/bin/feno-croft"]
+CMD ["--listen", "unix:///run/feno/rpc.sock"]

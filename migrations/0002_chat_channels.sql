@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS notification_outbox (
     created_at        INTEGER NOT NULL
 );
 
--- 2. Bidirectional mapping between hobd runs/approvals and platform threads/messages
+-- 2. Bidirectional mapping between fenod runs/approvals and platform threads/messages
 CREATE TABLE IF NOT EXISTS chat_thread_bindings (
     run_id            TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
     short_code        TEXT NOT NULL,            -- 4-char uppercase suffix of run ULID (e.g. "8Q2K") for WhatsApp

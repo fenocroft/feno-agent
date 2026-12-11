@@ -124,6 +124,7 @@ fn native_agent_config(id: &str, network_mode: NetworkMode, image: &str) -> Agen
         },
         repos: vec![],
         mcp: vec![],
+        chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["fs.*".into(), "search.*".into(), "shell.*".into()],
             require_approval: vec![],

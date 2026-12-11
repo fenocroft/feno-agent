@@ -27,6 +27,7 @@ pub struct HttpMcpTransport {
     plugin_id: String,
     url: String,
     cfg: McpPluginConfig,
+    inbound_token: Option<String>,
     client: Client,
     next_req_id: AtomicU64,
     init_lock: TokioMutex<()>,
@@ -55,11 +56,17 @@ impl HttpMcpTransport {
             plugin_id,
             url,
             cfg,
+            inbound_token: None,
             client,
             next_req_id: AtomicU64::new(10),
             init_lock: TokioMutex::new(()),
             state: StdMutex::new(HttpSessionState::default()),
         })
+    }
+
+    pub fn with_inbound_token(mut self, token: Option<String>) -> Self {
+        self.inbound_token = token;
+        self
     }
 
     fn resolve_bearer_token(&self) -> Result<Option<String>> {
@@ -115,6 +122,12 @@ impl HttpMcpTransport {
 
         if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
             req = req.header(MCP_SESSION_ID_HEADER, sid);
+        }
+
+        if let Some(ref inbound_tok) = self.inbound_token {
+            req = req
+                .header("X-Hob-Plugin-Id", &self.plugin_id)
+                .header("X-Hob-Plugin-Token", inbound_tok);
         }
 
         req.json(payload).send().await.with_context(|| {

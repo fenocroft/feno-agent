@@ -17,6 +17,8 @@ pub struct HobConfig {
     #[serde(default)]
     pub mcp_plugins: BTreeMap<String, McpPluginConfig>,
     #[serde(default)]
+    pub chat: ChatConfig,
+    #[serde(default)]
     pub agents: Vec<AgentConfig>,
 }
 
@@ -117,6 +119,8 @@ pub struct AgentConfig {
     pub repos: Vec<RepoConfig>,
     #[serde(default)]
     pub mcp: Vec<AgentMcpAttachment>,
+    #[serde(default)]
+    pub chat: AgentChatRouteConfig,
     pub policy: PolicyConfig,
 }
 
@@ -305,6 +309,15 @@ pub struct McpPluginConfig {
     pub bearer_token_env: Option<String>,
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
+    /// Optional chat platform slug (`"slack"`, `"discord"`, `"whatsapp"`, etc.). When set, marks
+    /// this plugin as a Chat Channel MCP Plugin and pins all inbound actor identities to this slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_platform: Option<String>,
+    /// When `true` (default), `hobd` live-edits a pinned status card on a coalesced 3s cadence;
+    /// when `false` (append-only channels like WhatsApp), `hobd` suppresses intermediate step edits
+    /// and delivers milestones only.
+    #[serde(default = "default_supports_live_edits", alias = "live_edits")]
+    pub supports_live_edits: bool,
     #[serde(default = "default_mcp_startup_timeout_ms")]
     pub startup_timeout_ms: u64,
     #[serde(default = "default_mcp_call_timeout_ms")]
@@ -313,6 +326,69 @@ pub struct McpPluginConfig {
     pub schema_cache_ttl_sec: u64,
     #[serde(default = "default_mcp_max_output_bytes")]
     pub max_output_bytes: usize,
+}
+
+fn default_supports_live_edits() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatConfig {
+    #[serde(default = "default_status_edit_interval_ms")]
+    pub status_edit_interval_ms: u64,
+    #[serde(default = "default_diff_preview_max_chars")]
+    pub diff_preview_max_chars: usize,
+    #[serde(default)]
+    pub rbac: ChatRbacConfig,
+}
+
+impl Default for ChatConfig {
+    fn default() -> Self {
+        Self {
+            status_edit_interval_ms: default_status_edit_interval_ms(),
+            diff_preview_max_chars: default_diff_preview_max_chars(),
+            rbac: ChatRbacConfig::default(),
+        }
+    }
+}
+
+fn default_status_edit_interval_ms() -> u64 {
+    3_000
+}
+
+fn default_diff_preview_max_chars() -> usize {
+    1_800
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRbacConfig {
+    #[serde(default)]
+    pub approvers: Vec<String>,
+    #[serde(default)]
+    pub steerers: Vec<String>,
+    #[serde(default)]
+    pub viewers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatRouteConfig {
+    #[serde(default)]
+    pub announce_channels: Vec<String>,
+    #[serde(default = "default_mention_approvers_on_gate")]
+    pub mention_approvers_on_gate: bool,
+}
+
+impl Default for AgentChatRouteConfig {
+    fn default() -> Self {
+        Self {
+            announce_channels: Vec::new(),
+            mention_approvers_on_gate: default_mention_approvers_on_gate(),
+        }
+    }
+}
+
+fn default_mention_approvers_on_gate() -> bool {
+    true
 }
 
 fn default_mcp_startup_timeout_ms() -> u64 {
@@ -484,6 +560,19 @@ impl HobConfig {
             if plugin.max_output_bytes < 256 {
                 bail!("mcp_plugins '{plugin_id}' max_output_bytes must be >= 256");
             }
+            if let Some(ref platform) = plugin.chat_platform {
+                let slug = platform.trim();
+                if slug.is_empty()
+                    || slug != platform
+                    || !slug
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    bail!(
+                        "mcp_plugins '{plugin_id}' chat_platform '{platform}' must match [a-zA-Z0-9_-]+"
+                    );
+                }
+            }
             match plugin.transport {
                 McpPluginTransportKind::Stdio => {
                     if !plugin
@@ -624,6 +713,40 @@ impl HobConfig {
                     );
                 }
             }
+
+            for route in &agent.chat.announce_channels {
+                let Some((plugin_id, chan_id)) = route.split_once(':') else {
+                    bail!(
+                        "agent '{}' chat.announce_channels entry '{route}' must be formatted as '<plugin_id>:<channel_id>'",
+                        agent.id
+                    );
+                };
+                if plugin_id.trim().is_empty() || chan_id.trim().is_empty() {
+                    bail!(
+                        "agent '{}' chat.announce_channels entry '{route}' has empty plugin_id or channel_id",
+                        agent.id
+                    );
+                }
+                let Some(plugin_cfg) = self.mcp_plugins.get(plugin_id) else {
+                    bail!(
+                        "agent '{}' chat.announce_channels references unknown mcp plugin '{plugin_id}'",
+                        agent.id
+                    );
+                };
+                if plugin_cfg.chat_platform.is_none() {
+                    bail!(
+                        "agent '{}' chat.announce_channels references mcp plugin '{plugin_id}', which is missing 'chat_platform'",
+                        agent.id
+                    );
+                }
+            }
+        }
+
+        if self.chat.status_edit_interval_ms == 0 {
+            bail!("chat.status_edit_interval_ms must be > 0");
+        }
+        if self.chat.diff_preview_max_chars == 0 {
+            bail!("chat.diff_preview_max_chars must be > 0");
         }
 
         Ok(())
@@ -704,5 +827,57 @@ mod tests {
         assert_eq!(parse_duration_str("2h").unwrap(), Duration::from_secs(7200));
         assert!(parse_duration_str("0s").is_err());
         assert!(parse_duration_str("10").is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_chat_channel_config_and_rejects_non_chat_announce_routes() {
+        let mut raw = std::fs::read_to_string(example_toml_path()).unwrap();
+        raw.push_str(
+            r#"
+[mcp_plugins.slack_chat]
+transport = "stdio"
+command = "node"
+args = ["index.js"]
+chat_platform = "slack"
+supports_live_edits = true
+
+[mcp_plugins.whatsapp_chat]
+transport = "stdio"
+command = "/usr/local/bin/hob-mcp-whatsapp"
+chat_platform = "whatsapp"
+supports_live_edits = false
+
+[mcp_plugins.linear_plain]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@linear/mcp-server"]
+
+[chat]
+status_edit_interval_ms = 3000
+diff_preview_max_chars = 1800
+
+[chat.rbac]
+approvers = ["slack:U049XYZ123", "whatsapp:+16035550199"]
+steerers = ["slack:U051TEAMMATE"]
+viewers = ["*"]
+"#,
+        );
+
+        let mut cfg = HobConfig::from_toml_str(&raw).expect("valid WP-8 chat config");
+        cfg.agents[0].chat.announce_channels = vec![
+            "slack_chat:C06ABC123".into(),
+            "whatsapp_chat:+16035550199".into(),
+        ];
+        cfg.validate().expect("announce_channels referencing chat_platform plugins valid");
+        assert!(!cfg.mcp_plugins["whatsapp_chat"].supports_live_edits);
+        assert!(cfg.mcp_plugins["slack_chat"].supports_live_edits);
+
+        // Referencing an MCP plugin without `chat_platform` in `announce_channels` must fail validation
+        cfg.agents[0]
+            .chat
+            .announce_channels
+            .push("linear_plain:C999".into());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("missing 'chat_platform'"), "unexpected error: {err}");
     }
 }

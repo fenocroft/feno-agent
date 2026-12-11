@@ -211,6 +211,7 @@ fn default_agent_config(lease_ms: i64, webhook_urls: Vec<String>) -> AgentConfig
             webhook_secret_env: None,
         }],
         mcp: vec![],
+        chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec![
                 "fs.*".into(),

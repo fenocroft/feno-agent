@@ -862,6 +862,7 @@ mod tests {
             providers,
             models,
             mcp_plugins: BTreeMap::new(),
+            chat: Default::default(),
             agents: Vec::new(),
         };
 

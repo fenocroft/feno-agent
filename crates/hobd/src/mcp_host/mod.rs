@@ -9,20 +9,25 @@ use async_trait::async_trait;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use hob_protocol::{
     AgentMcpAttachment, McpPluginConfig, McpPluginTransportKind, RunMode, ToolSpec,
-    canonicalize_json, canonicalize_tool_specs,
+    VerifiedInboundChatEvent, canonicalize_json, canonicalize_tool_specs, is_reserved_chat_tool,
+    parse_chat_tool_result,
 };
 use reqwest::Client;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{Mutex as TokioMutex, mpsc};
 use tracing::warn;
 
 pub const HOST_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_TOOLS_LIST_PAGES: usize = 32;
+
+pub type InboundChatSink = Arc<StdMutex<Option<mpsc::Sender<VerifiedInboundChatEvent>>>>;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredMcpTool {
@@ -40,6 +45,9 @@ pub struct McpCallOutput {
 
 #[async_trait]
 pub trait McpTransport: Send + Sync {
+    async fn ensure_connected(&self) -> Result<()> {
+        Ok(())
+    }
     async fn request(&self, method: &str, params: Value) -> Result<Value>;
     async fn shutdown(&self) -> Result<()>;
 }
@@ -52,12 +60,14 @@ struct CachedToolsEntry {
 struct RegisteredPlugin {
     cfg: McpPluginConfig,
     transport: Arc<dyn McpTransport>,
+    inbound_token: StdMutex<Option<String>>,
     discovery_lock: TokioMutex<()>,
     cache: StdMutex<Option<CachedToolsEntry>>,
 }
 
 pub struct McpPluginManager {
     plugins: HashMap<String, Arc<RegisteredPlugin>>,
+    inbound_chat_sink: InboundChatSink,
 }
 
 impl Default for McpPluginManager {
@@ -66,11 +76,34 @@ impl Default for McpPluginManager {
     }
 }
 
+fn generate_plugin_inbound_token(plugin_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(plugin_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(ulid::Ulid::new().to_string().as_bytes());
+    hasher.update(b":");
+    hasher.update(std::process::id().to_le_bytes());
+    hex::encode(hasher.finalize())
+}
+
 impl McpPluginManager {
     pub fn new() -> Self {
         Self {
             plugins: HashMap::new(),
+            inbound_chat_sink: Arc::new(StdMutex::new(None)),
         }
+    }
+
+    pub fn inbound_chat_sink(&self) -> InboundChatSink {
+        Arc::clone(&self.inbound_chat_sink)
+    }
+
+    pub fn attach_chat_inbound_sender(&self, tx: mpsc::Sender<VerifiedInboundChatEvent>) {
+        let mut guard = self
+            .inbound_chat_sink
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(tx);
     }
 
     pub fn from_configs(
@@ -78,18 +111,23 @@ impl McpPluginManager {
         http_client: Client,
     ) -> Result<Self> {
         let mut mgr = Self::new();
+        let sink = mgr.inbound_chat_sink();
         for (plugin_id, cfg) in configs {
+            let inbound_tok = cfg
+                .chat_platform
+                .is_some()
+                .then(|| generate_plugin_inbound_token(plugin_id));
             let transport: Arc<dyn McpTransport> = match cfg.transport {
-                McpPluginTransportKind::Stdio => {
-                    Arc::new(StdioMcpTransport::new(plugin_id.clone(), cfg.clone())?)
-                }
-                McpPluginTransportKind::Http => Arc::new(HttpMcpTransport::new(
-                    plugin_id.clone(),
-                    cfg.clone(),
-                    http_client.clone(),
-                )?),
+                McpPluginTransportKind::Stdio => Arc::new(
+                    StdioMcpTransport::new(plugin_id.clone(), cfg.clone())?
+                        .with_inbound_chat_sink(Arc::clone(&sink)),
+                ),
+                McpPluginTransportKind::Http => Arc::new(
+                    HttpMcpTransport::new(plugin_id.clone(), cfg.clone(), http_client.clone())?
+                        .with_inbound_token(inbound_tok.clone()),
+                ),
             };
-            mgr.register_plugin(plugin_id.clone(), cfg.clone(), transport);
+            mgr.register_plugin_with_token(plugin_id.clone(), cfg.clone(), transport, inbound_tok);
         }
         Ok(mgr)
     }
@@ -100,11 +138,27 @@ impl McpPluginManager {
         cfg: McpPluginConfig,
         transport: Arc<dyn McpTransport>,
     ) {
+        let pid = plugin_id.into();
+        let tok = cfg
+            .chat_platform
+            .is_some()
+            .then(|| generate_plugin_inbound_token(&pid));
+        self.register_plugin_with_token(pid, cfg, transport, tok);
+    }
+
+    pub fn register_plugin_with_token(
+        &mut self,
+        plugin_id: impl Into<String>,
+        cfg: McpPluginConfig,
+        transport: Arc<dyn McpTransport>,
+        inbound_token: Option<String>,
+    ) {
         self.plugins.insert(
             plugin_id.into(),
             Arc::new(RegisteredPlugin {
                 cfg,
                 transport,
+                inbound_token: StdMutex::new(inbound_token),
                 discovery_lock: TokioMutex::new(()),
                 cache: StdMutex::new(None),
             }),
@@ -113,6 +167,52 @@ impl McpPluginManager {
 
     pub fn is_empty(&self) -> bool {
         self.plugins.is_empty()
+    }
+
+    pub fn plugin_config(&self, plugin_id: &str) -> Option<&McpPluginConfig> {
+        self.plugins.get(plugin_id).map(|p| &p.cfg)
+    }
+
+    pub fn chat_plugin_configs(&self) -> Vec<(String, McpPluginConfig)> {
+        let mut out: Vec<(String, McpPluginConfig)> = self
+            .plugins
+            .iter()
+            .filter(|(_, p)| p.cfg.chat_platform.is_some())
+            .map(|(id, p)| (id.clone(), p.cfg.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    pub fn plugin_inbound_token(&self, plugin_id: &str) -> Option<String> {
+        self.plugins.get(plugin_id).and_then(|p| {
+            p.inbound_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
+    }
+
+    pub fn set_plugin_inbound_token(&self, plugin_id: &str, token: impl Into<String>) {
+        if let Some(p) = self.plugins.get(plugin_id) {
+            *p.inbound_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token.into());
+        }
+    }
+
+    /// Eagerly boots configured `chat_platform` transports so stdio Socket-Mode / Gateway readers
+    /// begin demultiplexing `notifications/hob.chat.inbound` frames immediately at daemon boot.
+    pub async fn start_chat_channels(&self) {
+        for (plugin_id, plugin) in &self.plugins {
+            if plugin.cfg.chat_platform.is_some()
+                && let Err(err) = plugin.transport.ensure_connected().await
+            {
+                warn!(
+                    plugin = %plugin_id,
+                    error = ?err,
+                    "Failed starting chat channel MCP plugin on boot (will retry lazily)"
+                );
+            }
+        }
     }
 
     pub fn invalidate_cache(&self, plugin_id: &str) {
@@ -259,6 +359,9 @@ impl McpPluginManager {
 
     /// Returns deterministically sorted, namespaced (`mcp.<plugin>.<tool>`) `ToolSpec`s for
     /// an agent's attached MCP plugins filtered by `expose_tools` and `RunMode`.
+    ///
+    /// **WP-8 Hard Invariant #2:** Strictly strips all reserved orchestrator-only `hob_chat.*`
+    /// tools from LLM prompt schemas in both `Mutating` and `Readonly` modes.
     pub async fn tool_specs_for_agent(
         &self,
         attachments: &[AgentMcpAttachment],
@@ -272,6 +375,9 @@ impl McpPluginManager {
             let tools = self.discover_tools(&att.plugin).await?;
 
             for tool in tools {
+                if is_reserved_chat_tool(&tool.name) {
+                    continue;
+                }
                 if !att.expose_tools.is_empty() && !expose_globs.is_match(&tool.name) {
                     continue;
                 }
@@ -306,6 +412,12 @@ impl McpPluginManager {
         args: &Value,
     ) -> Result<McpCallOutput> {
         let (plugin_id, remote_name) = parse_canonical_mcp_tool_name(canonical_tool_name)?;
+
+        if is_reserved_chat_tool(remote_name) {
+            bail!(
+                "MCP tool '{canonical_tool_name}' is a reserved orchestrator-only chat tool and cannot be invoked by an LLM"
+            );
+        }
 
         let att = attachments
             .iter()
@@ -387,6 +499,48 @@ impl McpPluginManager {
         Ok(output)
     }
 
+    /// Invokes a reserved orchestrator-only `hob_chat.*` system tool directly on `plugin_id`
+    /// without going through LLM tool schemas (`WP-8` Hard Invariant #1).
+    pub async fn call_system_tool<A, R>(
+        &self,
+        plugin_id: &str,
+        remote_tool_name: &str,
+        args: &A,
+    ) -> Result<R>
+    where
+        A: Serialize + Sync,
+        R: DeserializeOwned,
+    {
+        if !is_reserved_chat_tool(remote_tool_name) {
+            bail!(
+                "call_system_tool only permits reserved 'hob_chat.*' tools, got '{remote_tool_name}'"
+            );
+        }
+
+        let plugin = self
+            .plugins
+            .get(plugin_id)
+            .ok_or_else(|| anyhow!("unknown MCP plugin '{plugin_id}'"))?;
+
+        let arguments =
+            serde_json::to_value(args).context("failed serializing system tool arguments")?;
+        let raw_result = plugin
+            .transport
+            .request(
+                "tools/call",
+                json!({
+                    "name": remote_tool_name,
+                    "arguments": arguments,
+                }),
+            )
+            .await
+            .map_err(|err| {
+                anyhow!("failed invoking system chat tool '{plugin_id}:{remote_tool_name}': {err:#}")
+            })?;
+
+        parse_chat_tool_result(&raw_result)
+    }
+
     pub async fn shutdown(&self) {
         for (plugin_id, plugin) in &self.plugins {
             if let Err(err) = plugin.transport.shutdown().await {
@@ -401,9 +555,9 @@ impl McpPluginManager {
 }
 
 pub fn parse_canonical_mcp_tool_name(canonical_tool_name: &str) -> Result<(&str, &str)> {
-    let rest = canonical_tool_name
-        .strip_prefix("mcp.")
-        .ok_or_else(|| anyhow!("invalid MCP tool name '{canonical_tool_name}' (missing 'mcp.' prefix)"))?;
+    let rest = canonical_tool_name.strip_prefix("mcp.").ok_or_else(|| {
+        anyhow!("invalid MCP tool name '{canonical_tool_name}' (missing 'mcp.' prefix)")
+    })?;
     let (plugin_id, remote_name) = rest.split_once('.').ok_or_else(|| {
         anyhow!(
             "invalid MCP tool name '{canonical_tool_name}' (expected 'mcp.<plugin_id>.<tool_name>')"

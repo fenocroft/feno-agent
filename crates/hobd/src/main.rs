@@ -3,6 +3,7 @@ use clap::Parser;
 use hob_protocol::{HobConfig, RunMode, expand_path, parse_duration_str};
 use hobd::{
     ContextProvider, HearthManager, ScmProvider, ToolRouter,
+    chat::ChatCoordinator,
     context::ZeroVectorContextEngine,
     control::{ControlState, serve_control_plane},
     hearth::PodmanHearthManager,
@@ -150,15 +151,27 @@ async fn main() -> Result<()> {
         Arc::clone(&wake_signal),
     )?);
 
-    let control_state = Arc::new(ControlState::new(
+    let chat_coordinator = ChatCoordinator::from_config(
         store.clone(),
         Arc::clone(&ingress),
         Arc::clone(&orchestrator),
-        Arc::clone(&hearth),
-    ));
+        Arc::clone(&mcp_plugins),
+        &cfg,
+    );
+
+    let control_state = Arc::new(
+        ControlState::new(
+            store.clone(),
+            Arc::clone(&ingress),
+            Arc::clone(&orchestrator),
+            Arc::clone(&hearth),
+        )
+        .with_chat_coordinator(Arc::clone(&chat_coordinator)),
+    );
 
     let control_handles =
         serve_control_plane(&cfg.daemon, control_state, shutdown.clone()).await?;
+    let chat_handles = chat_coordinator.spawn(shutdown.clone());
     let scheduler_handles = spawn_ingress_schedulers(
         &cfg,
         store,
@@ -190,6 +203,10 @@ async fn main() -> Result<()> {
             Ok(Err(join_err)) => warn!(error = ?join_err, "Control listener task join error"),
             Err(_) => warn!("Timed out waiting for control listener shutdown"),
         }
+    }
+
+    for handle in chat_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
     }
 
     for handle in scheduler_handles {

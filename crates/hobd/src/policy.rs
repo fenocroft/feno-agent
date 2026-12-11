@@ -1839,6 +1839,7 @@ mod tests {
             },
             repos: vec![repo_cfg.clone()],
             mcp: vec![],
+            chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["*".into()],
                 require_approval: vec![],

@@ -1,10 +1,11 @@
 use crate::{DocSearchHit, RepoSnapshotInfo};
 use anyhow::{Context, Result, bail};
 use hob_protocol::{
-    ApprovalDecisionResponse, ApprovalDecisionValue, ApprovalItem, CanonicalTurn, ContentBlock,
-    HearthKind, ListRunsQuery, ListRunsResponse, Role, RunMode, RunStepDto, RunSummary, TokenUsage,
+    ApprovalDecisionResponse, ApprovalDecisionValue, ApprovalItem, CanonicalTurn,
+    ChatOriginMetadata, ContentBlock, HearthKind, ListRunsQuery, ListRunsResponse, Role, RunMode,
+    RunStepDto, RunSummary, TokenUsage, run_short_code,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous},
@@ -18,6 +19,7 @@ use std::{
 use ulid::{Generator as UlidGenerator, Ulid};
 
 const V1_SCHEMA_SQL: &str = include_str!("../../../migrations/0001_v1_schema.sql");
+const V2_CHAT_SCHEMA_SQL: &str = include_str!("../../../migrations/0002_chat_channels.sql");
 
 fn next_monotonic_ulid() -> String {
     static GEN: OnceLock<Mutex<UlidGenerator>> = OnceLock::new();
@@ -89,6 +91,32 @@ pub struct StoredEvent {
     pub inferred_mode: Option<RunMode>,
     pub triage_reason: Option<String>,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxRecord {
+    pub id: i64,
+    pub run_id: String,
+    pub agent_id: String,
+    pub kind: String,
+    pub payload_json: String,
+    pub delivered_at: Option<i64>,
+    pub retry_count: i64,
+    pub next_attempt_at: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatThreadBinding {
+    pub run_id: String,
+    pub short_code: String,
+    pub plugin_id: String,
+    pub platform: String,
+    pub channel_id: String,
+    pub thread_id: String,
+    pub status_msg_id: Option<String>,
+    pub created_by_actor: Option<String>,
+    pub updated_at: i64,
 }
 
 /// Computes a tool-pairing-safe compaction split index `split_idx` over `steps` (`steps[..split_idx]`
@@ -236,6 +264,11 @@ impl StateStore {
             .context("failed to apply v1 SQLite WAL schema")?;
 
         migrate_agents_hearth_kind_if_needed(&writer).await?;
+
+        sqlx::raw_sql(V2_CHAT_SCHEMA_SQL)
+            .execute(&writer)
+            .await
+            .context("failed to apply v2 chat channels SQLite schema")?;
 
         // Automatically upgrade pre-existing state.db files created before `diff_preview` existed.
         let _ = sqlx::query("ALTER TABLE approvals ADD COLUMN diff_preview TEXT")
@@ -531,8 +564,32 @@ impl StateStore {
         repo_id: Option<&str>,
         initial_user_prompt: &str,
     ) -> Result<String> {
+        self.create_run_with_initial_turn_and_chat_origin(
+            agent_id,
+            trigger_event_id,
+            mode,
+            goal_summary,
+            repo_id,
+            initial_user_prompt,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_run_with_initial_turn_and_chat_origin(
+        &self,
+        agent_id: &str,
+        trigger_event_id: Option<&str>,
+        mode: RunMode,
+        goal_summary: &str,
+        repo_id: Option<&str>,
+        initial_user_prompt: &str,
+        chat_origin: Option<&ChatOriginMetadata>,
+    ) -> Result<String> {
         let now = Self::now_ms();
         let run_id = next_monotonic_ulid();
+        let short_code = run_short_code(&run_id);
         let init_turn = CanonicalTurn::user_text(initial_user_prompt);
         let content_json = serde_json::to_string(&init_turn)?;
         let idempotency_key = format!("init:{run_id}");
@@ -565,6 +622,28 @@ impl StateStore {
         .bind(now)
         .execute(&mut *tx)
         .await?;
+
+        if let Some(origin) = chat_origin {
+            sqlx::query(
+                "INSERT INTO chat_thread_bindings
+                    (run_id, short_code, plugin_id, platform, channel_id, thread_id, status_msg_id, created_by_actor, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8)
+                 ON CONFLICT(run_id, plugin_id, channel_id) DO UPDATE SET
+                    thread_id = CASE WHEN excluded.thread_id != '' THEN excluded.thread_id ELSE chat_thread_bindings.thread_id END,
+                    created_by_actor = COALESCE(excluded.created_by_actor, chat_thread_bindings.created_by_actor),
+                    updated_at = excluded.updated_at",
+            )
+            .bind(&run_id)
+            .bind(&short_code)
+            .bind(&origin.plugin_id)
+            .bind(&origin.platform)
+            .bind(&origin.channel_id)
+            .bind(&origin.thread_id)
+            .bind(&origin.created_by_actor)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         tx.commit().await?;
         Ok(run_id)
@@ -697,6 +776,7 @@ impl StateStore {
         let run_id: String = row.get("id");
         let mode_str: String = row.get("mode");
         let mode = RunMode::from_str(&mode_str)?;
+        let goal_summary: String = row.get("goal_summary");
 
         sqlx::query(
             "UPDATE runs
@@ -709,11 +789,21 @@ impl StateStore {
         .execute(&mut **tx)
         .await?;
 
+        Self::enqueue_run_started_outbox_in_tx(
+            tx,
+            &run_id,
+            agent_id,
+            mode.as_str(),
+            &goal_summary,
+            now,
+        )
+        .await?;
+
         Ok(Some(ActiveRun {
             id: run_id,
             agent_id: row.get("agent_id"),
             mode,
-            goal_summary: row.get("goal_summary"),
+            goal_summary,
             repo_id: row.get("repo_id"),
             worktree_branch: row.get("worktree_branch"),
             worktree_head_sha: row.get("worktree_head_sha"),
@@ -768,8 +858,56 @@ impl StateStore {
         Ok(())
     }
 
+    async fn enqueue_run_started_outbox_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run_id: &str,
+        agent_id: &str,
+        mode_str: &str,
+        goal_summary: &str,
+        now: i64,
+    ) -> Result<()> {
+        let already_started: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM notification_outbox WHERE run_id = ?1 AND kind = 'RUN_STARTED'",
+        )
+        .bind(run_id)
+        .fetch_one(&mut **tx)
+        .await?;
+
+        if already_started == 0 {
+            let payload_json = serde_json::to_string(&json!({
+                "run_id": run_id,
+                "agent_id": agent_id,
+                "mode": mode_str,
+                "goal": goal_summary,
+            }))?;
+            sqlx::query(
+                "INSERT INTO notification_outbox
+                    (run_id, agent_id, kind, payload_json, next_attempt_at, created_at)
+                 VALUES (?1, ?2, 'RUN_STARTED', ?3, 0, ?4)",
+            )
+            .bind(run_id)
+            .bind(agent_id)
+            .bind(&payload_json)
+            .bind(now)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Ok(())
+    }
+
     pub async fn transition_run_state(&self, run_id: &str, new_state: &str) -> Result<()> {
         let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+
+        let existing = sqlx::query(
+            "SELECT agent_id, mode, state, goal_summary
+             FROM runs
+             WHERE id = ?1",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
         sqlx::query(
             "UPDATE runs
              SET state = ?1, lease_expires_at = NULL, updated_at = ?2
@@ -778,8 +916,87 @@ impl StateStore {
         .bind(new_state)
         .bind(now)
         .bind(run_id)
-        .execute(&self.writer)
+        .execute(&mut *tx)
         .await?;
+
+        if let Some(run_row) = existing {
+            let agent_id: String = run_row.get("agent_id");
+            let mode_str: String = run_row.get("mode");
+            let prev_state: String = run_row.get("state");
+            let goal_summary: String = run_row.get("goal_summary");
+
+            if new_state == "RUNNING" {
+                Self::enqueue_run_started_outbox_in_tx(
+                    &mut tx,
+                    run_id,
+                    &agent_id,
+                    &mode_str,
+                    &goal_summary,
+                    now,
+                )
+                .await?;
+            } else if prev_state != new_state {
+                let outbox_kind = match new_state {
+                    "COMPLETED" => Some("RUN_COMPLETED"),
+                    "FAILED" => Some("RUN_FAILED"),
+                    "CANCELLED" => Some("RUN_CANCELLED"),
+                    _ => None,
+                };
+                if let Some(kind) = outbox_kind {
+                    let latest_model_json: Option<String> = sqlx::query_scalar(
+                        "SELECT content_json
+                         FROM run_steps
+                         WHERE run_id = ?1 AND kind = 'MODEL_TURN'
+                         ORDER BY seq DESC
+                         LIMIT 1",
+                    )
+                    .bind(run_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+
+                    let summary_markdown = latest_model_json
+                        .as_deref()
+                        .and_then(|raw| serde_json::from_str::<CanonicalTurn>(raw).ok())
+                        .map(|turn| {
+                            turn.blocks
+                                .into_iter()
+                                .filter_map(|b| match b {
+                                    ContentBlock::Text { text } if !text.trim().is_empty() => {
+                                        Some(text)
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("Run {new_state}: {goal_summary}"));
+
+                    let payload_json = serde_json::to_string(&json!({
+                        "run_id": run_id,
+                        "agent_id": &agent_id,
+                        "state": new_state,
+                        "goal": &goal_summary,
+                        "summary_markdown": summary_markdown,
+                    }))?;
+
+                    sqlx::query(
+                        "INSERT INTO notification_outbox
+                            (run_id, agent_id, kind, payload_json, next_attempt_at, created_at)
+                         VALUES (?1, ?2, ?3, ?4, 0, ?5)",
+                    )
+                    .bind(run_id)
+                    .bind(&agent_id)
+                    .bind(kind)
+                    .bind(&payload_json)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+
+        tx.commit().await?;
         Ok(())
     }
 
@@ -936,27 +1153,63 @@ impl StateStore {
 
         if drain_steering && turn.role == Role::User {
             let steering_rows = sqlx::query(
-                "SELECT id, author, message
-                 FROM run_steering
-                 WHERE run_id = ?1 AND consumed_by_seq IS NULL
-                 ORDER BY created_at ASC, id ASC",
+                "SELECT rs.id, rs.author, rs.message, csm.plugin_id, csm.channel_id, csm.message_id
+                 FROM run_steering rs
+                 LEFT JOIN chat_steering_messages csm ON csm.steering_id = rs.id
+                 WHERE rs.run_id = ?1 AND rs.consumed_by_seq IS NULL
+                 ORDER BY rs.created_at ASC, rs.id ASC",
             )
             .bind(run_id)
             .fetch_all(&mut *tx)
             .await?;
 
-            for srow in steering_rows {
-                let sid: String = srow.get("id");
-                let author: String = srow.get("author");
-                let msg: String = srow.get("message");
-                turn.blocks.push(ContentBlock::Text {
-                    text: format!("[USER STEERING ({author})]: {msg}"),
-                });
-                sqlx::query("UPDATE run_steering SET consumed_by_seq = ?1 WHERE id = ?2")
-                    .bind(next_seq)
-                    .bind(sid)
-                    .execute(&mut *tx)
-                    .await?;
+            if !steering_rows.is_empty() {
+                let run_agent_id: Option<String> =
+                    sqlx::query_scalar("SELECT agent_id FROM runs WHERE id = ?1")
+                        .bind(run_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+
+                for srow in steering_rows {
+                    let sid: String = srow.get("id");
+                    let author: String = srow.get("author");
+                    let msg: String = srow.get("message");
+                    let chat_plugin: Option<String> = srow.get("plugin_id");
+                    let chat_channel: Option<String> = srow.get("channel_id");
+                    let chat_msg_id: Option<String> = srow.get("message_id");
+
+                    turn.blocks.push(ContentBlock::Text {
+                        text: format!("[USER STEERING ({author})]: {msg}"),
+                    });
+                    sqlx::query("UPDATE run_steering SET consumed_by_seq = ?1 WHERE id = ?2")
+                        .bind(next_seq)
+                        .bind(&sid)
+                        .execute(&mut *tx)
+                        .await?;
+
+                    if let (Some(agent_id), Some(plugin_id), Some(channel_id), Some(message_id)) =
+                        (run_agent_id.as_deref(), chat_plugin, chat_channel, chat_msg_id)
+                    {
+                        let payload_json = serde_json::to_string(&json!({
+                            "steering_id": sid,
+                            "plugin_id": plugin_id,
+                            "channel_id": channel_id,
+                            "message_id": message_id,
+                            "consumed_by_seq": next_seq,
+                        }))?;
+                        sqlx::query(
+                            "INSERT INTO notification_outbox
+                                (run_id, agent_id, kind, payload_json, next_attempt_at, created_at)
+                             VALUES (?1, ?2, 'STEERING_CONSUMED', ?3, 0, ?4)",
+                        )
+                        .bind(run_id)
+                        .bind(agent_id)
+                        .bind(&payload_json)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
             }
         }
 
@@ -1071,10 +1324,11 @@ impl StateStore {
         let mut tx = self.writer.begin().await?;
 
         let steering_rows = sqlx::query(
-            "SELECT id, author, message
-             FROM run_steering
-             WHERE run_id = ?1 AND consumed_by_seq IS NULL
-             ORDER BY created_at ASC, id ASC",
+            "SELECT rs.id, rs.author, rs.message, csm.plugin_id, csm.channel_id, csm.message_id
+             FROM run_steering rs
+             LEFT JOIN chat_steering_messages csm ON csm.steering_id = rs.id
+             WHERE rs.run_id = ?1 AND rs.consumed_by_seq IS NULL
+             ORDER BY rs.created_at ASC, rs.id ASC",
         )
         .bind(run_id)
         .fetch_all(&mut *tx)
@@ -1084,6 +1338,12 @@ impl StateStore {
             tx.commit().await?;
             return Ok(None);
         }
+
+        let run_agent_id: Option<String> =
+            sqlx::query_scalar("SELECT agent_id FROM runs WHERE id = ?1")
+                .bind(run_id)
+                .fetch_optional(&mut *tx)
+                .await?;
 
         let next_seq: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_steps WHERE run_id = ?1",
@@ -1097,14 +1357,41 @@ impl StateStore {
             let sid: String = srow.get("id");
             let author: String = srow.get("author");
             let msg: String = srow.get("message");
+            let chat_plugin: Option<String> = srow.get("plugin_id");
+            let chat_channel: Option<String> = srow.get("channel_id");
+            let chat_msg_id: Option<String> = srow.get("message_id");
+
             blocks.push(ContentBlock::Text {
                 text: format!("[USER STEERING ({author})]: {msg}"),
             });
             sqlx::query("UPDATE run_steering SET consumed_by_seq = ?1 WHERE id = ?2")
                 .bind(next_seq)
-                .bind(sid)
+                .bind(&sid)
                 .execute(&mut *tx)
                 .await?;
+
+            if let (Some(agent_id), Some(plugin_id), Some(channel_id), Some(message_id)) =
+                (run_agent_id.as_deref(), chat_plugin, chat_channel, chat_msg_id)
+            {
+                let payload_json = serde_json::to_string(&json!({
+                    "steering_id": sid,
+                    "plugin_id": plugin_id,
+                    "channel_id": channel_id,
+                    "message_id": message_id,
+                    "consumed_by_seq": next_seq,
+                }))?;
+                sqlx::query(
+                    "INSERT INTO notification_outbox
+                        (run_id, agent_id, kind, payload_json, next_attempt_at, created_at)
+                     VALUES (?1, ?2, 'STEERING_CONSUMED', ?3, 0, ?4)",
+                )
+                .bind(run_id)
+                .bind(agent_id)
+                .bind(&payload_json)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
 
         let turn = CanonicalTurn {
@@ -1404,12 +1691,10 @@ impl StateStore {
         .execute(&mut *tx)
         .await?;
 
-        tx.commit().await?;
-
-        Ok(ApprovalItem {
+        let item = ApprovalItem {
             id: approval_id,
             run_id: run_id.to_string(),
-            agent_id,
+            agent_id: agent_id.clone(),
             step_seq,
             tool_use_id: tool_use_id.to_string(),
             tool_name: tool_name.to_string(),
@@ -1421,7 +1706,26 @@ impl StateStore {
             decided_at: None,
             expires_at,
             diff_preview: diff_preview.map(str::to_string),
-        })
+        };
+
+        if let Some(ref resolved_agent_id) = agent_id {
+            let outbox_payload = serde_json::to_string(&item)?;
+            sqlx::query(
+                "INSERT INTO notification_outbox
+                    (run_id, agent_id, kind, payload_json, next_attempt_at, created_at)
+                 VALUES (?1, ?2, 'APPROVAL_REQUESTED', ?3, 0, ?4)",
+            )
+            .bind(run_id)
+            .bind(resolved_agent_id)
+            .bind(&outbox_payload)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+
+        Ok(item)
     }
 
     pub async fn get_approval_decision(
@@ -1894,6 +2198,296 @@ impl StateStore {
                 snippet: r.get("snippet"),
             })
             .collect())
+    }
+
+    // ========================================================================
+    // 8. Chat Channel Bindings & Transactional Notification Outbox (`WP-8`)
+    // ========================================================================
+
+    pub async fn queue_chat_steering(
+        &self,
+        run_id: &str,
+        author: &str,
+        message: &str,
+        plugin_id: &str,
+        channel_id: &str,
+        source_msg_id: &str,
+    ) -> Result<(String, String)> {
+        let now = Self::now_ms();
+        let steering_id = next_monotonic_ulid();
+        let mut tx = self.writer.begin().await?;
+
+        let current_state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM runs WHERE id = ?1")
+                .bind(run_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(current_state) = current_state else {
+            bail!("run '{run_id}' not found");
+        };
+
+        sqlx::query(
+            "INSERT INTO run_steering (id, run_id, author, message, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(&steering_id)
+        .bind(run_id)
+        .bind(author)
+        .bind(message)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO chat_steering_messages (steering_id, run_id, plugin_id, channel_id, message_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(&steering_id)
+        .bind(run_id)
+        .bind(plugin_id)
+        .bind(channel_id)
+        .bind(source_msg_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let updated_state = if current_state == "SLEEPING" {
+            sqlx::query("UPDATE runs SET state = 'QUEUED', updated_at = ?1 WHERE id = ?2")
+                .bind(now)
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await?;
+            "QUEUED".to_string()
+        } else {
+            current_state
+        };
+
+        tx.commit().await?;
+        Ok((steering_id, updated_state))
+    }
+
+    pub async fn upsert_chat_thread_binding(&self, binding: &ChatThreadBinding) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "INSERT INTO chat_thread_bindings
+                (run_id, short_code, plugin_id, platform, channel_id, thread_id, status_msg_id, created_by_actor, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(run_id, plugin_id, channel_id) DO UPDATE SET
+                short_code = excluded.short_code,
+                platform = excluded.platform,
+                thread_id = CASE
+                    WHEN excluded.thread_id != '' THEN excluded.thread_id
+                    ELSE chat_thread_bindings.thread_id
+                END,
+                status_msg_id = COALESCE(excluded.status_msg_id, chat_thread_bindings.status_msg_id),
+                created_by_actor = COALESCE(excluded.created_by_actor, chat_thread_bindings.created_by_actor),
+                updated_at = excluded.updated_at",
+        )
+        .bind(&binding.run_id)
+        .bind(&binding.short_code)
+        .bind(&binding.plugin_id)
+        .bind(&binding.platform)
+        .bind(&binding.channel_id)
+        .bind(&binding.thread_id)
+        .bind(binding.status_msg_id.as_deref())
+        .bind(binding.created_by_actor.as_deref())
+        .bind(now)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_chat_bindings_for_run(&self, run_id: &str) -> Result<Vec<ChatThreadBinding>> {
+        let rows = sqlx::query(
+            "SELECT run_id, short_code, plugin_id, platform, channel_id, thread_id,
+                    status_msg_id, created_by_actor, updated_at
+             FROM chat_thread_bindings
+             WHERE run_id = ?1
+             ORDER BY plugin_id ASC, channel_id ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        Ok(rows.iter().map(Self::decode_chat_thread_binding).collect())
+    }
+
+    pub async fn find_chat_binding_by_thread(
+        &self,
+        plugin_id: &str,
+        channel_id: &str,
+        thread_or_msg_id: &str,
+    ) -> Result<Option<ChatThreadBinding>> {
+        if thread_or_msg_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT run_id, short_code, plugin_id, platform, channel_id, thread_id,
+                    status_msg_id, created_by_actor, updated_at
+             FROM chat_thread_bindings
+             WHERE plugin_id = ?1
+               AND channel_id = ?2
+               AND (thread_id = ?3 OR status_msg_id = ?3)
+             ORDER BY updated_at DESC
+             LIMIT 1",
+        )
+        .bind(plugin_id)
+        .bind(channel_id)
+        .bind(thread_or_msg_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        Ok(row.as_ref().map(Self::decode_chat_thread_binding))
+    }
+
+    pub async fn find_chat_binding_by_short_code(
+        &self,
+        plugin_id: Option<&str>,
+        channel_id: Option<&str>,
+        short_code: &str,
+    ) -> Result<Option<ChatThreadBinding>> {
+        let normalized = short_code.trim().to_ascii_uppercase();
+        let row = sqlx::query(
+            "SELECT run_id, short_code, plugin_id, platform, channel_id, thread_id,
+                    status_msg_id, created_by_actor, updated_at
+             FROM chat_thread_bindings
+             WHERE short_code = ?1
+             ORDER BY CASE
+                 WHEN (?2 IS NOT NULL AND plugin_id = ?2 AND ?3 IS NOT NULL AND channel_id = ?3) THEN 0
+                 WHEN (?2 IS NOT NULL AND plugin_id = ?2) THEN 1
+                 ELSE 2
+             END ASC,
+             updated_at DESC
+             LIMIT 1",
+        )
+        .bind(&normalized)
+        .bind(plugin_id)
+        .bind(channel_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        Ok(row.as_ref().map(Self::decode_chat_thread_binding))
+    }
+
+    fn decode_chat_thread_binding(r: &SqliteRow) -> ChatThreadBinding {
+        ChatThreadBinding {
+            run_id: r.get("run_id"),
+            short_code: r.get("short_code"),
+            plugin_id: r.get("plugin_id"),
+            platform: r.get("platform"),
+            channel_id: r.get("channel_id"),
+            thread_id: r.get("thread_id"),
+            status_msg_id: r.get("status_msg_id"),
+            created_by_actor: r.get("created_by_actor"),
+            updated_at: r.get("updated_at"),
+        }
+    }
+
+    pub async fn record_chat_approval_message(
+        &self,
+        plugin_id: &str,
+        channel_id: &str,
+        message_id: &str,
+        approval_id: &str,
+        run_id: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO chat_approval_messages
+                (plugin_id, channel_id, message_id, approval_id, run_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(plugin_id, channel_id, message_id) DO UPDATE SET
+                approval_id = excluded.approval_id,
+                run_id = excluded.run_id",
+        )
+        .bind(plugin_id)
+        .bind(channel_id)
+        .bind(message_id)
+        .bind(approval_id)
+        .bind(run_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn find_chat_approval_by_message(
+        &self,
+        plugin_id: &str,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<Option<(String, String)>> {
+        if message_id.trim().is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query(
+            "SELECT approval_id, run_id
+             FROM chat_approval_messages
+             WHERE plugin_id = ?1 AND channel_id = ?2 AND message_id = ?3",
+        )
+        .bind(plugin_id)
+        .bind(channel_id)
+        .bind(message_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        Ok(row.map(|r| (r.get("approval_id"), r.get("run_id"))))
+    }
+
+    pub async fn list_due_outbox(&self, now_ms: i64, limit: i64) -> Result<Vec<OutboxRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, run_id, agent_id, kind, payload_json, delivered_at,
+                    retry_count, next_attempt_at, created_at
+             FROM notification_outbox
+             WHERE delivered_at IS NULL AND next_attempt_at <= ?1
+             ORDER BY id ASC
+             LIMIT ?2",
+        )
+        .bind(now_ms)
+        .bind(limit.max(1))
+        .fetch_all(&self.reader)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| OutboxRecord {
+                id: r.get("id"),
+                run_id: r.get("run_id"),
+                agent_id: r.get("agent_id"),
+                kind: r.get("kind"),
+                payload_json: r.get("payload_json"),
+                delivered_at: r.get("delivered_at"),
+                retry_count: r.get("retry_count"),
+                next_attempt_at: r.get("next_attempt_at"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn mark_outbox_delivered(&self, outbox_id: i64) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query("UPDATE notification_outbox SET delivered_at = ?1 WHERE id = ?2")
+            .bind(now)
+            .bind(outbox_id)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn schedule_outbox_retry(
+        &self,
+        outbox_id: i64,
+        retry_count: i64,
+        next_attempt_at: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE notification_outbox
+             SET retry_count = ?1, next_attempt_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(retry_count)
+        .bind(next_attempt_at)
+        .bind(outbox_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
     }
 }
 

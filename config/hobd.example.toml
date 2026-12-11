@@ -67,6 +67,27 @@ compaction_trigger_ratio = 0.75
 # call_timeout_ms = 30000
 # schema_cache_ttl_sec = 3600
 # max_output_bytes = 16384
+#
+# # --- Chat Channel MCP Plugins (WP-8: Slack / Discord / WhatsApp / Matrix) ---
+# [mcp_plugins.slack_chat]
+# transport = "stdio"
+# command = "node"
+# args = ["/opt/hob-plugins/mcp-slack/dist/index.js"]
+# chat_platform = "slack"                    # Pins actor identities to 'slack:<actor_id>'
+# supports_live_edits = true                 # Coalesced 3s live status card edits
+# env_passthrough = ["PATH"]
+# [mcp_plugins.slack_chat.env_from_host]
+# SLACK_APP_TOKEN = "HOB_SLACK_APP_TOKEN"
+# SLACK_BOT_TOKEN = "HOB_SLACK_BOT_TOKEN"
+#
+# [chat]
+# status_edit_interval_ms = 3000
+# diff_preview_max_chars = 1800
+#
+# [chat.rbac]
+# approvers = ["slack:U049XYZ123", "whatsapp:+16035550199"]
+# steerers = ["slack:U051TEAMMATE"]
+# viewers = ["*"]
 
 # --- Agent (Hob) Definitions ---
 [[agents]]
@@ -116,6 +137,10 @@ docs_globs = ["README.md", "docs/**/*.md", "ARCHITECTURE.md"]
 # readonly_tools = ["get_*", "list_*", "search_*"]
 # expose_tools = ["get_*", "list_*", "search_*", "create_comment", "update_issue"]
 # trust_readonly_annotations = false         # Require explicit `readonly_tools` allowlist unless opted in
+#
+# [agents.chat]
+# announce_channels = ["slack_chat:C06ABC123"]
+# mention_approvers_on_gate = true
 
 [agents.policy]
 # Host MCP plugin tools use `mcp.<plugin_id>.<tool>` globs (e.g. "mcp.linear.*", "mcp.linear.get_*",

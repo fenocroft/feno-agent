@@ -1,5 +1,6 @@
 use crate::{
     HearthManager,
+    chat::ChatCoordinator,
     ingress::{IngressEngine, IngressError, webhooks::build_webhook_router},
     orchestrator::{Orchestrator, OrchestratorError},
     store::StateStore,
@@ -18,11 +19,11 @@ use axum::{
 };
 use hob_protocol::{
     ApprovalDecisionRequest, ApprovalDecisionResponse, CancelRunResponse, DaemonConfig,
-    HealthResponse, ListApprovalsResponse, ListRunsQuery, ListRunsResponse, PostEventRequest,
-    PostEventResponse, RunDetailResponse, RunEventsQuery, RunStreamEvent, SteerRequest,
-    SteerResponse, expand_path,
+    HealthResponse, InboundChatNotificationParams, ListApprovalsResponse, ListRunsQuery,
+    ListRunsResponse, PostEventRequest, PostEventResponse, RunDetailResponse, RunEventsQuery,
+    RunStreamEvent, SteerRequest, SteerResponse, VerifiedInboundChatEvent, expand_path,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -47,6 +48,7 @@ pub struct ControlState {
     pub ingress: Arc<IngressEngine>,
     pub orchestrator: Arc<Orchestrator>,
     pub hearth: Arc<dyn HearthManager>,
+    pub chat: Option<Arc<ChatCoordinator>>,
     pub started_at: Instant,
 }
 
@@ -62,8 +64,14 @@ impl ControlState {
             ingress,
             orchestrator,
             hearth,
+            chat: None,
             started_at: Instant::now(),
         }
+    }
+
+    pub fn with_chat_coordinator(mut self, chat: Arc<ChatCoordinator>) -> Self {
+        self.chat = Some(chat);
+        self
     }
 }
 
@@ -135,11 +143,14 @@ fn build_control_router_with_webhook_env(
         daemon_webhook_secret_env,
         false,
     );
-    build_cli_control_routes(state).merge(webhooks)
+    let chat_routes = build_chat_inbound_router(Arc::clone(&state), false);
+    build_cli_control_routes(state)
+        .merge(webhooks)
+        .merge(chat_routes)
 }
 
 /// Builds the unauthenticated `axum::Router` (suitable for `0600` Unix domain socket listeners and
-/// in-process tests), including `/v1/webhooks/{forge}`.
+/// in-process tests), including `/v1/webhooks/{forge}` and `/v1/chat/inbound`.
 pub fn build_control_router(state: Arc<ControlState>) -> Router {
     build_control_router_with_webhook_env(state, None)
 }
@@ -166,7 +177,8 @@ fn build_authenticated_control_router_with_webhook_env(
         daemon_webhook_secret_env,
         true,
     );
-    authed_cli.merge(webhooks)
+    let chat_routes = build_chat_inbound_router(state, true);
+    authed_cli.merge(webhooks).merge(chat_routes)
 }
 
 /// Wraps the CLI control endpoints in a constant-time (`subtle::ConstantTimeEq`)
@@ -770,4 +782,102 @@ async fn handle_decide_approval(
     }
 
     Ok(Json(resp))
+}
+
+#[derive(Clone)]
+struct ChatInboundRouteState {
+    control: Arc<ControlState>,
+    require_plugin_token: bool,
+}
+
+fn build_chat_inbound_router(state: Arc<ControlState>, require_plugin_token: bool) -> Router {
+    Router::new()
+        .route("/v1/chat/inbound", post(handle_post_chat_inbound))
+        .with_state(ChatInboundRouteState {
+            control: state,
+            require_plugin_token,
+        })
+}
+
+async fn handle_post_chat_inbound(
+    State(route_state): State<ChatInboundRouteState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let Some(ref chat_coord) = route_state.control.chat else {
+        return Err(ApiError::NotFound(
+            "chat channel coordinator is not enabled".to_string(),
+        ));
+    };
+
+    let plugin_id = headers
+        .get("x-hob-plugin-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest("missing required 'X-Hob-Plugin-Id' header".to_string())
+        })?;
+
+    let mcp_plugins = chat_coord.mcp_plugins();
+    let Some(plugin_cfg) = mcp_plugins.plugin_config(plugin_id) else {
+        return Err(ApiError::NotFound(format!(
+            "unknown chat MCP plugin '{plugin_id}'"
+        )));
+    };
+    let Some(ref pinned_platform) = plugin_cfg.chat_platform else {
+        return Err(ApiError::BadRequest(format!(
+            "MCP plugin '{plugin_id}' is not configured with chat_platform"
+        )));
+    };
+
+    let provided_tok = headers
+        .get("x-hob-plugin-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if route_state.require_plugin_token || provided_tok.is_some() {
+        let Some(expected_tok) = mcp_plugins.plugin_inbound_token(plugin_id) else {
+            return Err(ApiError::Unauthorized(
+                "plugin inbound token unavailable".to_string(),
+            ));
+        };
+        let Some(candidate) = provided_tok else {
+            return Err(ApiError::Unauthorized(
+                "missing 'X-Hob-Plugin-Token' header".to_string(),
+            ));
+        };
+        let expected_hash: [u8; 32] = Sha256::digest(expected_tok.as_bytes()).into();
+        let candidate_hash: [u8; 32] = Sha256::digest(candidate.as_bytes()).into();
+        if !bool::from(candidate_hash.ct_eq(&expected_hash)) {
+            return Err(ApiError::Unauthorized(
+                "invalid 'X-Hob-Plugin-Token' header".to_string(),
+            ));
+        }
+    }
+
+    let params_val = body.get("params").cloned().unwrap_or(body);
+    let raw_params: InboundChatNotificationParams = serde_json::from_value(params_val)
+        .map_err(|err| ApiError::BadRequest(format!("invalid inbound chat payload: {err}")))?;
+
+    if let Some(ref claimed) = raw_params.platform
+        && claimed.trim() != pinned_platform
+    {
+        warn!(
+            plugin = %plugin_id,
+            claimed_platform = %claimed,
+            pinned_platform = %pinned_platform,
+            "HTTP chat MCP plugin attempted platform spoofing; overriding to pinned chat_platform"
+        );
+    }
+
+    let verified = VerifiedInboundChatEvent::from_raw(plugin_id, pinned_platform, raw_params);
+    chat_coord
+        .inbound_sender()
+        .send(verified)
+        .await
+        .map_err(|_| ApiError::Internal("chat inbound channel closed".to_string()))?;
+
+    Ok((StatusCode::ACCEPTED, Json(json!({ "accepted": true }))))
 }

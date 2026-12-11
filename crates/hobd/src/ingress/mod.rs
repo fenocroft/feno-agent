@@ -4,8 +4,8 @@ pub mod webhooks;
 use crate::{ModelProvider, store::StateStore};
 use anyhow::{Context, Result, anyhow, bail};
 use hob_protocol::{
-    AgentConfig, CanonicalTurn, ContentBlock, ContextPayload, HobConfig, PostEventRequest,
-    PostEventResponse, RunMode, TriageVerdict, expand_path,
+    AgentConfig, CanonicalTurn, ChatOriginMetadata, ContentBlock, ContextPayload, HobConfig,
+    PostEventRequest, PostEventResponse, RunMode, TriageVerdict, expand_path,
 };
 use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
@@ -175,16 +175,18 @@ impl IngressEngine {
 
             let (goal_summary, repo_id, initial_prompt) =
                 build_run_seed(&slot.config, &source, req.goal.as_deref(), &req.payload, None);
+            let chat_origin = extract_chat_origin(&req.payload);
 
             let run_id = self
                 .store
-                .create_run_with_initial_turn(
+                .create_run_with_initial_turn_and_chat_origin(
                     &req.agent_id,
                     Some(&event_id),
                     mode,
                     &goal_summary,
                     repo_id.as_deref(),
                     &initial_prompt,
+                    chat_origin.as_ref(),
                 )
                 .await?;
 
@@ -340,16 +342,18 @@ impl IngressEngine {
 
         let (goal_summary, repo_id, initial_prompt) =
             build_run_seed(&slot.config, source, explicit_goal, payload, Some(&verdict));
+        let chat_origin = extract_chat_origin(payload);
 
         let run_id = self
             .store
-            .create_run_with_initial_turn(
+            .create_run_with_initial_turn_and_chat_origin(
                 &slot.config.id,
                 Some(event_id),
                 verdict.mode,
                 &goal_summary,
                 repo_id.as_deref(),
                 &initial_prompt,
+                chat_origin.as_ref(),
             )
             .await?;
 
@@ -403,6 +407,12 @@ fn strip_markdown_fences(s: &str) -> &str {
         return without_close.trim();
     }
     t
+}
+
+fn extract_chat_origin(payload: &Value) -> Option<ChatOriginMetadata> {
+    payload
+        .get("_hob_chat_origin")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
 }
 
 fn build_run_seed(
@@ -539,6 +549,7 @@ mod tests {
             },
             repos: vec![],
             mcp: vec![],
+            chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into()],
                 require_approval: vec![],

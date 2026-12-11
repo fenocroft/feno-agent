@@ -1,7 +1,10 @@
-use super::{HOST_MCP_PROTOCOL_VERSION, McpTransport};
+use super::{HOST_MCP_PROTOCOL_VERSION, InboundChatSink, McpTransport};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use hob_protocol::McpPluginConfig;
+use hob_protocol::{
+    InboundChatNotificationParams, METHOD_CHAT_INBOUND_NOTIFICATION, McpPluginConfig,
+    VerifiedInboundChatEvent,
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -273,6 +276,7 @@ pub struct StdioMcpTransport {
     plugin_id: String,
     cfg: McpPluginConfig,
     backoff_override: Option<Duration>,
+    inbound_chat_sink: InboundChatSink,
     next_req_id: AtomicU64,
     crash_tracker: Arc<StdMutex<CrashState>>,
     session: TokioMutex<Option<Arc<StdioSession>>>,
@@ -286,14 +290,13 @@ impl StdioMcpTransport {
             .as_deref()
             .is_some_and(|c| !c.trim().is_empty());
         if !has_cmd {
-            bail!(
-                "MCP stdio plugin '{plugin_id}' requires a non-empty 'command'"
-            );
+            bail!("MCP stdio plugin '{plugin_id}' requires a non-empty 'command'");
         }
         Ok(Self {
             plugin_id,
             cfg,
             backoff_override: None,
+            inbound_chat_sink: Arc::new(StdMutex::new(None)),
             next_req_id: AtomicU64::new(10),
             crash_tracker: Arc::new(StdMutex::new(CrashState::default())),
             session: TokioMutex::new(None),
@@ -302,6 +305,11 @@ impl StdioMcpTransport {
 
     pub fn with_backoff_override(mut self, delay: Duration) -> Self {
         self.backoff_override = Some(delay);
+        self
+    }
+
+    pub fn with_inbound_chat_sink(mut self, sink: InboundChatSink) -> Self {
+        self.inbound_chat_sink = sink;
         self
     }
 
@@ -334,7 +342,9 @@ impl StdioMcpTransport {
                     self.plugin_id
                 );
             }
-            let val = std::env::var(host_trimmed).ok().filter(|v| !v.trim().is_empty());
+            let val = std::env::var(host_trimmed)
+                .ok()
+                .filter(|v| !v.trim().is_empty());
             let Some(resolved) = val else {
                 bail!(
                     "MCP stdio plugin '{}' requires host environment variable '{}' (mapped to '{}'), which is missing or empty",
@@ -434,6 +444,8 @@ impl StdioMcpTransport {
 
         let stdout_task = Self::spawn_stdout_reader(
             self.plugin_id.clone(),
+            self.cfg.chat_platform.clone(),
+            Arc::clone(&self.inbound_chat_sink),
             stdout,
             Arc::clone(&stdin_shared),
             Arc::clone(&alive),
@@ -501,7 +513,6 @@ impl StdioMcpTransport {
         .await;
 
         if let Err(err) = init_res {
-            // Ensure failure count is recorded if not already recorded by stdout EOF.
             StdioSession::mark_dead_and_fail_pending(
                 &self.plugin_id,
                 &session.alive,
@@ -521,6 +532,8 @@ impl StdioMcpTransport {
     #[allow(clippy::too_many_arguments)]
     fn spawn_stdout_reader(
         plugin_id: String,
+        pinned_chat_platform: Option<String>,
+        inbound_chat_sink: InboundChatSink,
         stdout: ChildStdout,
         stdin: Arc<TokioMutex<Option<ChildStdin>>>,
         alive: Arc<AtomicBool>,
@@ -548,7 +561,15 @@ impl StdioMcpTransport {
                             );
                             continue;
                         };
-                        Self::handle_inbound_message(&plugin_id, &msg, &stdin, &in_flight).await;
+                        Self::handle_inbound_message(
+                            &plugin_id,
+                            pinned_chat_platform.as_deref(),
+                            &inbound_chat_sink,
+                            &msg,
+                            &stdin,
+                            &in_flight,
+                        )
+                        .await;
                     }
                     Err(err) => {
                         warn!(
@@ -575,11 +596,13 @@ impl StdioMcpTransport {
 
     async fn handle_inbound_message(
         plugin_id: &str,
+        pinned_chat_platform: Option<&str>,
+        inbound_chat_sink: &InboundChatSink,
         msg: &Value,
         stdin: &TokioMutex<Option<ChildStdin>>,
         in_flight: &StdMutex<InFlightMap>,
     ) {
-        // Handle server-initiated requests (e.g. `ping`) so strict MCP servers never block.
+        // Demultiplex server-initiated requests and notifications from in-flight RPC responses.
         if let Some(method) = msg.get("method").and_then(Value::as_str) {
             if let Some(id_val) = msg.get("id")
                 && !id_val.is_null()
@@ -607,6 +630,62 @@ impl StdioMcpTransport {
                         let _ = w.write_all(&raw).await;
                         let _ = w.flush().await;
                     }
+                }
+                return;
+            }
+
+            if method == METHOD_CHAT_INBOUND_NOTIFICATION {
+                let Some(pinned_platform) = pinned_chat_platform else {
+                    warn!(
+                        plugin = %plugin_id,
+                        "Ignoring notifications/hob.chat.inbound from non-chat MCP plugin (missing chat_platform)"
+                    );
+                    return;
+                };
+                let Some(params_val) = msg.get("params") else {
+                    warn!(
+                        plugin = %plugin_id,
+                        "Ignoring notifications/hob.chat.inbound missing 'params' object"
+                    );
+                    return;
+                };
+                let raw_params: InboundChatNotificationParams =
+                    match serde_json::from_value(params_val.clone()) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            warn!(
+                                plugin = %plugin_id,
+                                error = %err,
+                                "Dropping malformed notifications/hob.chat.inbound payload"
+                            );
+                            return;
+                        }
+                    };
+
+                if let Some(ref claimed) = raw_params.platform
+                    && claimed.trim() != pinned_platform
+                {
+                    warn!(
+                        plugin = %plugin_id,
+                        claimed_platform = %claimed,
+                        pinned_platform = %pinned_platform,
+                        "Chat MCP plugin attempted platform spoofing; overriding to pinned chat_platform"
+                    );
+                }
+
+                let verified =
+                    VerifiedInboundChatEvent::from_raw(plugin_id, pinned_platform, raw_params);
+                let sender_opt = inbound_chat_sink
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(tx) = sender_opt
+                    && tx.send(verified).await.is_err()
+                {
+                    warn!(
+                        plugin = %plugin_id,
+                        "ChatCoordinator inbound channel closed; dropping inbound chat notification"
+                    );
                 }
             }
             return;
@@ -656,9 +735,7 @@ impl StdioMcpTransport {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_empty();
-                if no_pending
-                    && let Ok(Some(_status)) = existing.child.lock().await.try_wait()
-                {
+                if no_pending && let Ok(Some(_status)) = existing.child.lock().await.try_wait() {
                     StdioSession::mark_dead_and_fail_pending(
                         &self.plugin_id,
                         &existing.alive,
@@ -713,6 +790,11 @@ impl StdioMcpTransport {
 
 #[async_trait]
 impl McpTransport for StdioMcpTransport {
+    async fn ensure_connected(&self) -> Result<()> {
+        let _ = self.ensure_session().await?;
+        Ok(())
+    }
+
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let session = self.ensure_session().await?;
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);

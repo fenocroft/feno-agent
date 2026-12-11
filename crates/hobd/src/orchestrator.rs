@@ -1,0 +1,1142 @@
+use crate::{
+    ContextProvider, HearthManager, ModelProvider, PolicyDecision, PolicyEvaluator,
+    ToolCallContext, ToolRouter,
+    policy::{GlobPolicyEvaluator, fire_notify_webhooks, primary_workspace_dir},
+    providers::{compute_static_prefix_sha, format_prompt_cache_key},
+    store::{ActiveRun, ActiveStep, StateStore, compute_safe_compaction_split},
+};
+use anyhow::{Context, Result, anyhow, bail};
+use hob_protocol::{
+    AgentConfig, CanonicalTurn, CancelRunResponse, ContentBlock, ContextPayload, HobConfig,
+    ModelProfileConfig, Role, RunMode, RunStepDto, RunStreamEvent, StopReason, expand_path,
+};
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use thiserror::Error;
+use tokio::{
+    sync::{Mutex, Notify, broadcast},
+    task::JoinHandle,
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, info, warn};
+
+const DEFAULT_EVENT_BUS_CAPACITY: usize = 1024;
+
+type ExtractedToolCall = (String, String, Value);
+
+#[derive(Debug, Error)]
+pub enum OrchestratorError {
+    #[error("run '{0}' not found")]
+    RunNotFound(String),
+    #[error("{0:#}")]
+    Internal(#[from] anyhow::Error),
+}
+
+pub struct AgentOrchestratorProfile {
+    pub agent: AgentConfig,
+    pub system_instructions: String,
+    pub worker_model: Arc<dyn ModelProvider>,
+    pub worker_profile: ModelProfileConfig,
+    pub compactor_model: Arc<dyn ModelProvider>,
+    pub compactor_profile: ModelProfileConfig,
+    pub escalation_model: Option<Arc<dyn ModelProvider>>,
+    pub escalation_profile: Option<ModelProfileConfig>,
+    pub policy: Arc<dyn PolicyEvaluator>,
+}
+
+/// Loads `agent.system_prompt_file` from disk, falling back to default instructions if absent.
+pub fn load_system_instructions(agent: &AgentConfig) -> String {
+    let path = expand_path(&agent.system_prompt_file);
+    match std::fs::read_to_string(&path) {
+        Ok(contents) if !contents.trim().is_empty() => contents,
+        Ok(_) => default_system_instructions(&agent.id),
+        Err(_) => default_system_instructions(&agent.id),
+    }
+}
+
+fn default_system_instructions(agent_id: &str) -> String {
+    format!(
+        "You are {agent_id}, a careful background software engineering agent running in hobd. \
+         Verify assumptions with read/search tools, keep changes minimal and well-tested, \
+         and respect all house-rule approval boundaries."
+    )
+}
+
+pub struct Orchestrator {
+    store: StateStore,
+    agents: HashMap<String, Arc<AgentOrchestratorProfile>>,
+    agent_order: Vec<String>,
+    context: Arc<dyn ContextProvider>,
+    hearth: Arc<dyn HearthManager>,
+    tool_router: Arc<dyn ToolRouter>,
+    workspace_root: PathBuf,
+    http_client: Client,
+    wake_signal: Arc<Notify>,
+    event_bus: broadcast::Sender<RunStreamEvent>,
+    active_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    active_workers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+}
+
+impl Orchestrator {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        store: StateStore,
+        profiles: Vec<AgentOrchestratorProfile>,
+        context: Arc<dyn ContextProvider>,
+        hearth: Arc<dyn HearthManager>,
+        tool_router: Arc<dyn ToolRouter>,
+        workspace_root: PathBuf,
+        http_client: Client,
+        wake_signal: Arc<Notify>,
+    ) -> Self {
+        let mut agents = HashMap::with_capacity(profiles.len());
+        let mut agent_order = Vec::with_capacity(profiles.len());
+        for profile in profiles {
+            let id = profile.agent.id.clone();
+            agent_order.push(id.clone());
+            agents.insert(id, Arc::new(profile));
+        }
+        let (event_bus, _) = broadcast::channel(DEFAULT_EVENT_BUS_CAPACITY);
+
+        Self {
+            store,
+            agents,
+            agent_order,
+            context,
+            hearth,
+            tool_router,
+            workspace_root,
+            http_client,
+            wake_signal,
+            event_bus,
+            active_cancellations: Arc::new(Mutex::new(HashMap::new())),
+            active_workers: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_config(
+        store: StateStore,
+        cfg: &HobConfig,
+        providers: &HashMap<String, Arc<dyn ModelProvider>>,
+        context: Arc<dyn ContextProvider>,
+        hearth: Arc<dyn HearthManager>,
+        tool_router: Arc<dyn ToolRouter>,
+        http_client: Client,
+        wake_signal: Arc<Notify>,
+    ) -> Result<Self> {
+        let mut profiles = Vec::with_capacity(cfg.agents.len());
+        for agent in &cfg.agents {
+            let worker_model = providers
+                .get(&agent.worker_model)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "agent '{}' worker_model '{}' missing from provider registry",
+                        agent.id,
+                        agent.worker_model
+                    )
+                })?;
+            let worker_profile = cfg
+                .models
+                .get(&agent.worker_model)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "agent '{}' worker_model '{}' missing from config models",
+                        agent.id,
+                        agent.worker_model
+                    )
+                })?;
+
+            let comp_name = agent.effective_compactor_model();
+            let compactor_model = providers.get(comp_name).cloned().ok_or_else(|| {
+                anyhow!(
+                    "agent '{}' compactor_model '{}' missing from provider registry",
+                    agent.id,
+                    comp_name
+                )
+            })?;
+            let compactor_profile = cfg.models.get(comp_name).cloned().ok_or_else(|| {
+                anyhow!(
+                    "agent '{}' compactor_model '{}' missing from config models",
+                    agent.id,
+                    comp_name
+                )
+            })?;
+
+            let (escalation_model, escalation_profile) =
+                if let Some(esc_name) = agent.escalation_model.as_deref() {
+                    let prov = providers.get(esc_name).cloned().ok_or_else(|| {
+                        anyhow!(
+                            "agent '{}' escalation_model '{}' missing from provider registry",
+                            agent.id,
+                            esc_name
+                        )
+                    })?;
+                    let prof = cfg.models.get(esc_name).cloned().ok_or_else(|| {
+                        anyhow!(
+                            "agent '{}' escalation_model '{}' missing from config models",
+                            agent.id,
+                            esc_name
+                        )
+                    })?;
+                    (Some(prov), Some(prof))
+                } else {
+                    (None, None)
+                };
+
+            let policy: Arc<dyn PolicyEvaluator> =
+                Arc::new(GlobPolicyEvaluator::from_config(&agent.policy)?);
+            let system_instructions = load_system_instructions(agent);
+
+            profiles.push(AgentOrchestratorProfile {
+                agent: agent.clone(),
+                system_instructions,
+                worker_model,
+                worker_profile,
+                compactor_model,
+                compactor_profile,
+                escalation_model,
+                escalation_profile,
+                policy,
+            });
+        }
+
+        Ok(Self::new(
+            store,
+            profiles,
+            context,
+            hearth,
+            tool_router,
+            expand_path(&cfg.daemon.worktree_dir),
+            http_client,
+            wake_signal,
+        ))
+    }
+
+    pub fn wake_signal(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake_signal)
+    }
+
+    pub fn notify(&self) {
+        self.wake_signal.notify_waiters();
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<RunStreamEvent> {
+        self.event_bus.subscribe()
+    }
+
+    pub fn publish_event(&self, event: RunStreamEvent) {
+        let _ = self.event_bus.send(event);
+    }
+
+    fn publish_state_changed(&self, run_id: &str, state: &str) {
+        self.publish_event(RunStreamEvent::StateChanged {
+            run_id: run_id.to_string(),
+            state: state.to_string(),
+            updated_at: StateStore::now_ms(),
+        });
+    }
+
+    async fn publish_step_committed(&self, step: RunStepDto) {
+        let (prompt_tokens, cached_tokens, completion_tokens) = match self
+            .store
+            .get_run_summary(&step.run_id)
+            .await
+        {
+            Ok(Some(sum)) => (sum.prompt_tokens, sum.cached_tokens, sum.completion_tokens),
+            _ => (0, 0, 0),
+        };
+        self.publish_event(RunStreamEvent::StepCommitted {
+            step,
+            prompt_tokens,
+            cached_tokens,
+            completion_tokens,
+        });
+    }
+
+    /// Trips the per-run `CancellationToken` (which propagates MCP `notifications/cancelled` to
+    /// `hob-hearth` if a guest tool is executing), updates `runs.state = 'CANCELLED'`, and emits
+    /// `RunStreamEvent::StateChanged`.
+    pub async fn cancel_run(
+        &self,
+        run_id: &str,
+    ) -> std::result::Result<CancelRunResponse, OrchestratorError> {
+        let summary = self
+            .store
+            .get_run_summary(run_id)
+            .await?
+            .ok_or_else(|| OrchestratorError::RunNotFound(run_id.to_string()))?;
+
+        if let Some(token) = self.active_cancellations.lock().await.get(run_id).cloned() {
+            token.cancel();
+        }
+
+        let final_state = if matches!(
+            summary.state.as_str(),
+            "COMPLETED" | "FAILED" | "CANCELLED"
+        ) {
+            summary.state
+        } else {
+            self.store.transition_run_state(run_id, "CANCELLED").await?;
+            self.publish_state_changed(run_id, "CANCELLED");
+            self.wake_signal.notify_waiters();
+            "CANCELLED".to_string()
+        };
+
+        Ok(CancelRunResponse {
+            run_id: run_id.to_string(),
+            state: final_state,
+        })
+    }
+
+    /// Abruptly aborts all in-flight worker tasks without running graceful state transitions,
+    /// simulating an unexpected `SIGKILL` daemon crash in integration tests.
+    pub async fn abort_in_flight_for_crash_simulation(&self) {
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.active_workers.lock().await;
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+        self.active_cancellations.lock().await.clear();
+    }
+
+    /// Runs the crash-only multi-agent run scheduler until `shutdown` is cancelled.
+    pub async fn serve(self: Arc<Self>, shutdown: CancellationToken) -> Result<()> {
+        loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
+
+            // Register wakeup interest BEFORE querying SQLite so signals arriving during claims
+            // are never missed.
+            let notified = self.wake_signal.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let mut spawned_any = false;
+            for agent_id in &self.agent_order {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                let Some(profile) = self.agents.get(agent_id).cloned() else {
+                    continue;
+                };
+
+                loop {
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
+                    let claimed = self
+                        .store
+                        .claim_next_run_for_agent(
+                            agent_id,
+                            profile.agent.hearth.max_ephemeral_workers,
+                            profile.agent.lease_ms,
+                        )
+                        .await?;
+
+                    let Some(run) = claimed else {
+                        break;
+                    };
+
+                    // In-process active-run guard: never double-spawn a run that is still
+                    // executing in this process.
+                    let user_cancel = {
+                        let mut active = self.active_cancellations.lock().await;
+                        if active.contains_key(&run.id) {
+                            continue;
+                        }
+                        let tok = CancellationToken::new();
+                        active.insert(run.id.clone(), tok.clone());
+                        tok
+                    };
+
+                    spawned_any = true;
+                    let _ = self.store.set_agent_status(&run.agent_id, "RUNNING").await;
+                    self.publish_state_changed(&run.id, "RUNNING");
+
+                    info!(
+                        run_id = %run.id,
+                        agent_id = %run.agent_id,
+                        mode = %run.mode,
+                        "Orchestrator claimed run"
+                    );
+
+                    let orch = Arc::clone(&self);
+                    let prof_clone = Arc::clone(&profile);
+                    let daemon_shutdown = shutdown.clone();
+                    let run_id_key = run.id.clone();
+
+                    let handle = tokio::spawn(async move {
+                        orch.run_worker_task(run, prof_clone, user_cancel, daemon_shutdown)
+                            .await;
+                    });
+                    self.active_workers.lock().await.insert(run_id_key, handle);
+                }
+            }
+
+            if spawned_any {
+                continue;
+            }
+
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                () = &mut notified => {}
+                () = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+        }
+
+        // Wait for spawned worker tasks to wind down cleanly on graceful shutdown.
+        let handles: Vec<JoinHandle<()>> = {
+            let mut guard = self.active_workers.lock().await;
+            guard.drain().map(|(_, h)| h).collect()
+        };
+        for handle in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        }
+
+        Ok(())
+    }
+
+    async fn run_worker_task(
+        self: Arc<Self>,
+        run: ActiveRun,
+        profile: Arc<AgentOrchestratorProfile>,
+        user_cancel: CancellationToken,
+        daemon_shutdown: CancellationToken,
+    ) {
+        // Background lease heartbeat while this worker task is alive so long LLM or tool calls
+        // never lose their lease mid-step, while abrupt crash/abort immediately stops heartbeating.
+        let lease_stop = CancellationToken::new();
+        let lease_handle = {
+            let store = self.store.clone();
+            let run_id = run.id.clone();
+            let lease_ms = profile.agent.lease_ms;
+            let tick_ms = (lease_ms / 3).clamp(50, 30_000) as u64;
+            let stop = lease_stop.clone();
+            let u_cancel = user_cancel.clone();
+            let d_cancel = daemon_shutdown.clone();
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // Consume immediate first tick
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = stop.cancelled() => break,
+                        () = u_cancel.cancelled() => break,
+                        () = d_cancel.cancelled() => break,
+                        _ = ticker.tick() => {
+                            let _ = store.renew_lease(&run_id, lease_ms).await;
+                        }
+                    }
+                }
+            })
+        };
+
+        let repo_id = run
+            .repo_id
+            .clone()
+            .or_else(|| profile.agent.repos.first().map(|r| r.id.clone()));
+
+        let mut readonly_cleanup: Option<(String, PathBuf)> = None;
+        let setup_res: Result<Option<PathBuf>> = async {
+            match run.mode {
+                RunMode::Readonly => {
+                    if let Some(ref rid) = repo_id {
+                        let (wt_path, head_sha) = self
+                            .context
+                            .checkout_readonly_worktree(rid, &run.id)
+                            .await?;
+                        self.store
+                            .set_run_worktree(&run.id, Some("detached"), Some(&head_sha))
+                            .await?;
+                        readonly_cleanup = Some((rid.clone(), wt_path.clone()));
+                        Ok(Some(wt_path))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                RunMode::Mutating => {
+                    let ws_dir = primary_workspace_dir(&self.workspace_root, &run.agent_id);
+                    if let Some(head_sha) = self
+                        .context
+                        .ensure_primary_workspace(&run.agent_id, &ws_dir)
+                        .await?
+                    {
+                        let branch = profile
+                            .agent
+                            .repos
+                            .first()
+                            .and_then(|r| r.watch_branches.first().map(String::as_str))
+                            .unwrap_or("HEAD");
+                        self.store
+                            .set_run_worktree(&run.id, Some(branch), Some(&head_sha))
+                            .await?;
+                    }
+                    Ok(None)
+                }
+            }
+        }
+        .await;
+
+        let exec_res = match setup_res {
+            Ok(readonly_wt) => {
+                self.execute_run_loop(
+                    &run,
+                    &profile,
+                    repo_id.as_deref(),
+                    readonly_wt.as_deref(),
+                    &user_cancel,
+                    &daemon_shutdown,
+                )
+                .await
+            }
+            Err(err) => Err(err),
+        };
+
+        lease_stop.cancel();
+        let _ = lease_handle.await;
+
+        // Guaranteed sandbox & ephemeral worktree cleanup on all exit paths.
+        if let Err(err) = self.hearth.release_run(&run.agent_id, &run.id, run.mode).await {
+            warn!(
+                run_id = %run.id,
+                agent_id = %run.agent_id,
+                error = ?err,
+                "Failed releasing hearth resources on run exit"
+            );
+        }
+        if let Some((rid, wt_path)) = readonly_cleanup
+            && let Err(err) = self.context.cleanup_readonly_worktree(&rid, &wt_path).await
+        {
+            warn!(
+                run_id = %run.id,
+                repo_id = %rid,
+                worktree = %wt_path.display(),
+                error = ?err,
+                "Failed cleaning up readonly worktree on run exit"
+            );
+        }
+
+        if user_cancel.is_cancelled() {
+            if let Ok(Some(sum)) = self.store.get_run_summary(&run.id).await
+                && !matches!(sum.state.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
+            {
+                let _ = self.store.transition_run_state(&run.id, "CANCELLED").await;
+                self.publish_state_changed(&run.id, "CANCELLED");
+            }
+        } else if let Err(err) = exec_res {
+            if daemon_shutdown.is_cancelled() {
+                // Graceful daemon shutdown: re-queue if still RUNNING so next daemon boot resumes immediately.
+                if let Ok(Some(sum)) = self.store.get_run_summary(&run.id).await
+                    && sum.state == "RUNNING"
+                {
+                    let _ = self.store.transition_run_state(&run.id, "QUEUED").await;
+                }
+            } else {
+                error!(run_id = %run.id, agent_id = %run.agent_id, error = ?err, "Run execution failed");
+                let _ = self.store.transition_run_state(&run.id, "FAILED").await;
+                self.publish_state_changed(&run.id, "FAILED");
+            }
+        }
+
+        self.active_cancellations.lock().await.remove(&run.id);
+        self.active_workers.lock().await.remove(&run.id);
+
+        if let Ok(running) = self.store.count_running_runs().await
+            && running == 0
+        {
+            let _ = self.store.set_agent_status(&run.agent_id, "IDLE").await;
+        }
+
+        self.wake_signal.notify_waiters();
+    }
+
+    async fn execute_run_loop(
+        &self,
+        run: &ActiveRun,
+        profile: &AgentOrchestratorProfile,
+        repo_id: Option<&str>,
+        readonly_worktree: Option<&Path>,
+        user_cancel: &CancellationToken,
+        daemon_shutdown: &CancellationToken,
+    ) -> Result<()> {
+        let mut consecutive_tool_errors =
+            Self::trailing_consecutive_tool_errors(&self.store, &run.id)
+                .await
+                .unwrap_or(0);
+        let mut last_prompt_tokens = run.last_prompt_tokens;
+
+        let repo_map = self.context.current_repomap(&run.agent_id).await?;
+        let allowed_tools = self.tool_router.tool_specs(&run.agent_id, run.mode).await?;
+        let static_prefix_sha =
+            compute_static_prefix_sha(&profile.system_instructions, &repo_map, &allowed_tools);
+        let _ = self
+            .store
+            .set_agent_static_prefix_sha(&run.agent_id, &static_prefix_sha)
+            .await;
+        let prompt_cache_key = Some(format_prompt_cache_key(&run.agent_id, &static_prefix_sha));
+
+        for step_idx in 0..profile.agent.max_steps_per_wake {
+            // ----------------------------------------------------------------
+            // Stage 1: Cancellation & Lease Check
+            // ----------------------------------------------------------------
+            if user_cancel.is_cancelled() {
+                self.store.transition_run_state(&run.id, "CANCELLED").await?;
+                self.publish_state_changed(&run.id, "CANCELLED");
+                return Ok(());
+            }
+            if daemon_shutdown.is_cancelled() {
+                bail!("daemon shutting down");
+            }
+            self.store
+                .renew_lease(&run.id, profile.agent.lease_ms)
+                .await?;
+
+            let (active_provider, active_model_cfg): (&Arc<dyn ModelProvider>, &ModelProfileConfig) =
+                match (&profile.escalation_model, consecutive_tool_errors) {
+                    (Some(esc), errs) if errs >= profile.agent.escalation_failure_threshold => {
+                        warn!(
+                            run_id = %run.id,
+                            agent_id = %run.agent_id,
+                            consecutive_tool_errors = errs,
+                            event = "boggart_escalation",
+                            "Escalating turn to escalation_model after repeated tool errors"
+                        );
+                        (
+                            esc,
+                            profile
+                                .escalation_profile
+                                .as_ref()
+                                .unwrap_or(&profile.worker_profile),
+                        )
+                    }
+                    _ => (&profile.worker_model, &profile.worker_profile),
+                };
+
+            // ----------------------------------------------------------------
+            // Stage 2: Pairing-Safe Compaction Check
+            // ----------------------------------------------------------------
+            let compaction_budget = (active_provider.max_context_tokens() as f64
+                * active_model_cfg.compaction_trigger_ratio)
+                as i64;
+            if last_prompt_tokens > compaction_budget {
+                let active_steps = self.store.load_active_steps(&run.id).await?;
+                if let Some(split_idx) = compute_safe_compaction_split(&active_steps, 4)
+                    && split_idx >= 2
+                    && let Some(comp_step) = self
+                        .compact_older_context(
+                            &run.id,
+                            profile,
+                            &active_steps,
+                            split_idx,
+                            user_cancel,
+                            daemon_shutdown,
+                        )
+                        .await?
+                {
+                    self.publish_step_committed(comp_step).await;
+                    last_prompt_tokens = 0;
+                }
+            }
+
+            // ----------------------------------------------------------------
+            // Stage 3: Unanswered ToolUse Recovery or Model Turn
+            // ----------------------------------------------------------------
+            let mut active_steps = self.store.load_active_steps(&run.id).await?;
+            let unanswered = Self::extract_unanswered_tool_calls(&active_steps);
+
+            let (assistant_seq, tool_calls) = if let Some((seq, calls)) = unanswered {
+                info!(
+                    run_id = %run.id,
+                    assistant_seq = seq,
+                    tool_count = calls.len(),
+                    "Recovering unanswered Assistant ToolUse turn"
+                );
+                (seq, calls)
+            } else {
+                // Drain any pending steering queued while SLEEPING before calling the model.
+                if let Some(steer_step) =
+                    self.store.drain_pending_steering_as_step(&run.id).await?
+                {
+                    self.publish_step_committed(steer_step).await;
+                    active_steps = self.store.load_active_steps(&run.id).await?;
+                }
+
+                let active_goal_and_notes =
+                    self.assemble_goal_and_pinned_notes(&run.agent_id, &run.goal_summary).await?;
+                let turns: Vec<CanonicalTurn> =
+                    active_steps.iter().map(|s| s.turn.clone()).collect();
+                let max_seq = active_steps.iter().map(|s| s.seq).max().unwrap_or(0);
+
+                let payload = ContextPayload {
+                    system_instructions: profile.system_instructions.clone(),
+                    repo_map: repo_map.clone(),
+                    active_goal_and_notes,
+                    tools: allowed_tools.clone(),
+                    turns,
+                    max_output_tokens: active_model_cfg.max_output_tokens,
+                    temperature: active_model_cfg.temperature,
+                    prompt_cache_key: prompt_cache_key.clone(),
+                };
+
+                let t0 = Instant::now();
+                let output = tokio::select! {
+                    biased;
+                    () = user_cancel.cancelled() => {
+                        self.store.transition_run_state(&run.id, "CANCELLED").await?;
+                        self.publish_state_changed(&run.id, "CANCELLED");
+                        return Ok(());
+                    }
+                    () = daemon_shutdown.cancelled() => {
+                        bail!("daemon shutting down during model inference");
+                    }
+                    res = active_provider.complete(&payload) => res?,
+                };
+
+                last_prompt_tokens = output.usage.prompt_tokens;
+
+                let assistant_turn = CanonicalTurn {
+                    role: Role::Assistant,
+                    blocks: output.blocks.clone(),
+                };
+                let model_idem_key = format!("model:{}:{}:{}", run.id, max_seq + 1, step_idx);
+                let model_step = self
+                    .store
+                    .append_step_with_steering(
+                        &run.id,
+                        "MODEL_TURN",
+                        &model_idem_key,
+                        Some(&output.model_id),
+                        assistant_turn.clone(),
+                        Some(&output.usage),
+                        t0.elapsed().as_millis() as i64,
+                        false,
+                    )
+                    .await?;
+
+                let committed_seq = model_step.seq;
+                self.publish_step_committed(model_step).await;
+
+                let extracted_calls = Self::extract_tool_calls_from_turn(&assistant_turn);
+                if output.stop_reason != StopReason::ToolUse || extracted_calls.is_empty() {
+                    self.store.transition_run_state(&run.id, "COMPLETED").await?;
+                    self.publish_state_changed(&run.id, "COMPLETED");
+                    return Ok(());
+                }
+
+                (committed_seq, extracted_calls)
+            };
+
+            // ----------------------------------------------------------------
+            // Stage 4: Policy & Approval Gate (House Rules)
+            // ----------------------------------------------------------------
+            let mut should_park_waiting = false;
+            for (call_id, tool_name, args) in &tool_calls {
+                let (decision, risk_summary) =
+                    profile.policy.evaluate(run.mode, tool_name, args);
+                if decision == PolicyDecision::RequireApproval {
+                    match self
+                        .store
+                        .get_approval_decision(&run.id, assistant_seq, call_id)
+                        .await?
+                    {
+                        None => {
+                            let approval = self
+                                .store
+                                .park_for_approval(
+                                    &run.id,
+                                    assistant_seq,
+                                    call_id,
+                                    tool_name,
+                                    args,
+                                    &risk_summary,
+                                    profile.agent.policy.approval_ttl_ms,
+                                )
+                                .await?;
+
+                            self.publish_event(RunStreamEvent::ApprovalRequested {
+                                approval: approval.clone(),
+                            });
+
+                            if !profile.agent.policy.notify_webhooks.is_empty() {
+                                let hook_payload = json!({
+                                    "event": "approval_requested",
+                                    "agent_id": run.agent_id,
+                                    "run_id": run.id,
+                                    "approval": approval,
+                                });
+                                fire_notify_webhooks(
+                                    &self.http_client,
+                                    &profile.agent.policy.notify_webhooks,
+                                    &hook_payload,
+                                )
+                                .await;
+                            }
+                            should_park_waiting = true;
+                        }
+                        Some((state, _)) if state == "PENDING" => {
+                            self.store
+                                .transition_run_state(&run.id, "WAITING_APPROVAL")
+                                .await?;
+                            should_park_waiting = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            if should_park_waiting {
+                self.publish_state_changed(&run.id, "WAITING_APPROVAL");
+                return Ok(());
+            }
+
+            // ----------------------------------------------------------------
+            // Stage 5: Tool Execution & Mid-Run Steering Drain
+            // ----------------------------------------------------------------
+            let tr_idem_key = format!("tool_results:{}:{}", run.id, assistant_seq);
+            if self
+                .store
+                .find_step_by_idempotency(&tr_idem_key)
+                .await?
+                .is_some()
+            {
+                continue;
+            }
+
+            let t0 = Instant::now();
+            let mut result_blocks = Vec::with_capacity(tool_calls.len());
+            let mut turn_had_error = false;
+
+            for (call_id, tool_name, args) in tool_calls {
+                if user_cancel.is_cancelled() {
+                    self.store.transition_run_state(&run.id, "CANCELLED").await?;
+                    self.publish_state_changed(&run.id, "CANCELLED");
+                    return Ok(());
+                }
+                if daemon_shutdown.is_cancelled() {
+                    bail!("daemon shutting down before tool execution");
+                }
+
+                let (decision, reason) = profile.policy.evaluate(run.mode, &tool_name, &args);
+                if decision == PolicyDecision::Deny {
+                    turn_had_error = true;
+                    result_blocks.push(ContentBlock::ToolResult {
+                        tool_use_id: call_id,
+                        content: format!("POLICY_DENIED: {reason}"),
+                        is_error: true,
+                    });
+                    continue;
+                }
+
+                if decision == PolicyDecision::RequireApproval {
+                    match self
+                        .store
+                        .get_approval_decision(&run.id, assistant_seq, &call_id)
+                        .await?
+                    {
+                        Some((state, _)) if state == "APPROVED" => {}
+                        Some((_state, note)) => {
+                            turn_had_error = true;
+                            let feedback = note
+                                .filter(|n| !n.trim().is_empty())
+                                .unwrap_or_else(|| "Rejected".to_string());
+                            result_blocks.push(ContentBlock::ToolResult {
+                                tool_use_id: call_id,
+                                content: format!("USER_DENIED_ACTION: {feedback}"),
+                                is_error: true,
+                            });
+                            continue;
+                        }
+                        None => {
+                            // Defensive fallback if approval row disappeared mid-turn
+                            let approval = self
+                                .store
+                                .park_for_approval(
+                                    &run.id,
+                                    assistant_seq,
+                                    &call_id,
+                                    &tool_name,
+                                    &args,
+                                    &reason,
+                                    profile.agent.policy.approval_ttl_ms,
+                                )
+                                .await?;
+                            self.publish_event(RunStreamEvent::ApprovalRequested { approval });
+                            self.publish_state_changed(&run.id, "WAITING_APPROVAL");
+                            return Ok(());
+                        }
+                    }
+                }
+
+                // Hard Invariant #4: Check SQLite tool receipt before dispatching so partial
+                // multi-tool turns recovered after a crash never re-execute completed tools!
+                if let Some((stored_output, stored_is_error)) =
+                    self.store.get_tool_receipt(&run.id, &call_id).await?
+                {
+                    if stored_is_error {
+                        turn_had_error = true;
+                    }
+                    result_blocks.push(ContentBlock::ToolResult {
+                        tool_use_id: call_id,
+                        content: stored_output,
+                        is_error: stored_is_error,
+                    });
+                    continue;
+                }
+
+                let call_cancel = CancellationToken::new();
+                let cancel_watcher = {
+                    let u = user_cancel.clone();
+                    let d = daemon_shutdown.clone();
+                    let c = call_cancel.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            () = u.cancelled() => c.cancel(),
+                            () = d.cancelled() => c.cancel(),
+                        }
+                    })
+                };
+
+                let call_ctx = ToolCallContext {
+                    agent_id: run.agent_id.clone(),
+                    run_id: run.id.clone(),
+                    mode: run.mode,
+                    repo_id: repo_id.map(str::to_string),
+                    readonly_worktree: readonly_worktree.map(Path::to_path_buf),
+                    call_id: call_id.clone(),
+                    cancel: call_cancel,
+                };
+
+                let dispatch_res = self
+                    .tool_router
+                    .dispatch(&call_ctx, &tool_name, &args)
+                    .await;
+                cancel_watcher.abort();
+
+                if user_cancel.is_cancelled() {
+                    self.store.transition_run_state(&run.id, "CANCELLED").await?;
+                    self.publish_state_changed(&run.id, "CANCELLED");
+                    return Ok(());
+                }
+                if daemon_shutdown.is_cancelled() && dispatch_res.is_err() {
+                    bail!("daemon shutting down during tool execution");
+                }
+
+                match dispatch_res {
+                    Ok(output) => {
+                        self.store
+                            .record_tool_receipt(&run.id, &call_id, &tool_name, &output, false)
+                            .await?;
+                        result_blocks.push(ContentBlock::ToolResult {
+                            tool_use_id: call_id,
+                            content: output,
+                            is_error: false,
+                        });
+                    }
+                    Err(err) => {
+                        turn_had_error = true;
+                        let err_text = format!("TOOL_EXEC_ERROR: {err:#}");
+                        self.store
+                            .record_tool_receipt(&run.id, &call_id, &tool_name, &err_text, true)
+                            .await?;
+                        result_blocks.push(ContentBlock::ToolResult {
+                            tool_use_id: call_id,
+                            content: err_text,
+                            is_error: true,
+                        });
+                    }
+                }
+            }
+
+            if turn_had_error {
+                consecutive_tool_errors += 1;
+            } else {
+                consecutive_tool_errors = 0;
+            }
+
+            let tr_step = self
+                .store
+                .append_step_with_steering(
+                    &run.id,
+                    "TOOL_RESULT",
+                    &tr_idem_key,
+                    None,
+                    CanonicalTurn {
+                        role: Role::User,
+                        blocks: result_blocks,
+                    },
+                    None,
+                    t0.elapsed().as_millis() as i64,
+                    true,
+                )
+                .await?;
+
+            self.publish_step_committed(tr_step).await;
+            self.store
+                .renew_lease(&run.id, profile.agent.lease_ms)
+                .await?;
+        }
+
+        // --------------------------------------------------------------------
+        // Stage 6: Wake Budget Yield
+        // --------------------------------------------------------------------
+        self.store.transition_run_state(&run.id, "SLEEPING").await?;
+        self.publish_state_changed(&run.id, "SLEEPING");
+        Ok(())
+    }
+
+    async fn assemble_goal_and_pinned_notes(
+        &self,
+        agent_id: &str,
+        goal_summary: &str,
+    ) -> Result<String> {
+        let pinned = self.store.list_pinned_notes(agent_id).await?;
+        if pinned.is_empty() {
+            return Ok(goal_summary.to_string());
+        }
+
+        let mut out = String::from("## Pinned Agent Notes\n");
+        for (topic, body) in pinned {
+            out.push_str("### ");
+            out.push_str(&topic);
+            out.push('\n');
+            out.push_str(body.trim());
+            out.push_str("\n\n");
+        }
+        out.push_str("## Active Goal\n");
+        out.push_str(goal_summary);
+        Ok(out)
+    }
+
+    async fn compact_older_context(
+        &self,
+        run_id: &str,
+        profile: &AgentOrchestratorProfile,
+        active_steps: &[ActiveStep],
+        split_idx: usize,
+        user_cancel: &CancellationToken,
+        daemon_shutdown: &CancellationToken,
+    ) -> Result<Option<RunStepDto>> {
+        let Some(cutoff_seq) = active_steps[..split_idx]
+            .iter()
+            .filter(|s| s.kind != "COMPACTION")
+            .map(|s| s.seq)
+            .max()
+        else {
+            return Ok(None);
+        };
+
+        let mut summary_turns: Vec<CanonicalTurn> = active_steps[..split_idx]
+            .iter()
+            .map(|s| s.turn.clone())
+            .collect();
+        summary_turns.push(CanonicalTurn::user_text(
+            "Summarize completed actions, modified file paths, key findings, and remaining blockers into concise technical bullet points.",
+        ));
+
+        let payload = ContextPayload {
+            system_instructions:
+                "You create lossless technical execution checkpoints for an autonomous coding agent."
+                    .to_string(),
+            repo_map: String::new(),
+            active_goal_and_notes: String::new(),
+            tools: Vec::new(),
+            turns: summary_turns,
+            max_output_tokens: profile.compactor_profile.max_output_tokens.min(1024),
+            temperature: 0.0,
+            prompt_cache_key: None,
+        };
+
+        let summary_out = tokio::select! {
+            biased;
+            () = user_cancel.cancelled() => return Ok(None),
+            () = daemon_shutdown.cancelled() => bail!("daemon shutting down during compaction"),
+            res = profile.compactor_model.complete(&payload) => res.context("compactor_model failed")?,
+        };
+
+        let summary_text = summary_out
+            .blocks
+            .into_iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let comp_step = self
+            .store
+            .compact_older_steps(run_id, cutoff_seq, summary_text.trim())
+            .await?;
+        Ok(Some(comp_step))
+    }
+
+    fn extract_unanswered_tool_calls(
+        steps: &[ActiveStep],
+    ) -> Option<(i64, Vec<ExtractedToolCall>)> {
+        let last = steps.last()?;
+        if last.turn.role != Role::Assistant {
+            return None;
+        }
+        let calls = Self::extract_tool_calls_from_turn(&last.turn);
+        if calls.is_empty() {
+            None
+        } else {
+            Some((last.seq, calls))
+        }
+    }
+
+    fn extract_tool_calls_from_turn(turn: &CanonicalTurn) -> Vec<ExtractedToolCall> {
+        turn.blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::ToolUse { id, name, input } => {
+                    Some((id.clone(), name.clone(), input.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn trailing_consecutive_tool_errors(store: &StateStore, run_id: &str) -> Result<u32> {
+        let steps = store.load_active_steps(run_id).await?;
+        let mut count = 0_u32;
+        for step in steps.iter().rev() {
+            if step.kind != "TOOL_RESULT" {
+                continue;
+            }
+            let had_err = step.turn.blocks.iter().any(|b| {
+                matches!(
+                    b,
+                    ContentBlock::ToolResult {
+                        is_error: true,
+                        ..
+                    }
+                )
+            });
+            if had_err {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(count)
+    }
+}

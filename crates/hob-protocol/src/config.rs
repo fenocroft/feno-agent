@@ -1,0 +1,554 @@
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HobConfig {
+    pub daemon: DaemonConfig,
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderConfig>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelProfileConfig>,
+    #[serde(default)]
+    pub agents: Vec<AgentConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonConfig {
+    pub state_db: String,
+    pub mirror_dir: String,
+    pub worktree_dir: String,
+    #[serde(default = "default_socket_dir")]
+    pub socket_dir: String,
+    #[serde(default = "default_control_unix_socket")]
+    pub control_unix_socket: String,
+    #[serde(default)]
+    pub control_tcp_bind: Option<String>,
+    #[serde(default)]
+    pub control_bearer_token_env: Option<String>,
+}
+
+fn default_socket_dir() -> String {
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
+        && !xdg.trim().is_empty()
+    {
+        return format!("{}/hob", xdg.trim_end_matches('/'));
+    }
+    "/tmp/opencode/hob".to_string()
+}
+
+fn default_control_unix_socket() -> String {
+    format!("{}/control.sock", default_socket_dir())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderProtocol {
+    OpenaiChat,
+    OpenaiResponses,
+    AnthropicMessages,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    pub protocol: ProviderProtocol,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key_env: String,
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: usize,
+    #[serde(default)]
+    pub extra_headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub enable_explicit_cache_breakpoints: bool,
+}
+
+fn default_max_concurrency() -> usize {
+    2
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelProfileConfig {
+    pub provider: String,
+    pub model: String,
+    pub max_context_tokens: i64,
+    pub max_output_tokens: u32,
+    #[serde(default)]
+    pub temperature: f32,
+    #[serde(default = "default_compaction_ratio")]
+    pub compaction_trigger_ratio: f64,
+}
+
+fn default_compaction_ratio() -> f64 {
+    0.75
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentConfig {
+    pub id: String,
+    pub system_prompt_file: String,
+    pub gate_model: String,
+    pub worker_model: String,
+    #[serde(default)]
+    pub compactor_model: Option<String>,
+    #[serde(default)]
+    pub escalation_model: Option<String>,
+    #[serde(default = "default_escalation_threshold")]
+    pub escalation_failure_threshold: u32,
+    #[serde(default = "default_heartbeat_interval")]
+    pub heartbeat_interval: String,
+    #[serde(default = "default_max_steps_per_wake")]
+    pub max_steps_per_wake: usize,
+    #[serde(default = "default_lease_ms")]
+    pub lease_ms: i64,
+    #[serde(default)]
+    pub watch_dirs: Vec<String>,
+    pub hearth: HearthConfig,
+    #[serde(default)]
+    pub repos: Vec<RepoConfig>,
+    pub policy: PolicyConfig,
+}
+
+impl AgentConfig {
+    pub fn effective_compactor_model(&self) -> &str {
+        self.compactor_model
+            .as_deref()
+            .unwrap_or(&self.worker_model)
+    }
+}
+
+fn default_escalation_threshold() -> u32 {
+    3
+}
+
+fn default_heartbeat_interval() -> String {
+    "20m".to_string()
+}
+
+fn default_max_steps_per_wake() -> usize {
+    25
+}
+
+fn default_lease_ms() -> i64 {
+    180_000
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HearthKind {
+    Podman,
+    Microvm,
+    Kvm,
+}
+
+impl HearthKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Podman => "podman",
+            Self::Microvm => "microvm",
+            Self::Kvm => "kvm",
+        }
+    }
+
+    pub fn default_oci_runtime(&self) -> Option<&'static str> {
+        match self {
+            Self::Podman => Some("crun"),
+            Self::Microvm => Some("krun"),
+            Self::Kvm => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    None,
+    Allowlist,
+    PublicOnly,
+    Unrestricted,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HearthConfig {
+    pub kind: HearthKind,
+    #[serde(default)]
+    pub oci_runtime: Option<String>,
+    pub image: String,
+    #[serde(default = "default_cpus")]
+    pub cpus: u32,
+    #[serde(default = "default_memory_mb")]
+    pub memory_mb: u32,
+    #[serde(default = "default_max_ephemeral_workers")]
+    pub max_ephemeral_workers: usize,
+    pub network_mode: NetworkMode,
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+}
+
+impl HearthConfig {
+    pub fn effective_oci_runtime(&self) -> Option<&str> {
+        self.oci_runtime
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.kind.default_oci_runtime())
+    }
+}
+
+fn default_cpus() -> u32 {
+    2
+}
+
+fn default_memory_mb() -> u32 {
+    4096
+}
+
+fn default_max_ephemeral_workers() -> usize {
+    2
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepoConfig {
+    pub id: String,
+    pub remote: String,
+    #[serde(default = "default_poll_interval")]
+    pub poll_interval: String,
+    #[serde(default)]
+    pub watch_branches: Vec<String>,
+    #[serde(default = "default_repomap_token_budget")]
+    pub repomap_token_budget: usize,
+    #[serde(default)]
+    pub docs_globs: Vec<String>,
+    #[serde(default)]
+    pub scm_token_env: Option<String>,
+    #[serde(default)]
+    pub scm_api_base_url: Option<String>,
+}
+
+fn default_poll_interval() -> String {
+    "5m".to_string()
+}
+
+fn default_repomap_token_budget() -> usize {
+    3072
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PolicyConfig {
+    #[serde(default)]
+    pub autonomous: Vec<String>,
+    #[serde(default)]
+    pub require_approval: Vec<String>,
+    #[serde(default)]
+    pub deny: Vec<String>,
+    #[serde(default = "default_approval_ttl_ms")]
+    pub approval_ttl_ms: i64,
+    #[serde(default)]
+    pub notify_webhooks: Vec<String>,
+}
+
+fn default_approval_ttl_ms() -> i64 {
+    86_400_000
+}
+
+/// Expands leading `~/` and `$XDG_RUNTIME_DIR` / `$HOME` tokens in config paths.
+pub fn expand_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if trimmed == "~"
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home);
+    }
+
+    let mut expanded = trimmed.to_string();
+    if expanded.contains("$XDG_RUNTIME_DIR") {
+        let xdg = std::env::var("XDG_RUNTIME_DIR")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "/tmp/opencode".to_string());
+        expanded = expanded.replace("$XDG_RUNTIME_DIR", xdg.trim_end_matches('/'));
+    }
+    if expanded.contains("$HOME")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        expanded = expanded.replace("$HOME", home.trim_end_matches('/'));
+    }
+    PathBuf::from(expanded)
+}
+
+/// Parses human duration strings like `"500ms"`, `"30s"`, `"20m"`, `"2h"`, `"1d"`.
+pub fn parse_duration_str(raw: &str) -> Result<Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        bail!("duration string cannot be empty");
+    }
+    let (num_str, mult_ms) = if let Some(n) = s.strip_suffix("ms") {
+        (n, 1_u64)
+    } else if let Some(n) = s.strip_suffix('s') {
+        (n, 1_000_u64)
+    } else if let Some(n) = s.strip_suffix('m') {
+        (n, 60_000_u64)
+    } else if let Some(n) = s.strip_suffix('h') {
+        (n, 3_600_000_u64)
+    } else if let Some(n) = s.strip_suffix('d') {
+        (n, 86_400_000_u64)
+    } else {
+        bail!("duration '{s}' must end with one of: ms, s, m, h, d");
+    };
+
+    let val: u64 = num_str
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid numeric duration prefix in '{s}'"))?;
+    if val == 0 {
+        bail!("duration '{s}' must be greater than zero");
+    }
+    Ok(Duration::from_millis(val.saturating_mul(mult_ms)))
+}
+
+impl HobConfig {
+    pub fn from_toml_str(raw: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(raw).context("failed to parse hobd TOML config")?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read config file {}", path.display()))?;
+        Self::from_toml_str(&raw)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(bind) = &self.daemon.control_tcp_bind {
+            let trimmed = bind.trim();
+            if !trimmed.is_empty() {
+                let addr: SocketAddr = trimmed
+                    .parse()
+                    .with_context(|| format!("invalid daemon.control_tcp_bind '{trimmed}'"))?;
+                if !addr.ip().is_loopback() {
+                    let has_token_env = self
+                        .daemon
+                        .control_bearer_token_env
+                        .as_deref()
+                        .is_some_and(|v| !v.trim().is_empty());
+                    if !has_token_env {
+                        bail!(
+                            "non-loopback daemon.control_tcp_bind '{trimmed}' requires daemon.control_bearer_token_env"
+                        );
+                    }
+                }
+            }
+        }
+
+        for (prov_name, prov) in &self.providers {
+            if prov.base_url.trim().is_empty() {
+                bail!("provider '{prov_name}' base_url cannot be empty");
+            }
+            if prov.max_concurrency == 0 {
+                bail!("provider '{prov_name}' max_concurrency must be >= 1");
+            }
+        }
+
+        for (model_name, model) in &self.models {
+            if !self.providers.contains_key(&model.provider) {
+                bail!(
+                    "model profile '{model_name}' references unknown provider '{}'",
+                    model.provider
+                );
+            }
+            if model.model.trim().is_empty() {
+                bail!("model profile '{model_name}' model identifier cannot be empty");
+            }
+            if model.max_context_tokens <= 0 || model.max_output_tokens == 0 {
+                bail!("model profile '{model_name}' token limits must be > 0");
+            }
+            if !(0.1..=0.99).contains(&model.compaction_trigger_ratio) {
+                bail!(
+                    "model profile '{model_name}' compaction_trigger_ratio must be in [0.1, 0.99]"
+                );
+            }
+        }
+
+        let mut seen_agents = HashSet::new();
+        for agent in &self.agents {
+            if agent.id.trim().is_empty() {
+                bail!("agent id cannot be empty");
+            }
+            if !seen_agents.insert(&agent.id) {
+                bail!("duplicate agent id '{}'", agent.id);
+            }
+
+            for (field, model_ref) in [
+                ("gate_model", Some(agent.gate_model.as_str())),
+                ("worker_model", Some(agent.worker_model.as_str())),
+                ("compactor_model", agent.compactor_model.as_deref()),
+                ("escalation_model", agent.escalation_model.as_deref()),
+            ] {
+                if let Some(m) = model_ref
+                    && !self.models.contains_key(m)
+                {
+                    bail!(
+                        "agent '{}' {} references unknown model profile '{}'",
+                        agent.id,
+                        field,
+                        m
+                    );
+                }
+            }
+
+            parse_duration_str(&agent.heartbeat_interval).with_context(|| {
+                format!("agent '{}' has invalid heartbeat_interval", agent.id)
+            })?;
+            if agent.max_steps_per_wake == 0 {
+                bail!("agent '{}' max_steps_per_wake must be >= 1", agent.id);
+            }
+            if agent.lease_ms <= 0 {
+                bail!("agent '{}' lease_ms must be > 0", agent.id);
+            }
+
+            if agent.hearth.kind == HearthKind::Kvm {
+                bail!(
+                    "agent '{}' uses hearth.kind = 'kvm': standalone full-system kvm backend is reserved for v2; use 'microvm' (libkrun) or 'podman'",
+                    agent.id
+                );
+            }
+            if agent.hearth.image.trim().is_empty() {
+                bail!("agent '{}' hearth.image cannot be empty", agent.id);
+            }
+            if agent.hearth.cpus == 0 || agent.hearth.memory_mb == 0 {
+                bail!("agent '{}' hearth cpus and memory_mb must be > 0", agent.id);
+            }
+            if agent.hearth.max_ephemeral_workers == 0 {
+                bail!(
+                    "agent '{}' hearth.max_ephemeral_workers must be >= 1",
+                    agent.id
+                );
+            }
+
+            if agent.hearth.network_mode == NetworkMode::Allowlist {
+                if agent.hearth.allowed_domains.is_empty() {
+                    bail!(
+                        "agent '{}' hearth.network_mode = 'allowlist' requires non-empty allowed_domains",
+                        agent.id
+                    );
+                }
+                for domain in &agent.hearth.allowed_domains {
+                    let d = domain.trim();
+                    if d.is_empty() || d.contains('/') || d.contains(':') {
+                        bail!(
+                            "agent '{}' has invalid allowed_domain '{domain}' (must be bare hostname)",
+                            agent.id
+                        );
+                    }
+                    if d.parse::<IpAddr>().is_ok() {
+                        bail!(
+                            "agent '{}' allowed_domain '{domain}' cannot be a raw IP literal",
+                            agent.id
+                        );
+                    }
+                }
+            }
+
+            let mut seen_repos = HashSet::new();
+            for repo in &agent.repos {
+                if repo.id.trim().is_empty() || !seen_repos.insert(&repo.id) {
+                    bail!("agent '{}' has empty or duplicate repo id '{}'", agent.id, repo.id);
+                }
+                parse_duration_str(&repo.poll_interval).with_context(|| {
+                    format!(
+                        "agent '{}' repo '{}' has invalid poll_interval",
+                        agent.id, repo.id
+                    )
+                })?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example_toml_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/hobd.example.toml")
+    }
+
+    #[test]
+    fn parses_and_roundtrips_example_hobd_toml() {
+        let cfg = HobConfig::load_from_path(&example_toml_path()).expect("example config valid");
+        assert_eq!(cfg.providers.len(), 3);
+        assert_eq!(cfg.models.len(), 2);
+        assert_eq!(cfg.agents.len(), 1);
+        assert_eq!(cfg.agents[0].id, "core-maintainer");
+        assert_eq!(cfg.agents[0].hearth.kind, HearthKind::Podman);
+        assert_eq!(cfg.agents[0].hearth.effective_oci_runtime(), Some("crun"));
+
+        let serialized = toml::to_string(&cfg).expect("serialize back to TOML");
+        let reparsed = HobConfig::from_toml_str(&serialized).expect("re-parse TOML");
+        assert_eq!(cfg, reparsed);
+    }
+
+    #[test]
+    fn microvm_kind_is_valid_and_defaults_to_krun_runtime() {
+        let raw = std::fs::read_to_string(example_toml_path()).unwrap();
+        let microvm_raw = raw.replace("kind = \"podman\"", "kind = \"microvm\"");
+        let cfg = HobConfig::from_toml_str(&microvm_raw).expect("microvm valid in v1");
+        assert_eq!(cfg.agents[0].hearth.kind, HearthKind::Microvm);
+        assert_eq!(cfg.agents[0].hearth.effective_oci_runtime(), Some("krun"));
+    }
+
+    #[test]
+    fn standalone_kvm_kind_fails_fast_with_v2_guidance() {
+        let raw = std::fs::read_to_string(example_toml_path()).unwrap();
+        let kvm_raw = raw.replace("kind = \"podman\"", "kind = \"kvm\"");
+        let err = HobConfig::from_toml_str(&kvm_raw).unwrap_err().to_string();
+        assert!(err.contains("reserved for v2"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_unknown_model_or_provider_and_empty_allowlist() {
+        let raw = std::fs::read_to_string(example_toml_path()).unwrap();
+
+        let bad_model = raw.replace("worker_model = \"local_primary\"", "worker_model = \"ghost\"");
+        assert!(HobConfig::from_toml_str(&bad_model).is_err());
+
+        let bad_provider = raw.replace("provider = \"local_vllm\"", "provider = \"missing_prov\"");
+        assert!(HobConfig::from_toml_str(&bad_provider).is_err());
+
+        let empty_allowlist = {
+            let mut cfg = HobConfig::from_toml_str(&raw).unwrap();
+            cfg.agents[0].hearth.allowed_domains.clear();
+            cfg
+        };
+        assert!(empty_allowlist.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_non_loopback_tcp_without_bearer_token_env() {
+        let raw = std::fs::read_to_string(example_toml_path()).unwrap();
+        let mut cfg = HobConfig::from_toml_str(&raw).unwrap();
+        cfg.daemon.control_tcp_bind = Some("0.0.0.0:8420".into());
+        cfg.daemon.control_bearer_token_env = Some(String::new());
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration_str("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration_str("20m").unwrap(), Duration::from_secs(1200));
+        assert_eq!(parse_duration_str("2h").unwrap(), Duration::from_secs(7200));
+        assert!(parse_duration_str("0s").is_err());
+        assert!(parse_duration_str("10").is_err());
+    }
+}

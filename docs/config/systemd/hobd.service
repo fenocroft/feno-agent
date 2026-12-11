@@ -1,0 +1,17 @@
+[Unit]
+Description=hobd Self-Hosted Always-On Agent Daemon
+After=network-online.target podman.socket
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/hobd --config %h/.config/hob/hobd.toml
+Restart=always
+RestartSec=3
+Environment=RUST_LOG=hobd=info
+RuntimeDirectory=hob
+RuntimeDirectoryMode=0700
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

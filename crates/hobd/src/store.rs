@@ -1,0 +1,2548 @@
+use crate::{DocSearchHit, RepoSnapshotInfo};
+use anyhow::{Context, Result, bail};
+use hob_protocol::{
+    ApprovalDecisionResponse, ApprovalDecisionValue, ApprovalItem, CanonicalTurn, ContentBlock,
+    HearthKind, ListRunsQuery, ListRunsResponse, Role, RunMode, RunStepDto, RunSummary, TokenUsage,
+};
+use serde_json::Value;
+use sqlx::{
+    Row, SqlitePool,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous},
+};
+use std::{
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
+use ulid::{Generator as UlidGenerator, Ulid};
+
+const V1_SCHEMA_SQL: &str = include_str!("../../../migrations/0001_v1_schema.sql");
+
+fn next_monotonic_ulid() -> String {
+    static GEN: OnceLock<Mutex<UlidGenerator>> = OnceLock::new();
+    let mutex = GEN.get_or_init(|| Mutex::new(UlidGenerator::new()));
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .generate()
+        .unwrap_or_else(|_| Ulid::new())
+        .to_string()
+}
+
+#[derive(Clone)]
+pub struct StateStore {
+    writer: SqlitePool,
+    reader: SqlitePool,
+    _temp_cleanup: Option<Arc<TempDbCleanup>>,
+}
+
+struct TempDbCleanup {
+    dir: PathBuf,
+}
+
+impl Drop for TempDbCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveRun {
+    pub id: String,
+    pub agent_id: String,
+    pub mode: RunMode,
+    pub goal_summary: String,
+    pub repo_id: Option<String>,
+    pub worktree_branch: Option<String>,
+    pub worktree_head_sha: Option<String>,
+    pub step_count: i64,
+    pub last_prompt_tokens: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveStep {
+    pub seq: i64,
+    pub kind: String,
+    pub turn: CanonicalTurn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRecord {
+    pub id: String,
+    pub name: String,
+    pub hearth_kind: String,
+    pub primary_ref: Option<String>,
+    pub status: String,
+    pub static_prefix_sha: Option<String>,
+    pub next_heartbeat_at: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredEvent {
+    pub id: String,
+    pub agent_id: String,
+    pub source: String,
+    pub dedupe_key: String,
+    pub payload_json: String,
+    pub triage_status: String,
+    pub inferred_mode: Option<RunMode>,
+    pub triage_reason: Option<String>,
+    pub created_at: i64,
+}
+
+/// Computes a tool-pairing-safe compaction split index `split_idx` over `steps` (`steps[..split_idx]`
+/// will be summarized and compacted; `steps[split_idx..]` will remain uncompacted in recent context).
+///
+/// Guarantees that an Assistant `ToolUse` turn is NEVER separated from its matching User `ToolResult` turn.
+pub fn compute_safe_compaction_split(steps: &[ActiveStep], keep_tail: usize) -> Option<usize> {
+    let keep = keep_tail.max(1);
+    if steps.len() <= keep {
+        return None;
+    }
+
+    let mut split_idx = steps.len() - keep;
+    while split_idx > 0
+        && (steps[split_idx].turn.has_tool_result() || steps[split_idx - 1].turn.has_tool_use())
+    {
+        split_idx -= 1;
+    }
+
+    if split_idx == 0 {
+        return None;
+    }
+    // Avoid re-compacting solely an existing COMPACTION row with zero additional steps.
+    if split_idx == 1 && steps[0].kind == "COMPACTION" {
+        return None;
+    }
+
+    Some(split_idx)
+}
+
+fn sanitize_fts5_query(raw: &str) -> Option<String> {
+    let terms: Vec<String> = raw
+        .split_whitespace()
+        .map(|tok| {
+            tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+                .replace('"', "\"\"")
+        })
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{tok}\""))
+        .collect();
+
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" OR "))
+    }
+}
+
+impl StateStore {
+    pub async fn open(db_path: &Path) -> Result<Self> {
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create parent directory for {}", db_path.display())
+            })?;
+        }
+
+        let base_opts = SqliteConnectOptions::new()
+            .filename(db_path)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_millis(5_000))
+            .pragma("temp_store", "MEMORY")
+            .pragma("mmap_size", "268435456");
+
+        let writer = SqlitePoolOptions::new()
+            .max_connections(1)
+            .min_connections(1)
+            .connect_with(base_opts.clone().create_if_missing(true))
+            .await
+            .with_context(|| format!("failed to open SQLite writer pool at {}", db_path.display()))?;
+
+        sqlx::raw_sql(V1_SCHEMA_SQL)
+            .execute(&writer)
+            .await
+            .context("failed to apply v1 SQLite WAL schema")?;
+
+        let reader = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(base_opts.read_only(true))
+            .await
+            .with_context(|| format!("failed to open SQLite reader pool at {}", db_path.display()))?;
+
+        Ok(Self {
+            writer,
+            reader,
+            _temp_cleanup: None,
+        })
+    }
+
+    /// Opens an isolated temporary file-backed SQLite WAL store (suitable for tests so both the
+    /// single-writer pool and 4-connection `read_only` reader pool share real WAL files).
+    pub async fn open_in_memory_or_temp() -> Result<Self> {
+        let base_tmp = PathBuf::from("/tmp/opencode");
+        let root = if base_tmp.is_dir() {
+            base_tmp
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = root.join(format!("hobd-store-{}", next_monotonic_ulid()));
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create temp store dir {}", dir.display()))?;
+        let db_path = dir.join("state.db");
+
+        let mut store = Self::open(&db_path).await?;
+        store._temp_cleanup = Some(Arc::new(TempDbCleanup { dir }));
+        Ok(store)
+    }
+
+    pub fn compute_safe_compaction_split(steps: &[ActiveStep], keep_tail: usize) -> Option<usize> {
+        compute_safe_compaction_split(steps, keep_tail)
+    }
+
+    pub async fn wal_health_check(&self) -> Result<bool> {
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&self.writer)
+            .await
+            .context("writer WAL health check failed")?;
+        let ping: i64 = sqlx::query_scalar("SELECT 1")
+            .fetch_one(&self.reader)
+            .await
+            .context("reader pool health check failed")?;
+        Ok(ping == 1 && mode.eq_ignore_ascii_case("wal"))
+    }
+
+    pub fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before UNIX_EPOCH")
+            .as_millis() as i64
+    }
+
+    // ========================================================================
+    // 1. Agent State
+    // ========================================================================
+
+    pub async fn upsert_agent(
+        &self,
+        id: &str,
+        name: &str,
+        hearth_kind: HearthKind,
+        static_prefix_sha: Option<&str>,
+        next_heartbeat_at: Option<i64>,
+    ) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "INSERT INTO agents
+                (id, name, hearth_kind, status, static_prefix_sha, next_heartbeat_at, created_at)
+             VALUES (?1, ?2, ?3, 'IDLE', ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                hearth_kind = excluded.hearth_kind,
+                static_prefix_sha = COALESCE(excluded.static_prefix_sha, agents.static_prefix_sha),
+                next_heartbeat_at = COALESCE(excluded.next_heartbeat_at, agents.next_heartbeat_at)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(hearth_kind.as_str())
+        .bind(static_prefix_sha)
+        .bind(next_heartbeat_at)
+        .bind(now)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_agent_status(&self, agent_id: &str, status: &str) -> Result<()> {
+        sqlx::query("UPDATE agents SET status = ?1 WHERE id = ?2")
+            .bind(status)
+            .bind(agent_id)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_agent_primary_ref(
+        &self,
+        agent_id: &str,
+        primary_ref: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE agents SET primary_ref = ?1 WHERE id = ?2")
+            .bind(primary_ref)
+            .bind(agent_id)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_agent_next_heartbeat(
+        &self,
+        agent_id: &str,
+        next_heartbeat_at: i64,
+    ) -> Result<()> {
+        sqlx::query("UPDATE agents SET next_heartbeat_at = ?1 WHERE id = ?2")
+            .bind(next_heartbeat_at)
+            .bind(agent_id)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_agent_static_prefix_sha(
+        &self,
+        agent_id: &str,
+        static_prefix_sha: &str,
+    ) -> Result<()> {
+        sqlx::query("UPDATE agents SET static_prefix_sha = ?1 WHERE id = ?2")
+            .bind(static_prefix_sha)
+            .bind(agent_id)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_agent(&self, agent_id: &str) -> Result<Option<AgentRecord>> {
+        let row = sqlx::query(
+            "SELECT id, name, hearth_kind, primary_ref, status, static_prefix_sha,
+                    next_heartbeat_at, created_at
+             FROM agents
+             WHERE id = ?1",
+        )
+        .bind(agent_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        Ok(row.map(|r| AgentRecord {
+            id: r.get("id"),
+            name: r.get("name"),
+            hearth_kind: r.get("hearth_kind"),
+            primary_ref: r.get("primary_ref"),
+            status: r.get("status"),
+            static_prefix_sha: r.get("static_prefix_sha"),
+            next_heartbeat_at: r.get("next_heartbeat_at"),
+            created_at: r.get("created_at"),
+        }))
+    }
+
+    // ========================================================================
+    // 2. Events & Run Creation
+    // ========================================================================
+
+    /// Inserts an inbound event or returns the existing `event_id` if `dedupe_key` already exists.
+    /// Returns `(event_id, deduplicated)`.
+    pub async fn insert_event(
+        &self,
+        agent_id: &str,
+        source: &str,
+        dedupe_key: &str,
+        payload_json: &str,
+    ) -> Result<(String, bool)> {
+        let now = Self::now_ms();
+        let candidate_id = next_monotonic_ulid();
+        let mut tx = self.writer.begin().await?;
+
+        let res = sqlx::query(
+            "INSERT OR IGNORE INTO events
+                (id, agent_id, source, dedupe_key, payload_json, triage_status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'PENDING', ?6)",
+        )
+        .bind(&candidate_id)
+        .bind(agent_id)
+        .bind(source)
+        .bind(dedupe_key)
+        .bind(payload_json)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        if res.rows_affected() == 1 {
+            tx.commit().await?;
+            return Ok((candidate_id, false));
+        }
+
+        let existing_id: String =
+            sqlx::query_scalar("SELECT id FROM events WHERE dedupe_key = ?1")
+                .bind(dedupe_key)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
+        Ok((existing_id, true))
+    }
+
+    pub async fn get_event(&self, event_id: &str) -> Result<Option<StoredEvent>> {
+        let row = sqlx::query(
+            "SELECT id, agent_id, source, dedupe_key, payload_json, triage_status,
+                    inferred_mode, triage_reason, created_at
+             FROM events
+             WHERE id = ?1",
+        )
+        .bind(event_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        row.map(|r| Self::decode_stored_event(&r)).transpose()
+    }
+
+    pub async fn list_pending_events(
+        &self,
+        agent_id: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<StoredEvent>> {
+        let rows = sqlx::query(
+            "SELECT id, agent_id, source, dedupe_key, payload_json, triage_status,
+                    inferred_mode, triage_reason, created_at
+             FROM events
+             WHERE triage_status = 'PENDING'
+               AND (?1 IS NULL OR agent_id = ?1)
+             ORDER BY created_at ASC, id ASC
+             LIMIT ?2",
+        )
+        .bind(agent_id)
+        .bind(limit.max(1))
+        .fetch_all(&self.reader)
+        .await?;
+
+        rows.iter().map(Self::decode_stored_event).collect()
+    }
+
+    fn decode_stored_event(r: &SqliteRow) -> Result<StoredEvent> {
+        let mode_raw: Option<String> = r.get("inferred_mode");
+        let inferred_mode = mode_raw.as_deref().map(RunMode::from_str).transpose()?;
+        Ok(StoredEvent {
+            id: r.get("id"),
+            agent_id: r.get("agent_id"),
+            source: r.get("source"),
+            dedupe_key: r.get("dedupe_key"),
+            payload_json: r.get("payload_json"),
+            triage_status: r.get("triage_status"),
+            inferred_mode,
+            triage_reason: r.get("triage_reason"),
+            created_at: r.get("created_at"),
+        })
+    }
+
+    pub async fn mark_event_triaged(
+        &self,
+        event_id: &str,
+        status: &str,
+        mode: Option<RunMode>,
+        reason: &str,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE events
+             SET triage_status = ?1, inferred_mode = ?2, triage_reason = ?3
+             WHERE id = ?4",
+        )
+        .bind(status)
+        .bind(mode.map(|m| m.as_str()))
+        .bind(reason)
+        .bind(event_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    /// Atomically creates a `QUEUED` run and seeds `run_steps` `seq = 1` (`SYSTEM_EVENT`)
+    /// with `CanonicalTurn::user_text(initial_user_prompt)`.
+    pub async fn create_run_with_initial_turn(
+        &self,
+        agent_id: &str,
+        trigger_event_id: Option<&str>,
+        mode: RunMode,
+        goal_summary: &str,
+        repo_id: Option<&str>,
+        initial_user_prompt: &str,
+    ) -> Result<String> {
+        let now = Self::now_ms();
+        let run_id = next_monotonic_ulid();
+        let init_turn = CanonicalTurn::user_text(initial_user_prompt);
+        let content_json = serde_json::to_string(&init_turn)?;
+        let idempotency_key = format!("init:{run_id}");
+
+        let mut tx = self.writer.begin().await?;
+
+        sqlx::query(
+            "INSERT INTO runs
+                (id, agent_id, trigger_event_id, mode, state, goal_summary, repo_id, step_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'QUEUED', ?5, ?6, 1, ?7)",
+        )
+        .bind(&run_id)
+        .bind(agent_id)
+        .bind(trigger_event_id)
+        .bind(mode.as_str())
+        .bind(goal_summary)
+        .bind(repo_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO run_steps
+                (run_id, seq, kind, idempotency_key, model_id, content_json, duration_ms, created_at)
+             VALUES (?1, 1, 'SYSTEM_EVENT', ?2, NULL, ?3, 0, ?4)",
+        )
+        .bind(&run_id)
+        .bind(&idempotency_key)
+        .bind(&content_json)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(run_id)
+    }
+
+    // ========================================================================
+    // 3. Mode-Aware Run Scheduling & Leases
+    // ========================================================================
+
+    /// Atomically claims the oldest eligible `QUEUED` run (or crashed `RUNNING` run with an expired
+    /// lease) for `agent_id`, enforcing per-agent concurrency limits:
+    /// - At most **1** active `mutating` run (`lease_expires_at >= now`).
+    /// - At most **`max_ephemeral_workers`** active `readonly` runs (`lease_expires_at >= now`).
+    pub async fn claim_next_run_for_agent(
+        &self,
+        agent_id: &str,
+        max_ephemeral_workers: usize,
+        lease_ms: i64,
+    ) -> Result<Option<ActiveRun>> {
+        let now = Self::now_ms();
+        let lease_until = now + lease_ms;
+        let mut tx = self.writer.begin().await?;
+
+        let claimed =
+            Self::try_claim_for_agent_in_tx(&mut tx, agent_id, max_ephemeral_workers, now, lease_until)
+                .await?;
+        tx.commit().await?;
+        Ok(claimed)
+    }
+
+    /// Scans `capacities` (`(agent_id, max_ephemeral_workers)`) and claims the next eligible run.
+    pub async fn claim_any_next_run(
+        &self,
+        capacities: &[(String, usize)],
+        default_lease_ms: i64,
+    ) -> Result<Option<ActiveRun>> {
+        if capacities.is_empty() {
+            return Ok(None);
+        }
+        let now = Self::now_ms();
+        let lease_until = now + default_lease_ms;
+        let mut tx = self.writer.begin().await?;
+
+        for (agent_id, max_ephemeral_workers) in capacities {
+            if let Some(run) = Self::try_claim_for_agent_in_tx(
+                &mut tx,
+                agent_id,
+                *max_ephemeral_workers,
+                now,
+                lease_until,
+            )
+            .await?
+            {
+                tx.commit().await?;
+                return Ok(Some(run));
+            }
+        }
+
+        tx.commit().await?;
+        Ok(None)
+    }
+
+    async fn try_claim_for_agent_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        agent_id: &str,
+        max_ephemeral_workers: usize,
+        now: i64,
+        lease_until: i64,
+    ) -> Result<Option<ActiveRun>> {
+        let active_mutating: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM runs
+             WHERE agent_id = ?1
+               AND mode = 'mutating'
+               AND state = 'RUNNING'
+               AND lease_expires_at >= ?2",
+        )
+        .bind(agent_id)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await?;
+
+        let active_readonly: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM runs
+             WHERE agent_id = ?1
+               AND mode = 'readonly'
+               AND state = 'RUNNING'
+               AND lease_expires_at >= ?2",
+        )
+        .bind(agent_id)
+        .bind(now)
+        .fetch_one(&mut **tx)
+        .await?;
+
+        let allow_mutating = i64::from(active_mutating < 1);
+        let allow_readonly = i64::from((active_readonly as usize) < max_ephemeral_workers);
+
+        if allow_mutating == 0 && allow_readonly == 0 {
+            return Ok(None);
+        }
+
+        let row = sqlx::query(
+            "SELECT id, agent_id, mode, goal_summary, repo_id, worktree_branch,
+                    worktree_head_sha, step_count, prompt_tokens
+             FROM runs
+             WHERE agent_id = ?1
+               AND (
+                   state = 'QUEUED'
+                   OR (state = 'RUNNING' AND (lease_expires_at IS NULL OR lease_expires_at < ?2))
+               )
+               AND (
+                   (?3 = 1 AND mode = 'mutating')
+                   OR (?4 = 1 AND mode = 'readonly')
+               )
+             ORDER BY updated_at ASC, rowid ASC
+             LIMIT 1",
+        )
+        .bind(agent_id)
+        .bind(now)
+        .bind(allow_mutating)
+        .bind(allow_readonly)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let run_id: String = row.get("id");
+        let mode_str: String = row.get("mode");
+        let mode = RunMode::from_str(&mode_str)?;
+
+        sqlx::query(
+            "UPDATE runs
+             SET state = 'RUNNING', lease_expires_at = ?1, updated_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(lease_until)
+        .bind(now)
+        .bind(&run_id)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(Some(ActiveRun {
+            id: run_id,
+            agent_id: row.get("agent_id"),
+            mode,
+            goal_summary: row.get("goal_summary"),
+            repo_id: row.get("repo_id"),
+            worktree_branch: row.get("worktree_branch"),
+            worktree_head_sha: row.get("worktree_head_sha"),
+            step_count: row.get("step_count"),
+            last_prompt_tokens: row.get("prompt_tokens"),
+        }))
+    }
+
+    pub async fn count_running_runs(&self) -> Result<usize> {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE state = 'RUNNING'")
+            .fetch_one(&self.reader)
+            .await?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub async fn renew_lease(&self, run_id: &str, lease_ms: i64) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query("UPDATE runs SET lease_expires_at = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(now + lease_ms)
+            .bind(now)
+            .bind(run_id)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_run_worktree(
+        &self,
+        run_id: &str,
+        branch: Option<&str>,
+        head_sha: Option<&str>,
+    ) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "UPDATE runs
+             SET worktree_branch = ?1, worktree_head_sha = ?2, updated_at = ?3
+             WHERE id = ?4",
+        )
+        .bind(branch)
+        .bind(head_sha)
+        .bind(now)
+        .bind(run_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn transition_run_state(&self, run_id: &str, new_state: &str) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "UPDATE runs
+             SET state = ?1, lease_expires_at = NULL, updated_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(new_state)
+        .bind(now)
+        .bind(run_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    /// Transitions all `SLEEPING` runs for `agent_id` back to `QUEUED` and returns woken run IDs.
+    pub async fn wake_sleeping_runs(&self, agent_id: &str) -> Result<Vec<String>> {
+        let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+
+        let rows = sqlx::query(
+            "SELECT id
+             FROM runs
+             WHERE agent_id = ?1 AND state = 'SLEEPING'
+             ORDER BY updated_at ASC, id ASC",
+        )
+        .bind(agent_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut woken = Vec::with_capacity(rows.len());
+        for row in rows {
+            let run_id: String = row.get("id");
+            sqlx::query("UPDATE runs SET state = 'QUEUED', updated_at = ?1 WHERE id = ?2")
+                .bind(now)
+                .bind(&run_id)
+                .execute(&mut *tx)
+                .await?;
+            woken.push(run_id);
+        }
+
+        tx.commit().await?;
+        Ok(woken)
+    }
+
+    // ========================================================================
+    // 4. Steps, Compaction, Steering & Tool Receipts
+    // ========================================================================
+
+    /// Loads uncompacted steps ordered with any active `COMPACTION` checkpoint FIRST, followed by
+    /// surviving recent turns in monotonic `seq ASC` order (`PLAN.md` Section 2.3 fix).
+    pub async fn load_active_steps(&self, run_id: &str) -> Result<Vec<ActiveStep>> {
+        let rows = sqlx::query(
+            "SELECT seq, kind, content_json
+             FROM run_steps
+             WHERE run_id = ?1 AND compacted_by_seq IS NULL
+             ORDER BY CASE WHEN kind = 'COMPACTION' THEN 0 ELSE 1 END ASC, seq ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let mut steps = Vec::with_capacity(rows.len());
+        for row in rows {
+            let content_json: String = row.get("content_json");
+            let turn: CanonicalTurn = serde_json::from_str(&content_json)?;
+            steps.push(ActiveStep {
+                seq: row.get("seq"),
+                kind: row.get("kind"),
+                turn,
+            });
+        }
+        Ok(steps)
+    }
+
+    /// Returns `(max_seq, ordered_turns)` where any active `COMPACTION` checkpoint summary precedes
+    /// surviving recent turns in prompt order.
+    pub async fn load_active_turns(&self, run_id: &str) -> Result<(i64, Vec<CanonicalTurn>)> {
+        let steps = self.load_active_steps(run_id).await?;
+        let max_seq = steps.iter().map(|s| s.seq).max().unwrap_or(0);
+        let turns = steps.into_iter().map(|s| s.turn).collect();
+        Ok((max_seq, turns))
+    }
+
+    pub async fn list_steps_after(&self, run_id: &str, after_seq: i64) -> Result<Vec<RunStepDto>> {
+        let rows = sqlx::query(
+            "SELECT run_id, seq, kind, model_id, content_json, duration_ms, created_at
+             FROM run_steps
+             WHERE run_id = ?1 AND seq > ?2
+             ORDER BY seq ASC",
+        )
+        .bind(run_id)
+        .bind(after_seq)
+        .fetch_all(&self.reader)
+        .await?;
+
+        rows.iter().map(Self::decode_run_step_dto).collect()
+    }
+
+    fn decode_run_step_dto(row: &SqliteRow) -> Result<RunStepDto> {
+        let content_json: String = row.get("content_json");
+        let turn: CanonicalTurn = serde_json::from_str(&content_json)?;
+        Ok(RunStepDto {
+            run_id: row.get("run_id"),
+            seq: row.get("seq"),
+            kind: row.get("kind"),
+            model_id: row.get("model_id"),
+            turn,
+            duration_ms: row.get("duration_ms"),
+            created_at: row.get("created_at"),
+        })
+    }
+
+    pub async fn find_step_by_idempotency(&self, key: &str) -> Result<Option<CanonicalTurn>> {
+        let row = sqlx::query("SELECT content_json FROM run_steps WHERE idempotency_key = ?1")
+            .bind(key)
+            .fetch_optional(&self.reader)
+            .await?;
+
+        match row {
+            Some(r) => {
+                let raw: String = r.get("content_json");
+                Ok(Some(serde_json::from_str(&raw)?))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Appends a step to `run_steps` (returning idempotently if `idempotency_key` already exists)
+    /// and optionally drains pending `run_steering` rows into the same `Role::User` turn.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_step_with_steering(
+        &self,
+        run_id: &str,
+        kind: &str,
+        idempotency_key: &str,
+        model_id: Option<&str>,
+        mut turn: CanonicalTurn,
+        usage: Option<&TokenUsage>,
+        duration_ms: i64,
+        drain_steering: bool,
+    ) -> Result<RunStepDto> {
+        let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+
+        if let Some(existing) = sqlx::query(
+            "SELECT run_id, seq, kind, model_id, content_json, duration_ms, created_at
+             FROM run_steps
+             WHERE idempotency_key = ?1",
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let dto = Self::decode_run_step_dto(&existing)?;
+            tx.commit().await?;
+            return Ok(dto);
+        }
+
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_steps WHERE run_id = ?1",
+        )
+        .bind(run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if drain_steering && turn.role == Role::User {
+            let steering_rows = sqlx::query(
+                "SELECT id, author, message
+                 FROM run_steering
+                 WHERE run_id = ?1 AND consumed_by_seq IS NULL
+                 ORDER BY created_at ASC, id ASC",
+            )
+            .bind(run_id)
+            .fetch_all(&mut *tx)
+            .await?;
+
+            for srow in steering_rows {
+                let sid: String = srow.get("id");
+                let author: String = srow.get("author");
+                let msg: String = srow.get("message");
+                turn.blocks.push(ContentBlock::Text {
+                    text: format!("[USER STEERING ({author})]: {msg}"),
+                });
+                sqlx::query("UPDATE run_steering SET consumed_by_seq = ?1 WHERE id = ?2")
+                    .bind(next_seq)
+                    .bind(sid)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        let content_json = serde_json::to_string(&turn)?;
+
+        sqlx::query(
+            "INSERT INTO run_steps
+                (run_id, seq, kind, idempotency_key, model_id, content_json, duration_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(run_id)
+        .bind(next_seq)
+        .bind(kind)
+        .bind(idempotency_key)
+        .bind(model_id)
+        .bind(&content_json)
+        .bind(duration_ms)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        let (p_tok, c_tok, out_tok) = usage
+            .map(|u| (u.prompt_tokens, u.cached_tokens, u.completion_tokens))
+            .unwrap_or((0, 0, 0));
+
+        sqlx::query(
+            "UPDATE runs
+             SET step_count = step_count + 1,
+                 prompt_tokens = CASE WHEN ?1 > 0 THEN ?1 ELSE prompt_tokens END,
+                 cached_tokens = cached_tokens + ?2,
+                 completion_tokens = completion_tokens + ?3,
+                 updated_at = ?4
+             WHERE id = ?5",
+        )
+        .bind(p_tok)
+        .bind(c_tok)
+        .bind(out_tok)
+        .bind(now)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(RunStepDto {
+            run_id: run_id.to_string(),
+            seq: next_seq,
+            kind: kind.to_string(),
+            model_id: model_id.map(str::to_string),
+            turn,
+            duration_ms: Some(duration_ms),
+            created_at: now,
+        })
+    }
+
+    /// Enqueues a human steering instruction for `run_id`.
+    /// If the run is currently `SLEEPING`, atomically wakes it (`SLEEPING -> QUEUED`).
+    /// Returns `(steering_id, updated_run_state)`.
+    pub async fn queue_steering(
+        &self,
+        run_id: &str,
+        author: &str,
+        message: &str,
+    ) -> Result<(String, String)> {
+        let now = Self::now_ms();
+        let steering_id = next_monotonic_ulid();
+        let mut tx = self.writer.begin().await?;
+
+        let current_state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM runs WHERE id = ?1")
+                .bind(run_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(current_state) = current_state else {
+            bail!("run '{run_id}' not found");
+        };
+
+        sqlx::query(
+            "INSERT INTO run_steering (id, run_id, author, message, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(&steering_id)
+        .bind(run_id)
+        .bind(author)
+        .bind(message)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        let updated_state = if current_state == "SLEEPING" {
+            sqlx::query("UPDATE runs SET state = 'QUEUED', updated_at = ?1 WHERE id = ?2")
+                .bind(now)
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await?;
+            "QUEUED".to_string()
+        } else {
+            current_state
+        };
+
+        tx.commit().await?;
+        Ok((steering_id, updated_state))
+    }
+
+    /// Drains any pending unconsumed `run_steering` rows into a standalone `SYSTEM_EVENT` (`Role::User`)
+    /// step (used when a `SLEEPING` run wakes up before invoking the next model turn).
+    pub async fn drain_pending_steering_as_step(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<RunStepDto>> {
+        let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+
+        let steering_rows = sqlx::query(
+            "SELECT id, author, message
+             FROM run_steering
+             WHERE run_id = ?1 AND consumed_by_seq IS NULL
+             ORDER BY created_at ASC, id ASC",
+        )
+        .bind(run_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if steering_rows.is_empty() {
+            tx.commit().await?;
+            return Ok(None);
+        }
+
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_steps WHERE run_id = ?1",
+        )
+        .bind(run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let mut blocks = Vec::with_capacity(steering_rows.len());
+        for srow in steering_rows {
+            let sid: String = srow.get("id");
+            let author: String = srow.get("author");
+            let msg: String = srow.get("message");
+            blocks.push(ContentBlock::Text {
+                text: format!("[USER STEERING ({author})]: {msg}"),
+            });
+            sqlx::query("UPDATE run_steering SET consumed_by_seq = ?1 WHERE id = ?2")
+                .bind(next_seq)
+                .bind(sid)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        let turn = CanonicalTurn {
+            role: Role::User,
+            blocks,
+        };
+        let content_json = serde_json::to_string(&turn)?;
+        let idempotency_key = format!("steering:{run_id}:{next_seq}");
+
+        sqlx::query(
+            "INSERT INTO run_steps
+                (run_id, seq, kind, idempotency_key, model_id, content_json, duration_ms, created_at)
+             VALUES (?1, ?2, 'SYSTEM_EVENT', ?3, NULL, ?4, 0, ?5)",
+        )
+        .bind(run_id)
+        .bind(next_seq)
+        .bind(&idempotency_key)
+        .bind(&content_json)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE runs
+             SET step_count = step_count + 1, updated_at = ?1
+             WHERE id = ?2",
+        )
+        .bind(now)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(Some(RunStepDto {
+            run_id: run_id.to_string(),
+            seq: next_seq,
+            kind: "SYSTEM_EVENT".to_string(),
+            model_id: None,
+            turn,
+            duration_ms: Some(0),
+            created_at: now,
+        }))
+    }
+
+    /// Commits a `COMPACTION` summary checkpoint step and marks all active steps with `seq <= up_to_seq`
+    /// (as well as any prior active `COMPACTION` checkpoint) as `compacted_by_seq = new_seq`.
+    pub async fn compact_older_steps(
+        &self,
+        run_id: &str,
+        up_to_seq: i64,
+        summary_markdown: &str,
+    ) -> Result<RunStepDto> {
+        let now = Self::now_ms();
+        let idempotency_key = format!("compact:{run_id}:{up_to_seq}");
+        let compaction_turn = CanonicalTurn {
+            role: Role::User,
+            blocks: vec![ContentBlock::Text {
+                text: format!("## Prior Execution Checkpoint Summary\n{summary_markdown}"),
+            }],
+        };
+        let content_json = serde_json::to_string(&compaction_turn)?;
+
+        let mut tx = self.writer.begin().await?;
+
+        if let Some(existing) = sqlx::query(
+            "SELECT run_id, seq, kind, model_id, content_json, duration_ms, created_at
+             FROM run_steps
+             WHERE idempotency_key = ?1",
+        )
+        .bind(&idempotency_key)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            let dto = Self::decode_run_step_dto(&existing)?;
+            tx.commit().await?;
+            return Ok(dto);
+        }
+
+        let new_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM run_steps WHERE run_id = ?1",
+        )
+        .bind(run_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO run_steps
+                (run_id, seq, kind, idempotency_key, model_id, content_json, duration_ms, created_at)
+             VALUES (?1, ?2, 'COMPACTION', ?3, NULL, ?4, 0, ?5)",
+        )
+        .bind(run_id)
+        .bind(new_seq)
+        .bind(&idempotency_key)
+        .bind(&content_json)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE run_steps
+             SET compacted_by_seq = ?1
+             WHERE run_id = ?2
+               AND seq < ?1
+               AND (seq <= ?3 OR kind = 'COMPACTION')
+               AND compacted_by_seq IS NULL",
+        )
+        .bind(new_seq)
+        .bind(run_id)
+        .bind(up_to_seq)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE runs
+             SET step_count = step_count + 1, updated_at = ?1
+             WHERE id = ?2",
+        )
+        .bind(now)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(RunStepDto {
+            run_id: run_id.to_string(),
+            seq: new_seq,
+            kind: "COMPACTION".to_string(),
+            model_id: None,
+            turn: compaction_turn,
+            duration_ms: Some(0),
+            created_at: now,
+        })
+    }
+
+    pub async fn get_tool_receipt(
+        &self,
+        run_id: &str,
+        tool_use_id: &str,
+    ) -> Result<Option<(String, bool)>> {
+        let row = sqlx::query(
+            "SELECT output_text, is_error
+             FROM tool_receipts
+             WHERE run_id = ?1 AND tool_use_id = ?2",
+        )
+        .bind(run_id)
+        .bind(tool_use_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        Ok(row.map(|r| {
+            let output_text: String = r.get("output_text");
+            let is_error: i64 = r.get("is_error");
+            (output_text, is_error != 0)
+        }))
+    }
+
+    pub async fn record_tool_receipt(
+        &self,
+        run_id: &str,
+        tool_use_id: &str,
+        tool_name: &str,
+        output_text: &str,
+        is_error: bool,
+    ) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "INSERT INTO tool_receipts
+                (run_id, tool_use_id, tool_name, output_text, is_error, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(run_id, tool_use_id) DO UPDATE SET
+                output_text = excluded.output_text,
+                is_error = excluded.is_error",
+        )
+        .bind(run_id)
+        .bind(tool_use_id)
+        .bind(tool_name)
+        .bind(output_text)
+        .bind(i64::from(is_error))
+        .bind(now)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    // ========================================================================
+    // 5. Approvals
+    // ========================================================================
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn park_for_approval(
+        &self,
+        run_id: &str,
+        step_seq: i64,
+        tool_use_id: &str,
+        tool_name: &str,
+        tool_args: &Value,
+        risk_summary: &str,
+        ttl_ms: i64,
+    ) -> Result<ApprovalItem> {
+        let now = Self::now_ms();
+        let expires_at = now + ttl_ms;
+        let args_json = serde_json::to_string(tool_args)?;
+        let mut tx = self.writer.begin().await?;
+
+        let agent_id: Option<String> =
+            sqlx::query_scalar("SELECT agent_id FROM runs WHERE id = ?1")
+                .bind(run_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if agent_id.is_none() {
+            bail!("run '{run_id}' not found");
+        }
+
+        if let Some(existing) = sqlx::query(
+            "SELECT id, decision, decision_note, decided_by, decided_at, expires_at
+             FROM approvals
+             WHERE run_id = ?1 AND step_seq = ?2 AND tool_use_id = ?3",
+        )
+        .bind(run_id)
+        .bind(step_seq)
+        .bind(tool_use_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            sqlx::query(
+                "UPDATE runs
+                 SET state = 'WAITING_APPROVAL', lease_expires_at = NULL, updated_at = ?1
+                 WHERE id = ?2",
+            )
+            .bind(now)
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
+
+            let item = ApprovalItem {
+                id: existing.get("id"),
+                run_id: run_id.to_string(),
+                agent_id,
+                step_seq,
+                tool_use_id: tool_use_id.to_string(),
+                tool_name: tool_name.to_string(),
+                tool_args: tool_args.clone(),
+                risk_summary: risk_summary.to_string(),
+                decision: existing.get("decision"),
+                decision_note: existing.get("decision_note"),
+                decided_by: existing.get("decided_by"),
+                decided_at: existing.get("decided_at"),
+                expires_at: existing.get("expires_at"),
+                diff_preview: None,
+            };
+            tx.commit().await?;
+            return Ok(item);
+        }
+
+        let approval_id = next_monotonic_ulid();
+
+        sqlx::query(
+            "INSERT INTO approvals
+                (id, run_id, step_seq, tool_use_id, tool_name, tool_args_json, risk_summary, decision, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'PENDING', ?8)",
+        )
+        .bind(&approval_id)
+        .bind(run_id)
+        .bind(step_seq)
+        .bind(tool_use_id)
+        .bind(tool_name)
+        .bind(&args_json)
+        .bind(risk_summary)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE runs
+             SET state = 'WAITING_APPROVAL', lease_expires_at = NULL, updated_at = ?1
+             WHERE id = ?2",
+        )
+        .bind(now)
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(ApprovalItem {
+            id: approval_id,
+            run_id: run_id.to_string(),
+            agent_id,
+            step_seq,
+            tool_use_id: tool_use_id.to_string(),
+            tool_name: tool_name.to_string(),
+            tool_args: tool_args.clone(),
+            risk_summary: risk_summary.to_string(),
+            decision: "PENDING".to_string(),
+            decision_note: None,
+            decided_by: None,
+            decided_at: None,
+            expires_at,
+            diff_preview: None,
+        })
+    }
+
+    pub async fn get_approval_decision(
+        &self,
+        run_id: &str,
+        step_seq: i64,
+        tool_use_id: &str,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let row = sqlx::query(
+            "SELECT decision, decision_note
+             FROM approvals
+             WHERE run_id = ?1 AND step_seq = ?2 AND tool_use_id = ?3",
+        )
+        .bind(run_id)
+        .bind(step_seq)
+        .bind(tool_use_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        Ok(row.map(|r| (r.get("decision"), r.get("decision_note"))))
+    }
+
+    pub async fn list_pending_approvals(
+        &self,
+        run_id_filter: Option<&str>,
+    ) -> Result<Vec<ApprovalItem>> {
+        let rows = sqlx::query(
+            "SELECT a.id, a.run_id, r.agent_id, a.step_seq, a.tool_use_id, a.tool_name,
+                    a.tool_args_json, a.risk_summary, a.decision, a.decision_note,
+                    a.decided_by, a.decided_at, a.expires_at
+             FROM approvals a
+             JOIN runs r ON r.id = a.run_id
+             WHERE a.decision = 'PENDING'
+               AND (?1 IS NULL OR a.run_id = ?1)
+             ORDER BY a.expires_at ASC, a.id ASC",
+        )
+        .bind(run_id_filter)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let args_raw: String = row.get("tool_args_json");
+            let tool_args: Value = serde_json::from_str(&args_raw).unwrap_or(Value::Null);
+            items.push(ApprovalItem {
+                id: row.get("id"),
+                run_id: row.get("run_id"),
+                agent_id: row.get("agent_id"),
+                step_seq: row.get("step_seq"),
+                tool_use_id: row.get("tool_use_id"),
+                tool_name: row.get("tool_name"),
+                tool_args,
+                risk_summary: row.get("risk_summary"),
+                decision: row.get("decision"),
+                decision_note: row.get("decision_note"),
+                decided_by: row.get("decided_by"),
+                decided_at: row.get("decided_at"),
+                expires_at: row.get("expires_at"),
+                diff_preview: None,
+            });
+        }
+        Ok(items)
+    }
+
+    pub async fn record_approval_decision(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecisionValue,
+        decided_by: &str,
+        note: Option<&str>,
+    ) -> Result<ApprovalDecisionResponse> {
+        let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+
+        let row = sqlx::query("SELECT run_id, decision FROM approvals WHERE id = ?1")
+            .bind(approval_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+        let Some(row) = row else {
+            bail!("approval '{approval_id}' not found");
+        };
+        let run_id: String = row.get("run_id");
+        let current_decision: String = row.get("decision");
+        if current_decision != "PENDING" {
+            bail!("approval '{approval_id}' is already decided ({current_decision})");
+        }
+
+        sqlx::query(
+            "UPDATE approvals
+             SET decision = ?1, decision_note = ?2, decided_by = ?3, decided_at = ?4
+             WHERE id = ?5",
+        )
+        .bind(decision.as_str())
+        .bind(note)
+        .bind(decided_by)
+        .bind(now)
+        .bind(approval_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE runs
+             SET state = CASE WHEN state = 'WAITING_APPROVAL' THEN 'QUEUED' ELSE state END,
+                 updated_at = ?1
+             WHERE id = ?2",
+        )
+        .bind(now)
+        .bind(&run_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let run_state: String = sqlx::query_scalar("SELECT state FROM runs WHERE id = ?1")
+            .bind(&run_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+
+        Ok(ApprovalDecisionResponse {
+            approval_id: approval_id.to_string(),
+            run_id,
+            decision: decision.as_str().to_string(),
+            run_state,
+        })
+    }
+
+    pub async fn expire_stale_approvals(&self) -> Result<usize> {
+        let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+
+        let stale_rows = sqlx::query(
+            "SELECT id, run_id
+             FROM approvals
+             WHERE decision = 'PENDING' AND expires_at <= ?1",
+        )
+        .bind(now)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let count = stale_rows.len();
+        for row in stale_rows {
+            let approval_id: String = row.get("id");
+            let run_id: String = row.get("run_id");
+
+            sqlx::query(
+                "UPDATE approvals
+                 SET decision = 'EXPIRED',
+                     decision_note = COALESCE(decision_note, 'Approval TTL expired'),
+                     decided_at = ?1
+                 WHERE id = ?2",
+            )
+            .bind(now)
+            .bind(&approval_id)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE runs
+                 SET state = CASE WHEN state = 'WAITING_APPROVAL' THEN 'QUEUED' ELSE state END,
+                     updated_at = ?1
+                 WHERE id = ?2",
+            )
+            .bind(now)
+            .bind(&run_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(count)
+    }
+
+    // ========================================================================
+    // 6. Control Plane Queries
+    // ========================================================================
+
+    pub async fn get_run_summary(&self, run_id: &str) -> Result<Option<RunSummary>> {
+        let row = sqlx::query(
+            "SELECT id, agent_id, trigger_event_id, mode, state, goal_summary, repo_id,
+                    worktree_branch, worktree_head_sha, step_count, prompt_tokens,
+                    cached_tokens, completion_tokens, updated_at
+             FROM runs
+             WHERE id = ?1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        Ok(row.map(|r| Self::decode_run_summary(&r)))
+    }
+
+    pub async fn list_runs(&self, query: &ListRunsQuery) -> Result<ListRunsResponse> {
+        let limit = query.limit.unwrap_or(50).clamp(1, 200) as i64;
+
+        let (cursor_ts, cursor_id): (Option<i64>, Option<String>) =
+            if let Some(raw_cursor) = query.cursor.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                if let Some((ts_str, id_str)) = raw_cursor.split_once(':') {
+                    let ts: i64 = ts_str.parse().context("invalid pagination cursor timestamp")?;
+                    (Some(ts), Some(id_str.to_string()))
+                } else {
+                    let ts: Option<i64> =
+                        sqlx::query_scalar("SELECT updated_at FROM runs WHERE id = ?1")
+                            .bind(raw_cursor)
+                            .fetch_optional(&self.reader)
+                            .await?;
+                    match ts {
+                        Some(t) => (Some(t), Some(raw_cursor.to_string())),
+                        None => (None, None),
+                    }
+                }
+            } else {
+                (None, None)
+            };
+
+        let rows = sqlx::query(
+            "SELECT id, agent_id, trigger_event_id, mode, state, goal_summary, repo_id,
+                    worktree_branch, worktree_head_sha, step_count, prompt_tokens,
+                    cached_tokens, completion_tokens, updated_at
+             FROM runs
+             WHERE (?1 IS NULL OR agent_id = ?1)
+               AND (?2 IS NULL OR state = ?2)
+               AND (?3 IS NULL OR mode = ?3)
+               AND (?4 IS NULL OR updated_at < ?4 OR (updated_at = ?4 AND id < ?5))
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?6",
+        )
+        .bind(query.agent_id.as_deref())
+        .bind(query.state.as_deref())
+        .bind(query.mode.as_deref())
+        .bind(cursor_ts)
+        .bind(cursor_id.as_deref())
+        .bind(limit + 1)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let mut runs: Vec<RunSummary> = rows.iter().map(Self::decode_run_summary).collect();
+        let next_cursor = if (runs.len() as i64) > limit {
+            runs.truncate(limit as usize);
+            runs.last().map(|last| format!("{}:{}", last.updated_at, last.id))
+        } else {
+            None
+        };
+
+        Ok(ListRunsResponse { runs, next_cursor })
+    }
+
+    fn decode_run_summary(r: &SqliteRow) -> RunSummary {
+        RunSummary {
+            id: r.get("id"),
+            agent_id: r.get("agent_id"),
+            trigger_event_id: r.get("trigger_event_id"),
+            mode: r.get("mode"),
+            state: r.get("state"),
+            goal_summary: r.get("goal_summary"),
+            repo_id: r.get("repo_id"),
+            worktree_branch: r.get("worktree_branch"),
+            worktree_head_sha: r.get("worktree_head_sha"),
+            step_count: r.get("step_count"),
+            prompt_tokens: r.get("prompt_tokens"),
+            cached_tokens: r.get("cached_tokens"),
+            completion_tokens: r.get("completion_tokens"),
+            updated_at: r.get("updated_at"),
+        }
+    }
+
+    // ========================================================================
+    // 7. Repo Snapshots, Agent Notes & FTS5 BM25 Search
+    // ========================================================================
+
+    pub async fn upsert_repo_snapshot(
+        &self,
+        repo_id: &str,
+        remote_url: &str,
+        mirror_path: &str,
+        head_sha: &str,
+        repomap_text: &str,
+    ) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "INSERT INTO repo_snapshots
+                (repo_id, remote_url, mirror_path, indexed_head_sha, repomap_text, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(repo_id) DO UPDATE SET
+                remote_url = excluded.remote_url,
+                mirror_path = excluded.mirror_path,
+                indexed_head_sha = excluded.indexed_head_sha,
+                repomap_text = excluded.repomap_text,
+                updated_at = excluded.updated_at",
+        )
+        .bind(repo_id)
+        .bind(remote_url)
+        .bind(mirror_path)
+        .bind(head_sha)
+        .bind(repomap_text)
+        .bind(now)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_repo_snapshot(&self, repo_id: &str) -> Result<Option<RepoSnapshotInfo>> {
+        let row = sqlx::query(
+            "SELECT repo_id, remote_url, mirror_path, indexed_head_sha, repomap_text
+             FROM repo_snapshots
+             WHERE repo_id = ?1",
+        )
+        .bind(repo_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        Ok(row.map(|r| {
+            let mirror_str: String = r.get("mirror_path");
+            RepoSnapshotInfo {
+                repo_id: r.get("repo_id"),
+                remote_url: r.get("remote_url"),
+                mirror_path: PathBuf::from(mirror_str),
+                indexed_head_sha: r.get("indexed_head_sha"),
+                repomap_text: r.get("repomap_text"),
+            }
+        }))
+    }
+
+    pub async fn upsert_agent_note(
+        &self,
+        agent_id: &str,
+        topic: &str,
+        body: &str,
+        pinned: bool,
+    ) -> Result<String> {
+        let now = Self::now_ms();
+        let candidate_id = next_monotonic_ulid();
+        let mut tx = self.writer.begin().await?;
+
+        sqlx::query(
+            "INSERT INTO agent_notes (id, agent_id, topic, body, pinned, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(agent_id, topic) DO UPDATE SET
+                body = excluded.body,
+                pinned = excluded.pinned,
+                updated_at = excluded.updated_at",
+        )
+        .bind(&candidate_id)
+        .bind(agent_id)
+        .bind(topic)
+        .bind(body)
+        .bind(i64::from(pinned))
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        let note_id: String = sqlx::query_scalar(
+            "SELECT id FROM agent_notes WHERE agent_id = ?1 AND topic = ?2",
+        )
+        .bind(agent_id)
+        .bind(topic)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "DELETE FROM fts_documents
+             WHERE owner_kind = 'agent_note' AND owner_id = ?1 AND path_or_topic = ?2",
+        )
+        .bind(agent_id)
+        .bind(topic)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO fts_documents (owner_kind, owner_id, path_or_topic, body)
+             VALUES ('agent_note', ?1, ?2, ?3)",
+        )
+        .bind(agent_id)
+        .bind(topic)
+        .bind(body)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(note_id)
+    }
+
+    pub async fn list_pinned_notes(&self, agent_id: &str) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query(
+            "SELECT topic, body
+             FROM agent_notes
+             WHERE agent_id = ?1 AND pinned = 1
+             ORDER BY topic ASC",
+        )
+        .bind(agent_id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("topic"), r.get("body")))
+            .collect())
+    }
+
+    pub async fn replace_repo_fts_docs(
+        &self,
+        repo_id: &str,
+        docs: &[(String, String)],
+    ) -> Result<()> {
+        let mut tx = self.writer.begin().await?;
+
+        sqlx::query(
+            "DELETE FROM fts_documents WHERE owner_kind = 'repo_doc' AND owner_id = ?1",
+        )
+        .bind(repo_id)
+        .execute(&mut *tx)
+        .await?;
+
+        for (path, body) in docs {
+            sqlx::query(
+                "INSERT INTO fts_documents (owner_kind, owner_id, path_or_topic, body)
+                 VALUES ('repo_doc', ?1, ?2, ?3)",
+            )
+            .bind(repo_id)
+            .bind(path)
+            .bind(body)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn search_fts(
+        &self,
+        agent_id: &str,
+        repo_id: Option<&str>,
+        match_query: &str,
+        limit: usize,
+    ) -> Result<Vec<DocSearchHit>> {
+        let Some(sanitized) = sanitize_fts5_query(match_query) else {
+            return Ok(Vec::new());
+        };
+        let cap = limit.clamp(1, 50) as i64;
+
+        let rows = sqlx::query(
+            "SELECT owner_kind,
+                    owner_id,
+                    path_or_topic,
+                    snippet(fts_documents, 3, '»', '«', '…', 32) AS snippet
+             FROM fts_documents
+             WHERE fts_documents MATCH ?1
+               AND (
+                   (owner_kind = 'agent_note' AND owner_id = ?2)
+                   OR (owner_kind = 'repo_doc' AND (?3 IS NULL OR owner_id = ?3))
+               )
+             ORDER BY bm25(fts_documents) ASC
+             LIMIT ?4",
+        )
+        .bind(&sanitized)
+        .bind(agent_id)
+        .bind(repo_id)
+        .bind(cap)
+        .fetch_all(&self.reader)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| DocSearchHit {
+                owner_kind: r.get("owner_kind"),
+                owner_id: r.get("owner_id"),
+                path_or_topic: r.get("path_or_topic"),
+                snippet: r.get("snippet"),
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn wal_concurrent_readers_and_writer_produce_zero_sqlite_busy() {
+        let store = StateStore::open_in_memory_or_temp().await.unwrap();
+        assert!(store.wal_health_check().await.unwrap());
+
+        store
+            .upsert_agent("agent-a", "Agent A", HearthKind::Podman, Some("sha1"), None)
+            .await
+            .unwrap();
+
+        let (ev_id, dedup) = store
+            .insert_event("agent-a", "cli", "dedupe-1", "{\"prompt\":\"hi\"}")
+            .await
+            .unwrap();
+        assert!(!dedup);
+        let (ev_id_2, dedup_2) = store
+            .insert_event("agent-a", "cli", "dedupe-1", "{\"prompt\":\"hi\"}")
+            .await
+            .unwrap();
+        assert!(dedup_2);
+        assert_eq!(ev_id, ev_id_2);
+
+        let run_id = store
+            .create_run_with_initial_turn(
+                "agent-a",
+                Some(&ev_id),
+                RunMode::Mutating,
+                "Stress test WAL",
+                Some("core-repo"),
+                "Start work",
+            )
+            .await
+            .unwrap();
+
+        let writer_store = store.clone();
+        let writer_run = run_id.clone();
+        let writer_task = tokio::spawn(async move {
+            for i in 0..80_i64 {
+                let key = format!("stress-step:{i}");
+                let turn = if i % 2 == 0 {
+                    CanonicalTurn::assistant_text(format!("assistant step {i}"))
+                } else {
+                    CanonicalTurn::user_text(format!("user step {i}"))
+                };
+                writer_store
+                    .append_step_with_steering(
+                        &writer_run,
+                        "MODEL_TURN",
+                        &key,
+                        Some("qwen"),
+                        turn,
+                        Some(&TokenUsage {
+                            prompt_tokens: 100 + i,
+                            cached_tokens: 80,
+                            completion_tokens: 20,
+                        }),
+                        5,
+                        false,
+                    )
+                    .await
+                    .expect("writer must never hit SQLITE_BUSY");
+            }
+        });
+
+        let mut reader_tasks = Vec::new();
+        for _ in 0..8 {
+            let r_store = store.clone();
+            let r_run = run_id.clone();
+            reader_tasks.push(tokio::spawn(async move {
+                for _ in 0..40 {
+                    let (_seq, turns) = r_store
+                        .load_active_turns(&r_run)
+                        .await
+                        .expect("reader must never hit SQLITE_BUSY");
+                    assert!(!turns.is_empty());
+                    let summary = r_store
+                        .get_run_summary(&r_run)
+                        .await
+                        .expect("summary query must succeed")
+                        .unwrap();
+                    assert_eq!(summary.id, r_run);
+                }
+            }));
+        }
+
+        writer_task.await.unwrap();
+        for t in reader_tasks {
+            t.await.unwrap();
+        }
+
+        let steps = store.list_steps_after(&run_id, 0).await.unwrap();
+        assert_eq!(steps.len(), 81); // 1 initial SYSTEM_EVENT + 80 appended turns
+    }
+
+    #[tokio::test]
+    async fn mode_aware_scheduler_caps_mutating_to_one_and_readonly_to_ephemeral_limit() {
+        let store = StateStore::open_in_memory_or_temp().await.unwrap();
+        store
+            .upsert_agent("agent-cap", "Cap Agent", HearthKind::Podman, None, None)
+            .await
+            .unwrap();
+
+        let m1 = store
+            .create_run_with_initial_turn(
+                "agent-cap",
+                None,
+                RunMode::Mutating,
+                "mut 1",
+                None,
+                "p1",
+            )
+            .await
+            .unwrap();
+        let m2 = store
+            .create_run_with_initial_turn(
+                "agent-cap",
+                None,
+                RunMode::Mutating,
+                "mut 2",
+                None,
+                "p2",
+            )
+            .await
+            .unwrap();
+        let r1 = store
+            .create_run_with_initial_turn(
+                "agent-cap",
+                None,
+                RunMode::Readonly,
+                "ro 1",
+                None,
+                "p3",
+            )
+            .await
+            .unwrap();
+        let r2 = store
+            .create_run_with_initial_turn(
+                "agent-cap",
+                None,
+                RunMode::Readonly,
+                "ro 2",
+                None,
+                "p4",
+            )
+            .await
+            .unwrap();
+        let r3 = store
+            .create_run_with_initial_turn(
+                "agent-cap",
+                None,
+                RunMode::Readonly,
+                "ro 3",
+                None,
+                "p5",
+            )
+            .await
+            .unwrap();
+
+        // max_ephemeral_workers = 2 -> can claim m1, r1, r2, then None (m2 and r3 blocked)
+        let c1 = store
+            .claim_next_run_for_agent("agent-cap", 2, 60_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.id, m1);
+        assert_eq!(c1.mode, RunMode::Mutating);
+
+        let c2 = store
+            .claim_next_run_for_agent("agent-cap", 2, 60_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c2.id, r1);
+        assert_eq!(c2.mode, RunMode::Readonly);
+
+        let c3 = store
+            .claim_next_run_for_agent("agent-cap", 2, 60_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c3.id, r2);
+        assert_eq!(c3.mode, RunMode::Readonly);
+
+        // Capacity saturated (1 mutating + 2 readonly running)
+        assert!(
+            store
+                .claim_next_run_for_agent("agent-cap", 2, 60_000)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.count_running_runs().await.unwrap(), 3);
+
+        // Complete m1 -> m2 can now be claimed!
+        store.transition_run_state(&m1, "COMPLETED").await.unwrap();
+        let c4 = store
+            .claim_next_run_for_agent("agent-cap", 2, 60_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c4.id, m2);
+
+        // Complete r1 -> r3 can now be claimed!
+        store.transition_run_state(&r1, "COMPLETED").await.unwrap();
+        let c5 = store
+            .claim_next_run_for_agent("agent-cap", 2, 60_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c5.id, r3);
+    }
+
+    #[tokio::test]
+    async fn compaction_sorts_checkpoint_before_recent_turns_and_preserves_tool_pairing() {
+        let store = StateStore::open_in_memory_or_temp().await.unwrap();
+        store
+            .upsert_agent("agent-cmp", "Compactor", HearthKind::Podman, None, None)
+            .await
+            .unwrap();
+
+        // seq 1: SYSTEM_EVENT (User)
+        let run_id = store
+            .create_run_with_initial_turn(
+                "agent-cmp",
+                None,
+                RunMode::Mutating,
+                "Refactor parser",
+                None,
+                "Initial goal",
+            )
+            .await
+            .unwrap();
+
+        // seq 2..7: 3 pairs of (Assistant ToolUse -> User ToolResult), then seq 8: Assistant Text
+        for pair in 1..=3 {
+            let call_id = format!("call_{pair}");
+            store
+                .append_step_with_steering(
+                    &run_id,
+                    "MODEL_TURN",
+                    &format!("m:{pair}"),
+                    Some("claude"),
+                    CanonicalTurn {
+                        role: Role::Assistant,
+                        blocks: vec![ContentBlock::ToolUse {
+                            id: call_id.clone(),
+                            name: "fs.read_range".into(),
+                            input: json!({"path": "src/lib.rs"}),
+                        }],
+                    },
+                    None,
+                    10,
+                    false,
+                )
+                .await
+                .unwrap();
+
+            store
+                .append_step_with_steering(
+                    &run_id,
+                    "TOOL_RESULT",
+                    &format!("t:{pair}"),
+                    None,
+                    CanonicalTurn {
+                        role: Role::User,
+                        blocks: vec![ContentBlock::ToolResult {
+                            tool_use_id: call_id,
+                            content: "ok".into(),
+                            is_error: false,
+                        }],
+                    },
+                    None,
+                    5,
+                    false,
+                )
+                .await
+                .unwrap();
+        }
+
+        // seq 8: Assistant text
+        store
+            .append_step_with_steering(
+                &run_id,
+                "MODEL_TURN",
+                "m:final",
+                Some("claude"),
+                CanonicalTurn::assistant_text("Continuing analysis"),
+                None,
+                10,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let steps = store.load_active_steps(&run_id).await.unwrap();
+        assert_eq!(steps.len(), 8);
+        // Naive len - 4 = index 4, which is seq 5 (TOOL_RESULT for call_2!).
+        // compute_safe_compaction_split MUST snap backward to index 3 (seq 4, MODEL_TURN for call_2)
+        // so call_2's ToolUse + ToolResult stay paired in the surviving tail!
+        let split_idx = compute_safe_compaction_split(&steps, 4).unwrap();
+        assert_eq!(split_idx, 3);
+        assert!(!steps[split_idx].turn.has_tool_result());
+        assert!(!steps[split_idx - 1].turn.has_tool_use());
+
+        let up_to_seq = steps[split_idx - 1].seq;
+        assert_eq!(up_to_seq, 3);
+
+        let comp_dto = store
+            .compact_older_steps(&run_id, up_to_seq, "- Read initial files")
+            .await
+            .unwrap();
+        assert_eq!(comp_dto.seq, 9);
+        assert_eq!(comp_dto.kind, "COMPACTION");
+
+        // Reload active steps: COMPACTION (seq 9) MUST be at index 0 BEFORE seq 4..8!
+        let after = store.load_active_steps(&run_id).await.unwrap();
+        assert_eq!(after.len(), 6);
+        assert_eq!(after[0].kind, "COMPACTION");
+        assert_eq!(after[0].seq, 9);
+        assert_eq!(
+            after[1..].iter().map(|s| s.seq).collect::<Vec<_>>(),
+            vec![4, 5, 6, 7, 8]
+        );
+
+        // Multi-generation compaction: add 2 more turns (seq 10, 11) and compact again;
+        // verify old COMPACTION (seq 9) is superseded by new COMPACTION (seq 12)!
+        store
+            .append_step_with_steering(
+                &run_id,
+                "SYSTEM_EVENT",
+                "u:10",
+                None,
+                CanonicalTurn::user_text("next instruction"),
+                None,
+                1,
+                false,
+            )
+            .await
+            .unwrap();
+        store
+            .append_step_with_steering(
+                &run_id,
+                "MODEL_TURN",
+                "m:11",
+                Some("claude"),
+                CanonicalTurn::assistant_text("done"),
+                None,
+                1,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let steps_gen2 = store.load_active_steps(&run_id).await.unwrap();
+        let split2 = compute_safe_compaction_split(&steps_gen2, 4).unwrap();
+        let up_to_seq2 = steps_gen2[..split2]
+            .iter()
+            .filter(|s| s.kind != "COMPACTION")
+            .map(|s| s.seq)
+            .max()
+            .unwrap();
+        let comp2 = store
+            .compact_older_steps(&run_id, up_to_seq2, "- Gen 2 checkpoint")
+            .await
+            .unwrap();
+        assert_eq!(comp2.seq, 12);
+
+        let after_gen2 = store.load_active_steps(&run_id).await.unwrap();
+        assert_eq!(
+            after_gen2.iter().filter(|s| s.kind == "COMPACTION").count(),
+            1,
+            "only the newest COMPACTION row may remain active"
+        );
+        assert_eq!(after_gen2[0].seq, 12);
+    }
+
+    #[tokio::test]
+    async fn steering_wakes_sleeping_run_and_drains_into_tool_result_or_standalone_step() {
+        let store = StateStore::open_in_memory_or_temp().await.unwrap();
+        store
+            .upsert_agent("agent-st", "Steerer", HearthKind::Podman, None, None)
+            .await
+            .unwrap();
+
+        let run_id = store
+            .create_run_with_initial_turn(
+                "agent-st",
+                None,
+                RunMode::Mutating,
+                "Goal",
+                None,
+                "Hello",
+            )
+            .await
+            .unwrap();
+
+        // Transition to SLEEPING and verify steering atomically flips SLEEPING -> QUEUED
+        store.transition_run_state(&run_id, "SLEEPING").await.unwrap();
+        let (_sid, new_state) = store
+            .queue_steering(&run_id, "cli", "Focus on src/store.rs")
+            .await
+            .unwrap();
+        assert_eq!(new_state, "QUEUED");
+
+        // Drain standalone steering when waking from SLEEPING
+        let step = store
+            .drain_pending_steering_as_step(&run_id)
+            .await
+            .unwrap()
+            .expect("steering step created");
+        assert_eq!(step.turn.role, Role::User);
+        assert!(matches!(
+            &step.turn.blocks[0],
+            ContentBlock::Text { text } if text.contains("[USER STEERING (cli)]: Focus on src/store.rs")
+        ));
+        assert!(
+            store
+                .drain_pending_steering_as_step(&run_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Queue another steering message and drain directly into a TOOL_RESULT turn
+        store
+            .queue_steering(&run_id, "operator", "Skip benchmarks")
+            .await
+            .unwrap();
+        let tr_step = store
+            .append_step_with_steering(
+                &run_id,
+                "TOOL_RESULT",
+                "tr:1",
+                None,
+                CanonicalTurn {
+                    role: Role::User,
+                    blocks: vec![ContentBlock::ToolResult {
+                        tool_use_id: "call_99".into(),
+                        content: "exit 0".into(),
+                        is_error: false,
+                    }],
+                },
+                None,
+                12,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tr_step.turn.blocks.len(), 2);
+        assert!(matches!(
+            &tr_step.turn.blocks[1],
+            ContentBlock::Text { text } if text.contains("Skip benchmarks")
+        ));
+    }
+
+    #[tokio::test]
+    async fn approval_lifecycle_and_tool_receipts_roundtrip() {
+        let store = StateStore::open_in_memory_or_temp().await.unwrap();
+        store
+            .upsert_agent("agent-ap", "Approver", HearthKind::Podman, None, None)
+            .await
+            .unwrap();
+
+        let run_id = store
+            .create_run_with_initial_turn(
+                "agent-ap",
+                None,
+                RunMode::Mutating,
+                "Open PR",
+                None,
+                "Go",
+            )
+            .await
+            .unwrap();
+
+        let model_step = store
+            .append_step_with_steering(
+                &run_id,
+                "MODEL_TURN",
+                "m:ap1",
+                Some("claude"),
+                CanonicalTurn {
+                    role: Role::Assistant,
+                    blocks: vec![ContentBlock::ToolUse {
+                        id: "tu_push".into(),
+                        name: "git.remote.push_branch".into(),
+                        input: json!({"branch": "fix/wal"}),
+                    }],
+                },
+                None,
+                15,
+                false,
+            )
+            .await
+            .unwrap();
+
+        let item = store
+            .park_for_approval(
+                &run_id,
+                model_step.seq,
+                "tu_push",
+                "git.remote.push_branch",
+                &json!({"branch": "fix/wal"}),
+                "Pushes branch to origin",
+                60_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(item.decision, "PENDING");
+
+        let run_summary = store.get_run_summary(&run_id).await.unwrap().unwrap();
+        assert_eq!(run_summary.state, "WAITING_APPROVAL");
+
+        let pending = store.list_pending_approvals(None).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, item.id);
+
+        let decided = store
+            .record_approval_decision(
+                &item.id,
+                ApprovalDecisionValue::Approved,
+                "cli",
+                Some("ship it"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(decided.decision, "APPROVED");
+        assert_eq!(decided.run_state, "QUEUED");
+
+        let (dec_val, dec_note) = store
+            .get_approval_decision(&run_id, model_step.seq, "tu_push")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec_val, "APPROVED");
+        assert_eq!(dec_note.as_deref(), Some("ship it"));
+
+        // Tool receipt idempotency
+        assert!(store.get_tool_receipt(&run_id, "tu_push").await.unwrap().is_none());
+        store
+            .record_tool_receipt(
+                &run_id,
+                "tu_push",
+                "git.remote.push_branch",
+                "pushed fix/wal",
+                false,
+            )
+            .await
+            .unwrap();
+        let (receipt_out, receipt_err) = store
+            .get_tool_receipt(&run_id, "tu_push")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(receipt_out, "pushed fix/wal");
+        assert!(!receipt_err);
+    }
+
+    #[tokio::test]
+    async fn fts5_bm25_indexes_notes_and_repo_docs_with_snippets() {
+        let store = StateStore::open_in_memory_or_temp().await.unwrap();
+        store
+            .upsert_agent("agent-fts", "FTS Agent", HearthKind::Podman, None, None)
+            .await
+            .unwrap();
+
+        store
+            .upsert_agent_note(
+                "agent-fts",
+                "house-rules",
+                "Always run cargo clippy before opening a pull request on the primary hearth.",
+                true,
+            )
+            .await
+            .unwrap();
+
+        let pinned = store.list_pinned_notes("agent-fts").await.unwrap();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].0, "house-rules");
+
+        store
+            .replace_repo_fts_docs(
+                "core-repo",
+                &[
+                    (
+                        "docs/NETWORK.md".into(),
+                        "The allowlist CONNECT proxy resolves DNS on the host to defeat DNS rebinding attacks.".into(),
+                    ),
+                    (
+                        "README.md".into(),
+                        "hob is an event-driven background daemon for Linux workstations.".into(),
+                    ),
+                ],
+            )
+            .await
+            .unwrap();
+
+        // Even queries with punctuation like `CONNECT:proxy` or `DNS-rebinding` must not fail FTS5 syntax
+        let hits = store
+            .search_fts("agent-fts", Some("core-repo"), "DNS-rebinding CONNECT:proxy", 5)
+            .await
+            .unwrap();
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].path_or_topic, "docs/NETWORK.md");
+        assert!(hits[0].snippet.contains('»') && hits[0].snippet.contains('«'));
+
+        let note_hits = store
+            .search_fts("agent-fts", Some("core-repo"), "clippy pull request", 5)
+            .await
+            .unwrap();
+        assert!(!note_hits.is_empty());
+        assert_eq!(note_hits[0].owner_kind, "agent_note");
+        assert_eq!(note_hits[0].path_or_topic, "house-rules");
+    }
+
+    #[tokio::test]
+    async fn expired_leases_stale_approvals_sleeping_wake_and_cursor_pagination() {
+        let store = StateStore::open_in_memory_or_temp().await.unwrap();
+        store
+            .upsert_agent("agent-rec", "Recovery Agent", HearthKind::Microvm, None, None)
+            .await
+            .unwrap();
+
+        let r1 = store
+            .create_run_with_initial_turn(
+                "agent-rec",
+                None,
+                RunMode::Mutating,
+                "crashed run",
+                None,
+                "recover me",
+            )
+            .await
+            .unwrap();
+
+        // Claim with negative lease_ms so lease_expires_at is immediately in the past
+        let claimed1 = store
+            .claim_next_run_for_agent("agent-rec", 2, -1_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed1.id, r1);
+
+        // Because the lease is expired, claim_next_run_for_agent MUST reclaim r1!
+        let reclaimed = store
+            .claim_next_run_for_agent("agent-rec", 2, 60_000)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reclaimed.id, r1);
+
+        // Park with expired TTL and verify expire_stale_approvals wakes WAITING_APPROVAL -> QUEUED
+        let step = store
+            .append_step_with_steering(
+                &r1,
+                "MODEL_TURN",
+                "m:exp1",
+                Some("qwen"),
+                CanonicalTurn {
+                    role: Role::Assistant,
+                    blocks: vec![ContentBlock::ToolUse {
+                        id: "tu_exp".into(),
+                        name: "scm.open_pull_request".into(),
+                        input: json!({"title": "test"}),
+                    }],
+                },
+                None,
+                1,
+                false,
+            )
+            .await
+            .unwrap();
+
+        store
+            .park_for_approval(
+                &r1,
+                step.seq,
+                "tu_exp",
+                "scm.open_pull_request",
+                &json!({"title": "test"}),
+                "Opens PR",
+                -500,
+            )
+            .await
+            .unwrap();
+
+        let expired_count = store.expire_stale_approvals().await.unwrap();
+        assert_eq!(expired_count, 1);
+        assert_eq!(
+            store.get_run_summary(&r1).await.unwrap().unwrap().state,
+            "QUEUED"
+        );
+        let (dec, _note) = store
+            .get_approval_decision(&r1, step.seq, "tu_exp")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dec, "EXPIRED");
+
+        // Sleeping wake + cursor pagination
+        store.transition_run_state(&r1, "SLEEPING").await.unwrap();
+        let r2 = store
+            .create_run_with_initial_turn(
+                "agent-rec",
+                None,
+                RunMode::Readonly,
+                "ro run 2",
+                None,
+                "check",
+            )
+            .await
+            .unwrap();
+        let woken = store.wake_sleeping_runs("agent-rec").await.unwrap();
+        assert_eq!(woken, vec![r1.clone()]);
+
+        let page1 = store
+            .list_runs(&ListRunsQuery {
+                agent_id: Some("agent-rec".into()),
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page1.runs.len(), 1);
+        assert!(page1.next_cursor.is_some());
+
+        let page2 = store
+            .list_runs(&ListRunsQuery {
+                agent_id: Some("agent-rec".into()),
+                cursor: page1.next_cursor,
+                limit: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page2.runs.len(), 1);
+        assert_ne!(page1.runs[0].id, page2.runs[0].id);
+        assert!(
+            [r1, r2].contains(&page2.runs[0].id),
+            "paginated runs must match created runs"
+        );
+    }
+}

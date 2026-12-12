@@ -166,6 +166,23 @@ Key configuration sections in `config/fenod.example.toml`:
 
 ### Host-Side MCP Plugins (`[mcp_plugins.<id>]` & `[[agents.mcp]]`)
 
+Use the [curated catalog](https://github.com/fenocroft/feno-plugins) to discover servers and inspect their configuration before attaching them:
+
+```sh
+feno plugin sync
+feno plugin search --tier official --role events
+feno plugin info forgejo
+# Once the server has a pinned release:
+feno plugin install forgejo --method auto
+feno plugin enable forgejo --agent core-maintainer
+feno plugin ls
+feno plugin disable forgejo --agent core-maintainer
+```
+
+Search uses a one-hour cache and can fall back to the embedded catalog offline. `pending release` entries cannot be downloaded. For development, an already-installed native binary in `/usr/bin` or the Feno data directory's `plugins/bin` can be attached by name. `--method binary` verifies the archive's SHA-256 before installation. `--method package` uses the system package manager.
+
+Set `FENOD_CONFIG` or pass `--config` to select the daemon TOML. Enablement preserves existing policy rules and prints the host environment variables to configure. Supply those to the `fenod` service, then restart it to load changes. Chat RBAC, channel routing, and event subscriptions are configured separately. Disabling detaches the tools from one agent; it preserves shared definitions and policy rules.
+
 Attach external Model Context Protocol servers (Linear, Jira, GitHub, GitLab, Forgejo, Sentry, Notion, etc.) directly in `fenod.toml` while keeping credentials strictly on the host:
 * **Host-Only Execution & `cmd.env_clear()` Secret Scrubbing:** `transport = "stdio"` plugins spawn as managed child processes of `fenod` that immediately call `cmd.env_clear()` so `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `FENOD_CONTROL_TOKEN`, and SSH agent sockets never leak into third-party Node/Python MCP servers—only explicit `env_passthrough` keys and `env_from_host` mappings (`CHILD_VAR = "HOST_ENV_VAR"`) are injected. `transport = "http"` plugins connect from `fenod` using `bearer_token_env` and `extra_headers`.
 * **Canonical Namespacing & Wire Codec:** Tools from `[mcp_plugins.<id>]` are namespaced internally as `mcp.<id>.<tool>` (e.g. `mcp.linear.get_issue`) for `[agents.policy]` globs (`"mcp.linear.*"`) and `tool_receipts`, and automatically encoded/decoded on OpenAI and Anthropic wires as `mcp__<id>__<tool>` (`^[a-zA-Z0-9_-]{1,64}$`).

@@ -1,5 +1,6 @@
 use crate::{
     client::ControlClient,
+    commands::plugin::{self, PluginCommands},
     format::{
         LogStreamFormatter, format_approval_decision, format_approvals_list, format_cancel_run,
         format_doctor_report, format_fire_routine, format_health, format_init_report,
@@ -203,6 +204,15 @@ pub enum Commands {
         action: ServiceAction,
     },
 
+    /// Discover, install, and configure curated MCP plugins.
+    Plugin {
+        /// Path to the daemon configuration file.
+        #[arg(long, global = true, env = "FENOD_CONFIG")]
+        config: Option<PathBuf>,
+        #[command(subcommand)]
+        action: PluginCommands,
+    },
+
     /// Manage scheduled & event-driven routine playbooks (`/v1/routines/*`).
     Routine {
         #[command(subcommand)]
@@ -333,6 +343,10 @@ pub async fn execute_cli<W>(cli: &Cli, out: &mut W) -> Result<()>
 where
     W: Write + Send + ?Sized,
 {
+    if let Commands::Plugin { config, action } = &cli.command {
+        plugin::run(action, config.as_deref(), cli.json, out).await?;
+        return Ok(());
+    }
     let client =
         ControlClient::from_options(cli.socket.clone(), cli.url.clone(), cli.token.clone())?;
     execute_with_client(&client, &cli.command, cli.json, out).await
@@ -491,6 +505,9 @@ where
         Commands::Service { action } => {
             let result = service::run(action).await?;
             write_output(out, json_mode, &result, |status| format!("{status}\n"))?;
+        }
+        Commands::Plugin { config, action } => {
+            plugin::run(action, config.as_deref(), json_mode, out).await?;
         }
         Commands::Routine { action } => {
             execute_routine_command(client, action, json_mode, out).await?;
@@ -698,7 +715,12 @@ where
     Ok(())
 }
 
-fn write_output<T, F, W>(out: &mut W, json_mode: bool, value: &T, human_fmt: F) -> Result<()>
+pub(crate) fn write_output<T, F, W>(
+    out: &mut W,
+    json_mode: bool,
+    value: &T,
+    human_fmt: F,
+) -> Result<()>
 where
     T: Serialize,
     F: FnOnce(&T) -> String,

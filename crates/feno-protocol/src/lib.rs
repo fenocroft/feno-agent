@@ -1,5 +1,6 @@
 pub mod api;
 pub mod canonical;
+pub mod catalog;
 pub mod chat;
 pub mod config;
 pub mod mcp;

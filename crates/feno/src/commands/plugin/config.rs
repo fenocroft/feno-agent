@@ -1,10 +1,10 @@
 use super::{
     index::{pinned_image, template_platform},
-    install::native_path,
+    install::{Availability, Delivery, EnableMethod, ensure_rootless, native_paths},
 };
 use anyhow::{Context, Result, bail, ensure};
 use feno_protocol::{
-    FenoConfig, McpPluginConfig, TOOL_UPSERT_STATUS,
+    FenoConfig, McpPluginConfig, McpPluginTransportKind, TOOL_UPSERT_STATUS,
     catalog::{CatalogDistributionKind, CatalogPlugin},
 };
 use std::{
@@ -16,6 +16,14 @@ use std::{
 };
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, value};
 
+const PODMAN_ENV: [&str; 5] = [
+    "PATH",
+    "HOME",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+];
+
 pub(super) fn read(path: &Path) -> Result<Option<FenoConfig>> {
     match fs::read_to_string(path) {
         Ok(raw) => FenoConfig::from_toml_str(&raw).map(Some),
@@ -26,7 +34,7 @@ pub(super) fn read(path: &Path) -> Result<Option<FenoConfig>> {
 
 pub(super) fn edit<T>(
     path: &Path,
-    f: impl FnOnce(&mut DocumentMut) -> Result<T>,
+    f: impl FnOnce(&mut DocumentMut, &FenoConfig) -> Result<T>,
 ) -> Result<(T, FenoConfig)> {
     let path = path
         .canonicalize()
@@ -40,9 +48,9 @@ pub(super) fn edit<T>(
         .open(path.with_extension("toml.lock"))?;
     lock.lock()?;
     let raw = fs::read_to_string(&path)?;
-    FenoConfig::from_toml_str(&raw)?;
+    let current = FenoConfig::from_toml_str(&raw)?;
     let mut doc = raw.parse::<DocumentMut>()?;
-    let result = f(&mut doc)?;
+    let result = f(&mut doc, &current)?;
     let edited = doc.to_string();
     let config =
         FenoConfig::from_toml_str(&edited).context("edited daemon configuration is invalid")?;
@@ -58,29 +66,110 @@ pub(super) fn edit<T>(
     Ok((result, config))
 }
 
-pub(super) fn preview(plugin: &CatalogPlugin, bin_dir: &Path) -> Result<String> {
+pub(super) fn preview(
+    plugin: &CatalogPlugin,
+    bin_dir: &Path,
+    available: &Availability,
+    delivery: Delivery,
+) -> Result<String> {
     let mut doc = DocumentMut::new();
     let mut agent = Table::new();
     agent.insert("id", value("<agent-id>"));
     let mut agents = ArrayOfTables::new();
     agents.push(agent);
     doc.insert("agents", Item::ArrayOfTables(agents));
-    enable(&mut doc, plugin, "<agent-id>", bin_dir, true)?;
+    let launch = definition(plugin, bin_dir, available, delivery)?;
+    table(doc.as_table_mut(), "mcp_plugins")?.insert(&plugin.id, Item::Table(launch));
+    attach_and_merge(&mut doc, plugin, "<agent-id>")?;
     Ok(doc.to_string())
 }
 
 pub(super) fn enable(
     doc: &mut DocumentMut,
+    existing: Option<&McpPluginConfig>,
     plugin: &CatalogPlugin,
     agent_id: &str,
     bin_dir: &Path,
-    preview: bool,
-) -> Result<()> {
-    let plugins = table(doc.as_table_mut(), "mcp_plugins")?;
-    if !plugins.contains_key(&plugin.id) {
-        let definition = definition(plugin, bin_dir, preview)?;
-        plugins.insert(&plugin.id, Item::Table(definition));
+    available: &Availability,
+    method: EnableMethod,
+) -> Result<Delivery> {
+    let delivery = if let Some(existing) = existing {
+        let configured = configured_delivery(Some(plugin), existing, bin_dir);
+        if method != EnableMethod::Auto {
+            let requested = available.select(plugin, method)?;
+            ensure!(
+                requested == configured,
+                "{} is already configured as {} in [mcp_plugins.{}]; cannot enable as {} without changing that shared definition",
+                plugin.id,
+                configured.label(),
+                plugin.id,
+                requested.label()
+            );
+            if requested == Delivery::Container {
+                ensure!(
+                    existing.args == container_args(plugin)?
+                        && existing.env_passthrough == PODMAN_ENV
+                        && existing.env_from_host == plugin.config_template.required_host_env,
+                    "{} has a different image or custom Podman settings in [mcp_plugins.{}]; the shared definition was not changed",
+                    plugin.id,
+                    plugin.id
+                );
+            }
+        }
+        configured
+    } else {
+        let chosen = available.select(plugin, method)?;
+        match chosen {
+            Delivery::Binary if available.binary.is_none() => {
+                if plugin.distribution.pending_first_release {
+                    bail!(
+                        "{}: first release is pending and no local binary is installed",
+                        plugin.id
+                    );
+                }
+                bail!(
+                    "{} binary is not installed; run `feno plugin install {}` first",
+                    plugin.id,
+                    plugin.id
+                );
+            }
+            Delivery::Container => {
+                ensure_rootless()?;
+                ensure!(
+                    !plugin.distribution.pending_first_release,
+                    "{}: first release is pending",
+                    plugin.id
+                );
+                pinned_image(plugin)?;
+                // Container-only entries have always supported configuring before pulling.
+                let container_only_auto = method == EnableMethod::Auto
+                    && plugin.distribution.kind == CatalogDistributionKind::ContainerStdio;
+                ensure!(
+                    available.container || container_only_auto,
+                    "{} image is not installed; run `feno plugin install {} --method container` first",
+                    plugin.id,
+                    plugin.id
+                );
+            }
+            Delivery::Remote => ensure!(
+                !plugin.distribution.pending_first_release,
+                "{}: first release is pending",
+                plugin.id
+            ),
+            _ => {}
+        }
+        let launch = definition(plugin, bin_dir, available, chosen)?;
+        table(doc.as_table_mut(), "mcp_plugins")?.insert(&plugin.id, Item::Table(launch));
+        chosen
+    };
+    if delivery == Delivery::Container {
+        ensure_rootless()?;
     }
+    attach_and_merge(doc, plugin, agent_id)?;
+    Ok(delivery)
+}
+
+fn attach_and_merge(doc: &mut DocumentMut, plugin: &CatalogPlugin, agent_id: &str) -> Result<()> {
     let agent = agent(doc, agent_id)?;
     let preset = &plugin.policy_preset;
     let prefix = format!("mcp.{}.", plugin.id);
@@ -142,27 +231,86 @@ fn globs_may_overlap(a: &str, b: &str) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
-fn definition(plugin: &CatalogPlugin, bin_dir: &Path, preview: bool) -> Result<Table> {
+pub(super) fn configured_delivery(
+    plugin: Option<&CatalogPlugin>,
+    config: &McpPluginConfig,
+    bin_dir: &Path,
+) -> Delivery {
+    if config.transport == McpPluginTransportKind::Http {
+        return Delivery::Remote;
+    }
+    if config.command.as_deref() == Some("podman")
+        && config.args.first().is_some_and(|arg| arg == "run")
+    {
+        return Delivery::Container;
+    }
+    if let Some(plugin) = plugin
+        && config.command.as_deref().is_some_and(|command| {
+            native_paths(&plugin.distribution, bin_dir)
+                .is_some_and(|paths| paths.iter().any(|path| path == Path::new(command)))
+        })
+    {
+        return Delivery::Binary;
+    }
+    Delivery::Custom
+}
+
+fn container_args(plugin: &CatalogPlugin) -> Result<Vec<String>> {
+    let image = pinned_image(plugin)?;
+    let mut args: Vec<_> = [
+        "run",
+        "--rm",
+        "-i",
+        "--pull=never",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--http-proxy=false",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    if plugin.tier == feno_protocol::catalog::CatalogTier::Official {
+        args.push("--read-only".to_owned());
+    }
+    for key in plugin.config_template.required_host_env.keys() {
+        // These mappings are visible to Podman as well as to the container.
+        ensure!(
+            !["HOME", "PATH", "TMPDIR"].contains(&key.as_str())
+                && !["LD_", "DYLD_", "CONTAINER", "_CONTAINER", "PODMAN", "XDG_"]
+                    .iter()
+                    .any(|prefix| key.starts_with(prefix)),
+            "container environment mapping {key} would affect the host launcher"
+        );
+        args.push(format!("--env={key}"));
+    }
+    args.extend(["--".to_owned(), image.to_owned()]);
+    args.extend(
+        plugin
+            .distribution
+            .container_args
+            .iter()
+            .chain(&plugin.config_template.args)
+            .cloned(),
+    );
+    Ok(args)
+}
+
+fn definition(
+    plugin: &CatalogPlugin,
+    bin_dir: &Path,
+    available: &Availability,
+    delivery: Delivery,
+) -> Result<Table> {
     let template = &plugin.config_template;
     let dist = &plugin.distribution;
     let mut result = Table::new();
-    match dist.kind {
-        CatalogDistributionKind::NativeBinary => {
-            let binary = match native_path(dist, bin_dir) {
-                Some(binary) => std::path::absolute(binary)?,
-                None if preview => {
-                    bin_dir.join(dist.binary_name.as_deref().context("missing binary name")?)
-                }
-                None if dist.pending_first_release => bail!(
-                    "{}: first release is pending and no local binary is installed",
-                    plugin.id
-                ),
-                None => bail!(
-                    "{} is not installed; run `feno plugin install {}` first",
-                    plugin.id,
-                    plugin.id
-                ),
-            };
+    match delivery {
+        Delivery::Binary => {
+            let binary = available
+                .binary
+                .clone()
+                .or_else(|| native_paths(dist, bin_dir).map(|[local, _]| local))
+                .context("missing binary name")?;
             result.insert("transport", value("stdio"));
             result.insert(
                 "command",
@@ -170,62 +318,25 @@ fn definition(plugin: &CatalogPlugin, bin_dir: &Path, preview: bool) -> Result<T
             );
             result.insert(
                 "args",
-                value(strings(template.args.iter().map(String::as_str))),
+                value(template.args.iter().map(String::as_str).collect::<Array>()),
             );
             result.insert(
                 "env_passthrough",
                 value(strings(template.env_passthrough.iter().map(String::as_str))),
             );
         }
-        CatalogDistributionKind::ContainerStdio => {
-            ensure!(
-                preview || !dist.pending_first_release,
-                "{}: first release is pending",
-                plugin.id
-            );
-            let image = pinned_image(dist)?;
-            let mut args: Vec<_> = [
-                "run",
-                "--rm",
-                "-i",
-                "--pull=never",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--http-proxy=false",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-            for key in template.required_host_env.keys() {
-                args.push(format!("--env={key}"));
-            }
-            args.extend(["--".to_owned(), image.to_owned()]);
-            args.extend(dist.container_args.iter().chain(&template.args).cloned());
+        Delivery::Container => {
+            let args = container_args(plugin)?;
             result.insert("transport", value("stdio"));
             result.insert("command", value("podman"));
-            result.insert("args", value(strings(args.iter().map(String::as_str))));
-            // Podman needs the daemon user's directories; only explicit --env keys reach the plugin.
             result.insert(
-                "env_passthrough",
-                value(strings(
-                    [
-                        "PATH",
-                        "HOME",
-                        "XDG_RUNTIME_DIR",
-                        "XDG_CONFIG_HOME",
-                        "XDG_DATA_HOME",
-                    ]
-                    .into_iter()
-                    .chain(template.env_passthrough.iter().map(String::as_str)),
-                )),
+                "args",
+                value(args.iter().map(String::as_str).collect::<Array>()),
             );
+            // Podman needs the daemon user's directories; only explicit --env keys reach the plugin.
+            result.insert("env_passthrough", value(strings(PODMAN_ENV)));
         }
-        CatalogDistributionKind::RemoteHttp => {
-            ensure!(
-                preview || !dist.pending_first_release,
-                "{}: first release is pending",
-                plugin.id
-            );
+        Delivery::Remote => {
             result.insert("transport", value("http"));
             let url = dist
                 .url
@@ -244,6 +355,7 @@ fn definition(plugin: &CatalogPlugin, bin_dir: &Path, preview: bool) -> Result<T
                 result.insert("extra_headers", Item::Table(headers));
             }
         }
+        Delivery::Custom => bail!("no catalog preview for a custom plugin definition"),
     }
     if let Some(platform) = template_platform(plugin) {
         result.insert("chat_platform", value(platform));
@@ -252,7 +364,7 @@ fn definition(plugin: &CatalogPlugin, bin_dir: &Path, preview: bool) -> Result<T
         "supports_live_edits",
         value(plugin.capabilities.supports_live_edits),
     );
-    if dist.kind != CatalogDistributionKind::RemoteHttp && !template.required_host_env.is_empty() {
+    if delivery != Delivery::Remote && !template.required_host_env.is_empty() {
         let mut env = Table::new();
         for (child, host) in &template.required_host_env {
             env.insert(child, value(host));

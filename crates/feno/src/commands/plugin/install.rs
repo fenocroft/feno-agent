@@ -25,40 +25,136 @@ pub enum InstallMethod {
     Auto,
     Package,
     Binary,
+    Container,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EnableMethod {
+    Auto,
+    Binary,
+    Container,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Delivery {
+    Binary,
+    Container,
+    Remote,
+    Custom,
+}
+
+impl Delivery {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Binary => "binary",
+            Self::Container => "container",
+            Self::Remote => "remote",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+pub(super) struct Availability {
+    pub binary: Option<PathBuf>,
+    pub container: bool,
+}
+
+impl Availability {
+    pub(super) fn installed_methods(&self) -> Vec<&'static str> {
+        [
+            self.binary.is_some().then_some("binary"),
+            self.container.then_some("container"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    pub(super) fn status(&self, plugin: &CatalogPlugin) -> &'static str {
+        if self.binary.is_some() || self.container {
+            "installed"
+        } else if plugin.distribution.pending_first_release {
+            "pending release"
+        } else if plugin.distribution.kind == CatalogDistributionKind::RemoteHttp {
+            "remote"
+        } else {
+            "not installed"
+        }
+    }
+
+    pub(super) fn select(&self, plugin: &CatalogPlugin, method: EnableMethod) -> Result<Delivery> {
+        use CatalogDistributionKind::{ContainerStdio, NativeBinary, RemoteHttp};
+        match (method, plugin.distribution.kind) {
+            (EnableMethod::Binary, NativeBinary) => Ok(Delivery::Binary),
+            (EnableMethod::Binary, _) => bail!("{} has no native binary delivery", plugin.id),
+            (EnableMethod::Container, _) => {
+                pinned_image(plugin)?;
+                Ok(Delivery::Container)
+            }
+            (EnableMethod::Auto, NativeBinary) if self.binary.is_none() && self.container => {
+                Ok(Delivery::Container)
+            }
+            (EnableMethod::Auto, NativeBinary) => Ok(Delivery::Binary),
+            (EnableMethod::Auto, ContainerStdio) => Ok(Delivery::Container),
+            (EnableMethod::Auto, RemoteHttp) => Ok(Delivery::Remote),
+        }
+    }
 }
 
 pub(super) fn native_path(distribution: &CatalogDistribution, bin_dir: &Path) -> Option<PathBuf> {
-    let binary = distribution.binary_name.as_deref()?;
-    [bin_dir.join(binary), Path::new("/usr/bin").join(binary)]
+    native_paths(distribution, bin_dir)?
         .into_iter()
         .find(|path| is_executable_file(path))
 }
 
-pub(super) async fn status(distribution: &CatalogDistribution, bin_dir: &Path) -> &'static str {
-    match distribution.kind {
-        CatalogDistributionKind::NativeBinary if native_path(distribution, bin_dir).is_some() => {
-            "installed"
-        }
-        _ if distribution.pending_first_release => "pending release",
-        CatalogDistributionKind::ContainerStdio => {
-            if let Ok(image) = pinned_image(distribution)
-                && Command::new("podman")
-                    .args(["image", "exists", "--", image])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await
-                    .is_ok_and(|status| status.success())
-            {
-                "installed"
-            } else {
-                "not installed"
-            }
-        }
-        CatalogDistributionKind::RemoteHttp => "remote",
-        CatalogDistributionKind::NativeBinary => "not installed",
-    }
+pub(super) fn native_paths(
+    distribution: &CatalogDistribution,
+    bin_dir: &Path,
+) -> Option<[PathBuf; 2]> {
+    let binary = distribution.binary_name.as_deref()?;
+    Some([bin_dir.join(binary), Path::new("/usr/bin").join(binary)])
+}
+
+pub(super) async fn availability(plugin: &CatalogPlugin, bin_dir: &Path) -> Availability {
+    let binary = (plugin.distribution.kind == CatalogDistributionKind::NativeBinary)
+        .then(|| native_path(&plugin.distribution, bin_dir))
+        .flatten();
+    let container = if !plugin.distribution.pending_first_release
+        && user_id() != 0
+        && let Ok(image) = pinned_image(plugin)
+    {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            podman()
+                .args(["image", "exists", "--", image])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .is_ok_and(|status| status.is_ok_and(|status| status.success()))
+    } else {
+        false
+    };
+    Availability { binary, container }
+}
+
+fn podman() -> Command {
+    let mut command = Command::new("podman");
+    command
+        .env_remove("CONTAINER_HOST")
+        .env_remove("CONTAINER_CONNECTION");
+    command
+}
+
+pub(super) fn ensure_rootless() -> Result<()> {
+    ensure!(
+        user_id() != 0,
+        "use container plugins as the daemon user with rootless Podman"
+    );
+    Ok(())
 }
 
 pub(super) async fn install(
@@ -72,6 +168,15 @@ pub(super) async fn install(
         "{}: first release is pending",
         plugin.id
     );
+    if method == InstallMethod::Container
+        || (method == InstallMethod::Auto
+            && distribution.kind == CatalogDistributionKind::ContainerStdio)
+    {
+        let image = pinned_image(plugin)?;
+        ensure_rootless()?;
+        run(podman().args(["pull", "--", image]), "podman pull").await?;
+        return Ok(format!("Pulled {image}"));
+    }
     if distribution.host_runtime_warning || plugin.config_template.host_runtime_warning {
         eprintln!(
             "Warning: {} uses a third-party runtime outside a container.",
@@ -80,21 +185,7 @@ pub(super) async fn install(
     }
     match distribution.kind {
         CatalogDistributionKind::ContainerStdio => {
-            ensure!(
-                method == InstallMethod::Auto,
-                "container plugins require --method auto"
-            );
-            ensure!(
-                user_id() != 0,
-                "install container plugins as the daemon user with rootless Podman"
-            );
-            let image = pinned_image(distribution)?;
-            run(
-                Command::new("podman").args(["pull", "--", image]),
-                "podman pull",
-            )
-            .await?;
-            Ok(format!("Pulled {image}"))
+            bail!("container-only plugins require --method auto or container")
         }
         CatalogDistributionKind::RemoteHttp => {
             ensure!(

@@ -181,6 +181,15 @@ feno plugin disable forgejo --agent core-maintainer
 
 Search uses a one-hour cache and can fall back to the embedded catalog offline. `pending release` entries cannot be downloaded. For development, an already-installed native binary in `/usr/bin` or the Feno data directory's `plugins/bin` can be attached by name. `--method binary` verifies the archive's SHA-256 before installation. `--method package` uses the system package manager.
 
+For a plugin with a published `oci_image`, choose rootless Podman instead:
+
+```sh
+feno plugin install forgejo --method container
+feno plugin enable forgejo --agent core-maintainer --method container
+```
+
+Run these commands as the daemon user. Podman runs the pinned image over stdio without a TTY. Only the configured plugin variables are forwarded into the container. Use a Forgejo URL that is reachable from the container, rather than the host's loopback address. To build a local image before a release, see [native and container delivery](https://github.com/fenocroft/feno-plugins#native-and-container-delivery).
+
 Set `FENOD_CONFIG` or pass `--config` to select the daemon TOML. Enablement preserves existing policy rules and prints the host environment variables to configure. Supply those to the `fenod` service, then restart it to load changes. Chat RBAC, channel routing, and event subscriptions are configured separately. Disabling detaches the tools from one agent; it preserves shared definitions and policy rules.
 
 Attach external Model Context Protocol servers (Linear, Jira, GitHub, GitLab, Forgejo, Sentry, Notion, etc.) directly in `fenod.toml` while keeping credentials strictly on the host:

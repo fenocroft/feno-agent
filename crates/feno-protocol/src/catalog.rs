@@ -97,8 +97,12 @@ pub struct CatalogDistribution {
     pub rpm_package: Option<String>,
     #[serde(default)]
     pub archives: BTreeMap<String, CatalogArchive>,
+    /// Digest-pinned image for container delivery, also permitted on native entries.
     pub oci_image: Option<String>,
+    /// Repository advertised before an image is published. Never an install reference.
+    pub oci_repository: Option<String>,
     pub url: Option<String>,
+    /// Arguments appended after the OCI image reference, never Podman options.
     #[serde(default)]
     pub container_args: Vec<String>,
     #[serde(default)]

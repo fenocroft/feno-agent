@@ -197,6 +197,12 @@ fn validate_plugin(plugin: &CatalogPlugin) -> Result<()> {
     }
     let distribution = &plugin.distribution;
     let template = &plugin.config_template;
+    if distribution.oci_image.is_some()
+        || (distribution.kind == CatalogDistributionKind::ContainerStdio
+            && !distribution.pending_first_release)
+    {
+        pinned_image(plugin)?;
+    }
     for name in [
         &distribution.binary_name,
         &distribution.apt_package,
@@ -227,9 +233,6 @@ fn validate_plugin(plugin: &CatalogPlugin) -> Result<()> {
                 template.transport == McpPluginTransportKind::Stdio,
                 "container plugins require stdio transport"
             );
-            if !distribution.pending_first_release {
-                pinned_image(distribution)?;
-            }
         }
         CatalogDistributionKind::RemoteHttp => {
             ensure!(
@@ -348,8 +351,13 @@ pub(super) fn sha256(digest: &str) -> Result<[u8; 32]> {
     Ok(bytes)
 }
 
-pub(super) fn pinned_image(distribution: &CatalogDistribution) -> Result<&str> {
-    let image = distribution
+pub(super) fn pinned_image(plugin: &CatalogPlugin) -> Result<&str> {
+    ensure!(
+        plugin.distribution.kind != CatalogDistributionKind::RemoteHttp,
+        "remote HTTP plugins have no container delivery"
+    );
+    let image = plugin
+        .distribution
         .oci_image
         .as_deref()
         .context("no pinned OCI image is published")?;
@@ -366,6 +374,17 @@ pub(super) fn pinned_image(distribution: &CatalogDistribution) -> Result<&str> {
         "invalid OCI image name"
     );
     sha256(digest)?;
+    ensure!(
+        digest.bytes().all(|byte| !byte.is_ascii_uppercase()),
+        "OCI image digest must use lowercase hex"
+    );
+    if plugin.tier == CatalogTier::Official {
+        let expected = format!("ghcr.io/fenocroft/feno-mcp-{}", plugin.id);
+        ensure!(
+            name == expected,
+            "official OCI image must use {expected}@sha256:<digest>"
+        );
+    }
     Ok(image)
 }
 
@@ -385,6 +404,31 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn official_container_pin_requires_canonical_repository_and_digest() {
+        let index: CatalogIndex = serde_json::from_str(BOOTSTRAP).unwrap();
+        let mut forgejo = index
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.id == "forgejo")
+            .unwrap();
+        let name = "ghcr.io/fenocroft/feno-mcp-forgejo";
+        let digest = "ab".repeat(32);
+        for image in [
+            format!("{name}:latest"),
+            format!("{name}:v1@sha256:{digest}"),
+            format!("ghcr.io/elsewhere/feno-mcp-forgejo@sha256:{digest}"),
+            format!("ghcr.io/fenocroft/feno-mcp-github@sha256:{digest}"),
+            format!("{name}@sha256:{}", "0".repeat(64)),
+            format!("{name}@sha256:{}", digest.to_uppercase()),
+        ] {
+            forgejo.distribution.oci_image = Some(image);
+            assert!(pinned_image(&forgejo).is_err());
+        }
+        forgejo.distribution.oci_image = Some(format!("{name}@sha256:{digest}"));
+        assert!(pinned_image(&forgejo).is_ok());
+    }
 
     #[tokio::test]
     async fn catalog_cache_respects_ttl_and_revalidates_etag() {

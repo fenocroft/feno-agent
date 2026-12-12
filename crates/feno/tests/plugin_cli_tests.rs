@@ -10,8 +10,14 @@ use std::{
 const EXAMPLE: &str = include_str!("../../../config/fenod.example.toml");
 
 fn feno(root: &Path, args: &[&str]) -> Output {
+    let path = std::env::join_paths([root.join("bin")].into_iter().chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
     Command::new(env!("CARGO_BIN_EXE_feno"))
         .env("HOME", root)
+        .env("PATH", path)
+        .env("FENO_TEST_FORGEJO_URL", "https://secret.example.test")
         .env("XDG_CACHE_HOME", root.join("cache"))
         .env("FENO_DATA_DIR", root.join("data"))
         .env("FENOD_CONFIG", root.join("fenod.toml"))
@@ -24,6 +30,95 @@ fn feno(root: &Path, args: &[&str]) -> Output {
         .args(args)
         .output()
         .unwrap()
+}
+
+fn failure(output: Output, expected: &str) {
+    assert!(
+        !output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(expected), "{stderr}");
+}
+
+fn write_index(root: &Path, plugin: Value) {
+    let cache = root.join("cache/feno");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(
+        cache.join("catalog-index.json"),
+        serde_json::to_vec(&json!({
+            "schema_version": 1,
+            "generated_at": "2026-12-11T00:00:00Z",
+            "plugins": [plugin],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn executable(path: &Path, contents: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn dual_plugin() -> (Value, String) {
+    let sha = "ab".repeat(32);
+    let image = format!("ghcr.io/fenocroft/feno-mcp-forgejo@sha256:{sha}");
+    (
+        json!({
+            "id": "forgejo",
+            "name": "Forgejo",
+            "tier": "official",
+            "repo_slug": "fenocroft/feno-mcp-forgejo",
+            "description": "Forgejo fixture",
+            "capabilities": {"roles": ["tools"]},
+            "distribution": {
+                "kind": "native_binary",
+                "pending_first_release": false,
+                "binary_name": "feno-mcp-forgejo",
+                "oci_repository": "ghcr.io/fenocroft/feno-mcp-forgejo",
+                "oci_image": image,
+                "container_args": ["--label", "a", "--label", "b"],
+                "archives": {"x86_64-unknown-linux-musl": {"url": "https://example.test/archive.tar.zst", "sha256": sha}}
+            },
+            "config_template": {
+                "transport": "stdio",
+                "args": ["--stdio"],
+                "env_passthrough": ["EXTRA_HOST_VAR"],
+                "required_host_env": {"FORGEJO_URL": "FENO_TEST_FORGEJO_URL", "FORGEJO_TOKEN": "FENO_TEST_FORGEJO_TOKEN"}
+            },
+            "policy_preset": {
+                "readonly_tools": ["get_issue"],
+                "autonomous": ["mcp.forgejo.get_issue"],
+                "require_approval": ["mcp.forgejo.post_comment"],
+                "deny": ["mcp.forgejo.delete_issue"]
+            }
+        }),
+        image,
+    )
+}
+
+fn mock_podman(root: &Path, image: &str) {
+    executable(
+        &root.join("bin/podman"),
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/podman.log"
+case "$*" in
+  "pull -- {image}")
+    [ ! -e "$HOME/fail-pull" ] || exit 42
+    : > "$HOME/pulled-image"
+    ;;
+  "image exists -- {image}")
+    test -f "$HOME/pulled-image"
+    ;;
+  *) exit 99 ;;
+esac
+"#
+        ),
+    );
 }
 
 fn success(output: Output) -> String {
@@ -225,4 +320,188 @@ fn plugin_search_and_install_pending_offline() {
     assert!(!failure.status.success());
     assert!(String::from_utf8_lossy(&failure.stderr).contains("first release is pending"));
     assert!(!root.join("data/plugins/bin").exists());
+}
+
+#[test]
+fn dual_delivery_uses_pulled_image_and_preserves_shared_config() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (plugin, image) = dual_plugin();
+    write_index(root, plugin);
+    mock_podman(root, &image);
+    let install = ["install", "forgejo", "--method", "container"];
+    if feno_protocol::paths::user_id() == 0 {
+        failure(feno(root, &install), "rootless Podman");
+        assert!(!root.join("podman.log").exists());
+        return;
+    }
+    let path = root.join("fenod.toml");
+    let original = EXAMPLE.replace(
+        "scm.merge_pull_request\"]",
+        "scm.merge_pull_request\", \"mcp.forgejo.delete_specific\"] # local policy",
+    );
+    fs::write(&path, &original).unwrap();
+    let enable = ["enable", "forgejo", "--agent", "core-maintainer"];
+    let explicit = [&enable[..], &["--method", "container"]].concat();
+    failure(feno(root, &explicit), "image is not installed");
+    fs::write(root.join("fail-pull"), "").unwrap();
+    failure(feno(root, &install), "podman pull failed");
+    assert!(!root.join("pulled-image").exists());
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+
+    fs::remove_file(root.join("fail-pull")).unwrap();
+    assert!(success(feno(root, &install)).contains(&image));
+    let output = success(feno(root, &enable));
+    assert!(output.contains("(container)"));
+    assert!(output.contains("[ ] FENO_TEST_FORGEJO_TOKEN"));
+    assert!(!output.contains("[ ] FENO_TEST_FORGEJO_URL"));
+    let container_toml = fs::read_to_string(&path).unwrap();
+    assert!(container_toml.contains("# local policy"));
+    assert!(!container_toml.contains("https://secret.example.test"));
+    let container = FenoConfig::from_toml_str(&container_toml).unwrap();
+    let launch = &container.mcp_plugins["forgejo"];
+    assert_eq!(launch.command.as_deref(), Some("podman"));
+    assert_eq!(
+        launch.args,
+        [
+            "run",
+            "--rm",
+            "-i",
+            "--pull=never",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--http-proxy=false",
+            "--read-only",
+            "--env=FORGEJO_TOKEN",
+            "--env=FORGEJO_URL",
+            "--",
+            &image,
+            "--label",
+            "a",
+            "--label",
+            "b",
+            "--stdio",
+        ]
+    );
+    assert_eq!(
+        launch.env_from_host["FORGEJO_TOKEN"],
+        "FENO_TEST_FORGEJO_TOKEN"
+    );
+    assert_eq!(launch.env_from_host["FORGEJO_URL"], "FENO_TEST_FORGEJO_URL");
+    assert!(
+        !launch
+            .env_passthrough
+            .iter()
+            .any(|key| key == "EXTRA_HOST_VAR")
+    );
+    assert!(
+        container.agents[0]
+            .policy
+            .deny
+            .contains(&"mcp.forgejo.delete_specific".to_owned())
+    );
+    assert_eq!(container.agents[0].mcp[0].readonly_tools, ["get_issue"]);
+    assert!(
+        container.agents[0]
+            .policy
+            .require_approval
+            .contains(&"mcp.forgejo.post_comment".to_owned())
+    );
+
+    let binary = root.join("data/plugins/bin/feno-mcp-forgejo");
+    executable(&binary, "offline fixture");
+    success(feno(root, &explicit));
+    assert!(success(feno(root, &enable)).contains("(container)"));
+    let binary_enable = [&enable[..], &["--method", "binary"]].concat();
+    failure(
+        feno(root, &binary_enable),
+        "already configured as container",
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), container_toml);
+    let list: Value = serde_json::from_str(&success(feno(root, &["ls", "--json"]))).unwrap();
+    assert_eq!(list[0]["installed_methods"], json!(["binary", "container"]));
+    assert_eq!(list[0]["configured_method"], "container");
+
+    fs::write(&path, &original).unwrap();
+    assert!(success(feno(root, &enable)).contains("(binary)"));
+    let binary_toml = fs::read_to_string(&path).unwrap();
+    let native = FenoConfig::from_toml_str(&binary_toml).unwrap();
+    assert_eq!(
+        native.mcp_plugins["forgejo"].command.as_deref(),
+        binary.to_str()
+    );
+    assert_eq!(native.agents[0].mcp, container.agents[0].mcp);
+    assert_eq!(native.agents[0].policy, container.agents[0].policy);
+    success(feno(root, &binary_enable));
+    failure(feno(root, &explicit), "already configured as binary");
+    let info: Value = serde_json::from_str(&success(feno(
+        root,
+        &["info", "forgejo", "--method", "container", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(info["configured_method"], "binary");
+    assert_eq!(info["preview_method"], "container");
+    assert!(info["toml"].as_str().unwrap().contains(&image));
+    assert_eq!(fs::read_to_string(&path).unwrap(), binary_toml);
+
+    let custom = binary_toml.replace(binary.to_str().unwrap(), "/opt/custom-forgejo");
+    fs::write(&path, &custom).unwrap();
+    failure(feno(root, &explicit), "already configured as custom");
+    assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+
+    fs::write(&path, original).unwrap();
+    assert!(success(feno(root, &explicit)).contains("(container)"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), container_toml);
+}
+
+#[test]
+fn container_only_auto_and_repository_without_a_pin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let (mut plugin, image) = dual_plugin();
+    let path = root.join("fenod.toml");
+    fs::write(&path, EXAMPLE).unwrap();
+    plugin["distribution"]["kind"] = json!("container_stdio");
+    write_index(root, plugin.clone());
+    mock_podman(root, &image);
+    if feno_protocol::paths::user_id() != 0 {
+        assert!(
+            success(feno(
+                root,
+                &["enable", "forgejo", "--agent", "core-maintainer"]
+            ))
+            .contains("(container)")
+        );
+        success(feno(root, &["install", "forgejo"]));
+        fs::remove_file(root.join("podman.log")).unwrap();
+    }
+
+    plugin["distribution"]["kind"] = json!("native_binary");
+    plugin["distribution"]
+        .as_object_mut()
+        .unwrap()
+        .remove("oci_image");
+    write_index(root, plugin.clone());
+    let info: Value = serde_json::from_str(&success(feno(
+        root,
+        &["info", "forgejo", "--method", "container", "--json"],
+    )))
+    .unwrap();
+    assert_eq!(
+        info["plugin"]["distribution"]["oci_repository"],
+        "ghcr.io/fenocroft/feno-mcp-forgejo"
+    );
+    assert_eq!(info["toml_unavailable"], "no pinned OCI image is published");
+    failure(
+        feno(root, &["install", "forgejo", "--method", "container"]),
+        "no pinned OCI image",
+    );
+    assert!(!root.join("podman.log").exists());
+    plugin["distribution"]["pending_first_release"] = json!(true);
+    write_index(root, plugin);
+    failure(
+        feno(root, &["install", "forgejo", "--method", "container"]),
+        "first release is pending",
+    );
+    assert!(!root.join("podman.log").exists());
 }

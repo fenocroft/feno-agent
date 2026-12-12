@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T04:27:11Z",
+  "generated_at": "2026-12-11T23:58:28-05:00",
   "plugins": [
     {
       "capabilities": {
@@ -209,6 +209,7 @@
         "apt_package": "feno-mcp-discord",
         "binary_name": "feno-mcp-discord",
         "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-discord",
         "pending_first_release": true,
         "rpm_package": "feno-mcp-discord"
       },
@@ -266,6 +267,7 @@
         "apt_package": "feno-mcp-forgejo",
         "binary_name": "feno-mcp-forgejo",
         "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-forgejo",
         "pending_first_release": true,
         "rpm_package": "feno-mcp-forgejo"
       },
@@ -335,6 +337,7 @@
         "apt_package": "feno-mcp-github",
         "binary_name": "feno-mcp-github",
         "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-github",
         "pending_first_release": true,
         "rpm_package": "feno-mcp-github"
       },
@@ -402,6 +405,7 @@
         "apt_package": "feno-mcp-gitlab",
         "binary_name": "feno-mcp-gitlab",
         "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-gitlab",
         "pending_first_release": true,
         "rpm_package": "feno-mcp-gitlab"
       },
@@ -510,6 +514,7 @@
         "apt_package": "feno-mcp-linear",
         "binary_name": "feno-mcp-linear",
         "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-linear",
         "pending_first_release": true,
         "rpm_package": "feno-mcp-linear"
       },
@@ -569,6 +574,7 @@
         "apt_package": "feno-mcp-matrix",
         "binary_name": "feno-mcp-matrix",
         "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-matrix",
         "pending_first_release": true,
         "rpm_package": "feno-mcp-matrix"
       },
@@ -618,6 +624,7 @@
         "apt_package": "feno-mcp-ntfy",
         "binary_name": "feno-mcp-ntfy",
         "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-ntfy",
         "pending_first_release": true,
         "rpm_package": "feno-mcp-ntfy"
       },
@@ -791,6 +798,7 @@
         "apt_package": "feno-mcp-sentry",
         "binary_name": "feno-mcp-sentry",
         "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-sentry",
         "pending_first_release": true,
         "rpm_package": "feno-mcp-sentry"
       },
@@ -849,6 +857,7 @@
         "apt_package": "feno-mcp-slack",
         "binary_name": "feno-mcp-slack",
         "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-slack",
         "pending_first_release": true,
         "rpm_package": "feno-mcp-slack"
       },
@@ -962,6 +971,7 @@
         "apt_package": "feno-mcp-telegram",
         "binary_name": "feno-mcp-telegram",
         "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-telegram",
         "pending_first_release": true,
         "rpm_package": "feno-mcp-telegram"
       },
@@ -1009,6 +1019,7 @@
         "apt_package": "feno-mcp-whatsapp",
         "binary_name": "feno-mcp-whatsapp",
         "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-whatsapp",
         "pending_first_release": true,
         "rpm_package": "feno-mcp-whatsapp"
       },

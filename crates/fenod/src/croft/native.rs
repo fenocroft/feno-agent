@@ -195,6 +195,10 @@ pub fn resolve_feno_croft_binary_with(
         }
     }
 
+    if let Some(path) = feno_protocol::paths::PlatformPaths::native_croft_libexec(current_exe) {
+        return Ok(path);
+    }
+
     for base_exe in [
         cargo_fenod_exe.map(PathBuf::from),
         current_exe.map(Path::to_path_buf),

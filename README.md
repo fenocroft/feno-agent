@@ -46,7 +46,7 @@
 | `crates/feno-protocol` | `feno_protocol` | Pure-data shared crate: canonical turns, `BTreeMap` JSON schema canonicalization, `fenod.toml` config & validation, stateless MCP JSON-RPC 2.0 wire types, and control-plane REST/SSE DTOs. |
 | `crates/feno-croft` | `feno-croft` | Unprivileged guest RPC server run directly inside OS sandboxes (`croft.kind = "native"`) or baked into `Containerfile.croft` (`localhost/feno-croft:latest`) for `podman` / `microvm`. |
 | `crates/fenod` | `fenod` | Privileged host orchestrator daemon (`systemd --user` service). |
-| `crates/feno` | `feno` | Thin CLI & `ratatui` TUI client (`init`, `doctor`, `tui`, `status`, `trigger`, `runs`, `logs -f`, `steer`, `approvals`, `approve`, `deny`, `cancel`) over `control.sock` or Bearer-authenticated TCP. |
+| `crates/feno` | `feno` | Thin CLI & `ratatui` TUI client (`init`, `doctor`, `tui`, `status`, `trigger`, `routine`, `runs`, `logs -f`, `steer`, `approvals`, `approve`, `deny`, `cancel`) over `control.sock` or Bearer-authenticated TCP. |
 
 ---
 
@@ -68,8 +68,8 @@ Each agent chooses one of three isolation tiers via `[agents.croft] kind = "..."
 | Tier (`croft.kind`) | Isolation Mechanism | Image / Binary Requirement |
 | :--- | :--- | :--- |
 | `"native"` | Zero-image OS process sandbox (`bubblewrap` / `bwrap` namespaces on Linux; Seatbelt `/usr/bin/sandbox-exec` seam on macOS) | `feno-croft` binary (`FENO_CROFT_BIN`, adjacent to `fenod`, `$PATH`, or `croft.image` override) — **no Podman or OCI image required** |
-| `"podman"` | Rootless OCI containers (`podman --runtime=crun` + `pasta`) | `localhost/feno-croft:latest` (`Containerfile.croft`) |
-| `"microvm"` | Hardware-isolated KVM MicroVMs (`podman --runtime=krun` via `libkrun` + `/dev/kvm`) | `localhost/feno-croft:latest` + `/dev/kvm` + `crun-krun` / `libkrun` |
+| `"podman"` | Rootless OCI containers (`podman --runtime=crun` + `pasta`) | OCI base image plus the installed static guest; images built from `Containerfile.croft` also bundle the guest |
+| `"microvm"` | Hardware-isolated KVM MicroVMs (`podman --runtime=krun` via `libkrun` + `/dev/kvm`) | Same guest and image setup as Podman, plus `/dev/kvm` + `crun-krun` / `libkrun` |
 
 ### Host Prerequisites
 * `git` and `ripgrep` (`rg`).
@@ -82,6 +82,23 @@ Each agent chooses one of three isolation tiers via `[agents.croft] kind = "..."
 ---
 
 ## Build & Install
+
+The [release pipeline](.github/workflows/release.yml) builds DEB, RPM, Arch, and fully static
+tarball bundles for Linux x86-64 and ARM64. Packaged `feno` and `fenod` target glibc 2.34;
+`feno-croft` is statically linked with musl. Install a downloaded package with
+`apt install ./feno_<version>_<arch>.deb`, `dnf install ./feno-<version>-1.<arch>.rpm`, or
+`pacman -U ./feno-<version>-1-<arch>.pkg.tar.zst`. These commands require administrator
+privileges; run `feno init` and manage the daemon as your regular user.
+
+For an unprivileged install, verify the archive against the release's `SHA256SUMS`,
+then extract it with `mkdir -p ~/.local` and
+`tar --zstd -xf <archive>.tar.zst -C ~/.local --strip-components=1`.
+Ensure `~/.local/bin` is on `PATH` and your system has a CA certificate bundle for HTTPS.
+Nix users can use `nix profile install github:fenocroft/feno-agent`
+or import `homeManagerModules.feno` and set `services.feno.enable` and `services.feno.settings`.
+The release also includes the `feno-bin` PKGBUILD; the [Fedora spec](packaging/fedora/feno.spec)
+uses vendored sources from the release for offline COPR builds. The Homebrew and LaunchAgent
+templates prepare for macOS distribution; macOS guest runtime support is separate.
 
 ### 1. Build & Install Binaries (`fenod`, `feno`, and `feno-croft`)
 
@@ -99,13 +116,17 @@ cargo install --path crates/feno-croft
 podman build -f Containerfile.croft -t localhost/feno-croft:latest .
 ```
 
-Both `croft.kind = "podman"` (`--runtime=crun`) and `croft.kind = "microvm"` (`--runtime=krun`) boot this same rootless image. Agents configured with `croft.kind = "native"` skip container images entirely.
+The default image can also be pulled from `ghcr.io/fenocroft/feno-croft` and selected in
+`[agents.croft].image`. Both container tiers use the installed static guest at
+`/usr/libexec/feno/feno-croft` (or `FENO_CROFT_BIN`) when present, mounting it read-only.
+For a custom image, install any tools your playbook needs (`git`, `rg`, etc.) in that
+image. Agents using the Linux native tier can run the installed guest directly.
 
 ---
 
 ## Quickstart & Configuration (`feno init` & `feno doctor`)
 
-Scaffold a validated starter `~/.config/feno/fenod.toml`, `~/.config/feno/prompts/core-maintainer.md`, and `~/.config/systemd/user/fenod.service` in one command, then run preflight diagnostics:
+Scaffold `fenod.toml`, the starter prompt, and a `routines/` directory, then run preflight diagnostics:
 
 ```bash
 # Scaffold starter config, maintainer system prompt, and user systemd unit
@@ -118,15 +139,26 @@ $EDITOR ~/.config/feno/prompts/core-maintainer.md
 
 # Verify config, git/rg, native sandbox, Podman/croft image, KVM/krun, MCP plugins, providers & fenod health
 feno doctor
+feno service install --enable
+feno service status
 ```
 
+On Linux, configuration and state default to `$XDG_CONFIG_HOME/feno` and
+`$XDG_DATA_HOME/feno` (usually `~/.config/feno` and `~/.local/share/feno`). Runtime sockets
+use `$XDG_RUNTIME_DIR/feno`, with a private `/tmp/feno-<uid>` fallback. On macOS the
+client defaults to `~/Library/Application Support/feno` (and honors an existing
+`~/.config/feno`) and uses `$TMPDIR` for sockets when the path fits. Override the
+directories with `FENO_CONFIG_DIR`, `FENO_DATA_DIR`, `FENO_SOCKET_DIR`, and `FENO_SHARE_DIR`.
+An explicit daemon TOML path takes precedence. Set `FENO_SOCKET` or `--socket` when
+connecting to a custom control socket.
+
 Key configuration sections in `config/fenod.example.toml`:
-* **`[daemon]`** — Paths for `state.db`, bare `mirrors/`, ephemeral `worktrees/`, `control.sock` (`0600`), optional `control_tcp_bind` + `control_bearer_token_env` (for Tailscale/LAN remote CLI access), optional `webhook_secret_env` for signed forge webhooks, and optional `public_webhook_base_url` for SEP-3415 `/v1/mcp-webhooks/*` (empty/unset defaults to NAT-first outbound `push`/`poll`).
+* **`[daemon]`** — Paths for `state.db`, bare `mirrors/`, ephemeral `worktrees/`, `control.sock` (`0600`), `routines_dir` (`~/.config/feno/routines` watched via `inotify` for `*.md` routine playbooks), optional `control_tcp_bind` + `control_bearer_token_env` (for Tailscale/LAN remote CLI access), optional `webhook_secret_env` for signed forge webhooks, and optional `public_webhook_base_url` for SEP-3415 `/v1/mcp-webhooks/*` (empty/unset defaults to NAT-first outbound `push`/`poll`).
 * **`[providers.<name>]`** — `openai_chat` (vLLM, LM Studio, Ollama, `llama.cpp`, OpenAI), `openai_responses`, or `anthropic_messages` (with 3 explicit `cache_control` breakpoints) + `max_concurrency`.
 * **`[models.<profile>]`** — Context/output token budgets, temperature, and `compaction_trigger_ratio`.
 * **`[mcp_plugins.<id>]`** — Optional host-side external MCP servers (`transport = "stdio"` or `"http"`) with secret-scrubbed environment injection (`env_passthrough` + `env_from_host`), HTTP `bearer_token_env`, and optional `chat_platform` / `supports_live_edits` for ChatOps channel plugins.
 * **`[chat]` & `[chat.rbac]`** — Coalesced live status-card edit cadence (`status_edit_interval_ms = 3000`), approval diff truncation (`diff_preview_max_chars`), and centralized RBAC on immutable platform actor IDs (`approvers`, `steerers`, `viewers`).
-* **`[[agents]]`** — System prompt path, `gate_model` (triage), `worker_model`, optional `compactor_model`, optional `escalation_model` ("boggart" fallback after consecutive tool failures), `[agents.croft]` (`native`, `podman`, or `microvm` + `none` / `allowlist` / `public_only` / `unrestricted`), `[[agents.repos]]`, `[[agents.mcp]]`, `[[agents.mcp_events]]`, `[agents.chat]`, and `[agents.policy]` (`autonomous`, `require_approval`, `deny`).
+* **`[[agents]]`** — System prompt path, `gate_model` (triage), `worker_model`, optional `compactor_model`, optional `escalation_model` ("boggart" fallback after consecutive tool failures), `[agents.croft]` (`native`, `podman`, or `microvm` + `none` / `allowlist` / `public_only` / `unrestricted`), `[[agents.repos]]`, `[[agents.mcp]]`, `[[agents.mcp_events]]`, `[[agents.routines]]`, `[agents.chat]`, and `[agents.policy]` (`autonomous`, `require_approval`, `deny`).
 
 ### Host-Side MCP Plugins (`[mcp_plugins.<id>]` & `[[agents.mcp]]`)
 
@@ -150,6 +182,14 @@ Chat platforms (**Slack**, **Discord**, **WhatsApp**, **Telegram**, **Matrix**, 
 * **Client-Owned SQLite Watermarks:** `fenod` commits SEP-3415 `cursor` watermarks atomically inside the same SQLite transaction as ingested `events` rows (and `notifications/events/active` heartbeats), bounding reconnect replay via `max_replay_age_ms` and recovering automatically on `-32023 (InvalidCursor)`.
 * **`UNTRUSTED_EXTERNAL_MCP_EVENT` Envelope, `max_run_mode` Ceiling & `events.watch_and_sleep`:** External payloads are wrapped in an explicit `UNTRUSTED_EXTERNAL_MCP_EVENT` envelope and clamped to each subscription's `max_run_mode` (`"readonly"` or `"mutating"`) even if prompt-injected text asks the triage model to mutate. Whenever an attached plugin advertises `io.modelcontextprotocol/events`, runs also gain the host tool `events.watch_and_sleep` to yield (`SLEEPING`) on a one-shot external occurrence (such as CI completion) with clean timeout expiry.
 
+### Routine Playbooks & Event Dispatch (`~/.config/feno/routines/*.md` & `[[agents.routines]]`)
+
+The **Routine Engine** (`WP-10`) binds scheduled timers and inbound events (`git_poll`, `inotify`, `webhook`, `mcp_event`) to structured playbooks with deterministic zero-token filtering, partitioned debounce coalescing, concurrency arbitration, and strict privilege narrowing:
+* **Hot-Reloaded `+++` Frontmatter Playbooks (`~/.config/feno/routines/*.md`):** Drop Markdown playbooks with `+++` TOML frontmatter into `daemon.routines_dir` (created automatically by `feno init` and validated by `feno doctor`). Static playbooks (`origin IN ('file', 'toml')`) hot-reload via `inotify` content hashing and are strictly immutable against REST/CLI delete (`409 Conflict`) and LLM tool mutations.
+* **DST-Aware Schedules & Homelab Misfire Policies:** Supports IANA timezone/DST-aware `cron` schedules, post-completion `interval` timers (with optional `jitter_ms` so long local inference runs never stack), and one-shot `at` timestamps, paired with `misfire = { policy = "skip" | "fire_once_within", window_ms = ... }` so suspended or offline workstations never replay missed historical ticks in a loop.
+* **Zero-Token Predicate Filters & Partitioned Debounce Coalescing:** JSON dot-path predicates (`eq`, `ne`, `in` with glob matching, `contains`, 64 KiB bounded-DFA `matches`, `exists`) evaluate in Rust at 0 token cost before consulting `gate_model` or spawning a `feno-croft` sandbox. Matching bursts coalesce per templated `partition_key` inside `routine_batches` up to `debounce_ms` / `max_batch_wait_ms` and arbitrate active runs via `queue`, `forbid`, `steer_active`, `cancel_previous`, or `parallel` (`readonly` routines only).
+* **Untrusted Event Isolation, Monotonic `allow_only` Narrowing & Circuit Breaking:** Scalar template variables (`{{ event.data.* }}`) strip control bytes, newlines, and XML/HTML tags while raw payloads render exclusively inside `<untrusted_event_batch>` blocks. `[policy_override] allow_only` globs monotonically narrow (never escalate) the parent agent's `[agents.policy]`, agent-created proposals via `routines.propose` enter `PENDING_APPROVAL` behind human approval gates, and `routines.set_cursor` watermarks promote transactionally only on `COMPLETED` runs while `max_consecutive_failures` trips an automatic `ERROR` circuit breaker.
+
 ### Signed Forge Webhooks & Multi-Forge PR/MR Creation
 
 `fenod` natively integrates with **GitHub**, **Forgejo** / **Gitea**, and **GitLab** without ever exposing credentials or webhook secrets inside `feno-croft`:
@@ -160,9 +200,7 @@ Chat platforms (**Slack**, **Discord**, **WhatsApp**, **Telegram**, **Matrix**, 
 ### Running Under `systemd --user`
 
 ```bash
-# `feno init` installs ~/.config/systemd/user/fenod.service automatically:
-systemctl --user daemon-reload
-systemctl --user enable --now fenod.service
+feno service install --enable
 journalctl --user -u fenod.service -f
 ```
 
@@ -204,6 +242,15 @@ feno deny <APPROVAL_ID> --note "Target branch feat/docs-troubleshooting instead"
 
 # Cooperatively cancel an active run (kills in-flight guest process groups via MCP cancellation)
 feno cancel <RUN_ID>
+
+# Manage scheduled & event-driven routines (/v1/routines/*)
+feno routine ls --agent core-maintainer
+feno routine add weekday-audit --agent core-maintainer --cron "0 9 * * MON-FRI" --tz America/New_York --mode readonly --prompt "Run dependency & security audit"
+feno routine inspect weekday-audit
+feno routine fire weekday-audit --dry-run --event-json '{"data":{"draft":false,"pr_number":104}}'
+feno routine pause weekday-audit
+feno routine resume weekday-audit
+feno routine rm weekday-audit
 
 # Launch the interactive full-screen terminal dashboard
 feno tui
@@ -252,4 +299,4 @@ Design and engineering documentation lives under [`docs/`](./docs):
 * [`docs/SPEC.md`](./docs/SPEC.md) — Engineering specification & wire contracts
 * [`docs/PLAN.md`](./docs/PLAN.md) — Architecture audit & phased implementation plan
 * [`docs/TASKS.md`](./docs/TASKS.md) — Work-package tracker (`WP-0` .. `WP-6`)
-* [`docs/work-packages/`](./docs/work-packages) — Detailed specs for `WP-1` .. `WP-9` (including `WP-7` Host MCP Plugins, `WP-8` Bidirectional MCP ChatOps Channels, and `WP-9` Additive MCP Event Sources / SEP-3415)
+* [`docs/work-packages/`](./docs/work-packages) — Work-package specifications and handoffs.

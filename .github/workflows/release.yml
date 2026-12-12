@@ -1,0 +1,141 @@
+name: Release
+on:
+  pull_request:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-compile-gate:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          rustup toolchain install 1.94.0 --profile minimal --target aarch64-apple-darwin
+          cargo +1.94.0 check --locked -p feno-protocol -p feno --target aarch64-apple-darwin
+          if git grep -nE '(^inotify[[:space:]]*=|inotify::|libc::inotify_)' -- 'crates/**/*.rs' 'crates/**/Cargo.toml'; then
+            echo "Use notify instead of direct inotify APIs" >&2
+            exit 1
+          fi
+
+  build-matrix:
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, nfpm_arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, nfpm_arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUSTUP_TOOLCHAIN: '1.94.0'
+      ARCH: ${{ matrix.arch }}
+      NFPM_RELEASE_ARCH: ${{ matrix.nfpm_arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - name: Install toolchain
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal \
+            --target "$ARCH-unknown-linux-gnu" --target "$ARCH-unknown-linux-musl"
+          cargo install --locked cargo-zigbuild --version 0.24.1
+          mkdir -p "$RUNNER_TEMP/nfpm"
+          curl -fsSL --retry 3 \
+            "https://github.com/goreleaser/nfpm/releases/download/v2.45.0/nfpm_2.45.0_Linux_$NFPM_RELEASE_ARCH.tar.gz" |
+            tar -xz -C "$RUNNER_TEMP/nfpm" nfpm
+          echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
+      - run: bash packaging/build-linux.sh "$ARCH"
+      - name: Package install smoke test
+        env:
+          CONTAINER_ENGINE: docker
+        run: sh packaging/package-smoke.sh target/dist/releases/"$ARCH"/*.deb target/dist/releases/"$ARCH"/*.rpm
+      - name: Host-injected Croft test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman
+          podman pull docker.io/library/alpine:latest
+          FENO_TEST_STATIC_CROFT="$PWD/target/$ARCH-unknown-linux-musl/release/feno-croft" \
+            cargo test --locked -p fenod --test podman_guest_injection -- --ignored
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: target/dist/releases/${{ matrix.arch }}/*
+          if-no-files-found: error
+
+  oci-croft-image:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [macos-compile-gate, build-matrix]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          path: releases
+          merge-multiple: true
+      - run: |
+          mkdir image
+          cp Containerfile.croft releases/feno-croft-linux-* image/
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: image
+          file: image/Containerfile.croft
+          target: packaged
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/fenocroft/feno-croft:${{ github.ref_name }},ghcr.io/fenocroft/feno-croft:latest
+
+  publish-release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [macos-compile-gate, build-matrix, oci-croft-image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          path: releases
+          merge-multiple: true
+      - uses: sigstore/cosign-installer@v3
+      - name: Prepare offline Cargo sources for COPR
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal
+          mkdir -p .cargo
+          cargo +1.94.0 vendor --locked vendor > .cargo/config.toml
+          tar --sort=name --mtime="@$(git log -1 --format=%ct)" --owner=0 --group=0 \
+            --numeric-owner --zstd -cf "releases/feno-${GITHUB_REF_NAME#v}-vendor.tar.zst" \
+            vendor .cargo/config.toml
+      - name: Render the AUR recipe
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          amd64=$(sha256sum "releases/feno-$version-x86_64-unknown-linux-musl.tar.zst")
+          arm64=$(sha256sum "releases/feno-$version-aarch64-unknown-linux-musl.tar.zst")
+          sed -e "s/@VERSION@/$version/g" -e "s/@SHA256_AMD64@/${amd64%% *}/g" \
+            -e "s/@SHA256_ARM64@/${arm64%% *}/g" packaging/aur/PKGBUILD.bin > releases/PKGBUILD.feno-bin
+      - name: Sign checksums and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd releases
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          cp "$RUNNER_TEMP/SHA256SUMS" .
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes ./*

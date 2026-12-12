@@ -1052,6 +1052,13 @@ impl McpEventSupervisor {
                 if !deduplicated {
                     if bypassed_run_id.is_some() {
                         self.wake_signal.notify_waiters();
+                    } else if self
+                        .ingress
+                        .try_route_event_to_routines(&event_id)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        // Claimed and staged/filtered deterministically by `RoutineEngine`.
                     } else if self.loops_started.load(Ordering::SeqCst) {
                         self.triage_notify.notify_waiters();
                     } else if let Err(err) = self.ingress.triage_event_by_id(&event_id).await {

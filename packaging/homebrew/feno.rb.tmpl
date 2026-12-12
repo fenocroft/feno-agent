@@ -1,0 +1,58 @@
+class Feno < Formula
+  desc "Self-hosted background agent daemon and CLI with rootless sandboxes"
+  homepage "https://fenocroft.dev"
+  version "@VERSION@"
+  license any_of: ["MIT", "Apache-2.0"]
+
+  on_linux do
+    on_intel do
+      url "https://github.com/fenocroft/feno-agent/releases/download/v#{version}/feno-#{version}-x86_64-unknown-linux-musl.tar.zst"
+      sha256 "@SHA256_AMD64@"
+    end
+    on_arm do
+      url "https://github.com/fenocroft/feno-agent/releases/download/v#{version}/feno-#{version}-aarch64-unknown-linux-musl.tar.zst"
+      sha256 "@SHA256_ARM64@"
+    end
+  end
+
+  on_macos do
+    # Enable once native host release artifacts and the VM transport are available.
+    on_arm do
+      url "https://github.com/fenocroft/feno-agent/releases/download/v#{version}/feno-#{version}-aarch64-apple-darwin.tar.zst"
+      sha256 "@SHA256_DARWIN_ARM64@"
+      resource "feno-croft-linux-arm64" do
+        url "https://github.com/fenocroft/feno-agent/releases/download/v#{version}/feno-croft-linux-arm64"
+        sha256 "@SHA256_CROFT_ARM64@"
+      end
+    end
+  end
+
+  def install
+    if OS.mac?
+      bin.install "feno", "fenod"
+      resource("feno-croft-linux-arm64").stage do
+        (libexec/"feno").install "feno-croft-linux-arm64"
+        chmod 0755, libexec/"feno/feno-croft-linux-arm64"
+      end
+    else
+      bin.install "usr/bin/feno", "usr/bin/fenod"
+      (libexec/"feno").install "usr/libexec/feno/feno-croft"
+      (share/"feno").install Dir["usr/share/feno/*"]
+      bash_completion.install "usr/share/bash-completion/completions/feno"
+      zsh_completion.install "usr/share/zsh/site-functions/_feno"
+      fish_completion.install "usr/share/fish/vendor_completions.d/feno.fish"
+      man1.install Dir["usr/share/man/man1/*"]
+    end
+  end
+
+  service do
+    run [opt_bin/"fenod"]
+    keep_alive true
+    log_path var/"log/fenod.log"
+    error_log_path var/"log/fenod.log"
+  end
+
+  test do
+    assert_match version.to_s, shell_output("#{bin}/feno --version")
+  end
+end

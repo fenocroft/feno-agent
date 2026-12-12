@@ -731,7 +731,17 @@ impl ChatCoordinator {
         let Some(prof) = self.agents.get(agent_id) else {
             return Ok(Vec::new());
         };
-        if prof.route.announce_channels.is_empty() {
+        let routine_override_channels = self
+            .store
+            .get_routine_run(run_id)
+            .await?
+            .and_then(|rr| rr.notify_channels)
+            .filter(|chans| !chans.is_empty());
+        let target_channels: &[String] = match routine_override_channels.as_deref() {
+            Some(override_chans) => override_chans,
+            None => &prof.route.announce_channels,
+        };
+        if target_channels.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -739,7 +749,7 @@ impl ChatCoordinator {
         let now = StateStore::now_ms();
         let mut created = Vec::new();
 
-        for route_entry in &prof.route.announce_channels {
+        for route_entry in target_channels {
             let Some((plugin_id, channel_id)) = route_entry.split_once(':') else {
                 continue;
             };

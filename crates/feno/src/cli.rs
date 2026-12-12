@@ -2,21 +2,31 @@ use crate::{
     client::ControlClient,
     format::{
         LogStreamFormatter, format_approval_decision, format_approvals_list, format_cancel_run,
-        format_doctor_report, format_health, format_init_report, format_post_event,
-        format_run_detail, format_runs_list, format_steer,
+        format_doctor_report, format_fire_routine, format_health, format_init_report,
+        format_post_event, format_routine_detail, format_routine_mutation, format_routine_summary,
+        format_routines_list, format_run_detail, format_runs_list, format_steer,
     },
     onboarding::{run_doctor, run_init},
+    service::{self, ServiceAction},
 };
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
-use futures_util::StreamExt;
+use clap::{ArgGroup, CommandFactory, Parser, Subcommand};
+use feno_protocol::paths::PlatformPaths;
 use feno_protocol::{
-    ApprovalDecisionRequest, ApprovalDecisionValue, ListRunsQuery, PostEventRequest, RunMode,
-    RunStreamEvent, SteerRequest,
+    ApprovalDecisionRequest, ApprovalDecisionValue, CreateRoutineRequest,
+    DEFAULT_MAX_CONSECUTIVE_FAILURES, ExecutionPolicy, FilterSpec, FireRoutineRequest,
+    ListRoutinesQuery, ListRunsQuery, MisfirePolicy, PostEventRequest, RoutineSpec, RunMode,
+    RunStreamEvent, SteerRequest, TriggerSpec, expand_path, parse_duration_str,
 };
+use futures_util::StreamExt;
 use serde::Serialize;
-use serde_json::json;
-use std::{io::Write, path::PathBuf, time::Duration};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Thin CLI control-plane client for the `fenod` background agent runtime.
 #[derive(Debug, Clone, Parser)]
@@ -163,12 +173,12 @@ pub enum Commands {
     /// Scaffold starter `fenod.toml`, default agent prompt, and user systemd service unit.
     Init {
         /// Directory for `fenod.toml` and `prompts/`.
-        #[arg(long, default_value = "~/.config/feno")]
-        config_dir: PathBuf,
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
 
         /// Directory for `systemd --user` service units.
-        #[arg(long, default_value = "~/.config/systemd/user")]
-        systemd_dir: PathBuf,
+        #[arg(long)]
+        systemd_dir: Option<PathBuf>,
 
         /// Skip writing `fenod.service` into `--systemd-dir`.
         #[arg(long)]
@@ -179,16 +189,132 @@ pub enum Commands {
         force: bool,
     },
 
-    /// Run preflight checks on config, host tools, Podman/MicroVM, providers, and `fenod`.
+    /// Run preflight checks on config, host tools, Podman/MicroVM, providers, routines, and `fenod`.
     Doctor {
         /// Path to `fenod.toml` configuration file to validate.
-        #[arg(long, default_value = "~/.config/feno/fenod.toml")]
-        config: PathBuf,
+        #[arg(long, env = "FENOD_CONFIG")]
+        config: Option<PathBuf>,
+    },
+
+    /// Install or inspect the per-user daemon service.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+
+    /// Manage scheduled & event-driven routine playbooks (`/v1/routines/*`).
+    Routine {
+        #[command(subcommand)]
+        action: RoutineCommands,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum RoutineCommands {
+    /// List routines with optional agent, status, and origin filters (`GET /v1/routines`).
+    Ls {
+        /// Filter by agent ID.
+        #[arg(long)]
+        agent: Option<String>,
+
+        /// Filter by routine status (`ACTIVE`, `PAUSED`, `PENDING_APPROVAL`, `COMPLETED`, `ERROR`).
+        #[arg(long)]
+        status: Option<String>,
+
+        /// Filter by routine origin (`file`, `toml`, `cli`, `chat`, `agent`).
+        #[arg(long)]
+        origin: Option<String>,
+    },
+
+    /// Inspect full definition, triggers, filter predicates, cursor, and recent runs (`GET /v1/routines/{id}`).
+    Inspect {
+        /// Routine ID to inspect.
+        routine_id: String,
+    },
+
+    /// Create a dynamic scheduled routine (`POST /v1/routines`).
+    #[command(group(
+        ArgGroup::new("trigger_schedule")
+            .required(true)
+            .multiple(false)
+            .args(["cron", "every", "at"])
+    ))]
+    Add {
+        /// Unique routine ID slug (`[a-zA-Z0-9_.-]{1,128}`).
+        id: String,
+
+        /// Parent agent ID configured in `fenod.toml`.
+        #[arg(long)]
+        agent: String,
+
+        /// Human-readable routine title (defaults to `<id>`).
+        #[arg(long)]
+        name: Option<String>,
+
+        /// Cron schedule expression (e.g. `"0 9 * * MON-FRI"`).
+        #[arg(long)]
+        cron: Option<String>,
+
+        /// Fixed interval after completion (e.g. `15m`, `1h`, `30s`).
+        #[arg(long)]
+        every: Option<String>,
+
+        /// One-shot fire time as integer epoch milliseconds or RFC3339 timestamp.
+        #[arg(long)]
+        at: Option<String>,
+
+        /// IANA timezone for `--cron` evaluation (defaults to `"UTC"`).
+        #[arg(long, default_value = "UTC")]
+        tz: String,
+
+        /// Execution mode (`readonly` or `mutating`).
+        #[arg(long, default_value_t = RunMode::Readonly)]
+        mode: RunMode,
+
+        /// Prompt template instructions for the routine.
+        #[arg(long)]
+        prompt: String,
+    },
+
+    /// Fire a routine immediately or dry-run predicate matching & prompt rendering (`POST /v1/routines/{id}/fire`).
+    Fire {
+        /// Routine ID to fire.
+        routine_id: String,
+
+        /// Path to a JSON event file or an inline JSON string for predicate/template evaluation.
+        #[arg(long)]
+        event_json: Option<String>,
+
+        /// Evaluate predicates and render the prompt without spawning a run.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
+    /// Pause a routine and clear its pending debounce batches (`POST /v1/routines/{id}/pause`).
+    Pause {
+        /// Routine ID to pause.
+        routine_id: String,
+    },
+
+    /// Resume a paused or errored routine and reset consecutive failures (`POST /v1/routines/{id}/resume`).
+    Resume {
+        /// Routine ID to resume.
+        routine_id: String,
+    },
+
+    /// Delete a dynamic routine (`DELETE /v1/routines/{id}`; static `file`/`toml` routines return 409 Conflict).
+    Rm {
+        /// Routine ID to delete.
+        routine_id: String,
     },
 }
 
 pub fn is_terminal_run_state(state: &str) -> bool {
     matches!(state, "COMPLETED" | "FAILED" | "CANCELLED")
+}
+
+pub fn command() -> clap::Command {
+    Cli::command()
 }
 
 /// Executes a parsed [`Cli`] command using a resolved [`ControlClient`], writing output to `out`.
@@ -317,11 +443,23 @@ where
             skip_systemd,
             force,
         } => {
-            let report = run_init(config_dir, systemd_dir, *skip_systemd, *force)?;
+            let default_config_dir = PlatformPaths::discover().config_dir;
+            let default_systemd_dir = PlatformPaths::systemd_user_dir();
+            let skip = *skip_systemd || !cfg!(target_os = "linux")
+                || (config_dir.is_none() && systemd_dir.is_none() && service::packaged_unit_present());
+            let report = run_init(
+                config_dir.as_deref().unwrap_or(&default_config_dir),
+                systemd_dir.as_deref().unwrap_or(&default_systemd_dir),
+                skip, *force,
+            )?;
             write_output(out, json_mode, &report, format_init_report)?;
+            if !json_mode {
+                writeln!(out, "Edit fenod.toml, then run `feno doctor` and `feno service install --enable`.")?;
+            }
         }
         Commands::Doctor { config } => {
-            let report = run_doctor(client, config).await;
+            let default_config = PlatformPaths::discover().config_file();
+            let report = run_doctor(client, config.as_deref().unwrap_or(&default_config)).await;
             write_output(out, json_mode, &report, format_doctor_report)?;
             out.flush().context("failed flushing output")?;
             if !report.ok {
@@ -339,9 +477,133 @@ where
             }
             return Ok(());
         }
+        Commands::Service { action } => {
+            let result = service::run(action).await?;
+            write_output(out, json_mode, &result, |status| format!("{status}\n"))?;
+        }
+        Commands::Routine { action } => {
+            execute_routine_command(client, action, json_mode, out).await?;
+        }
     }
 
     out.flush().context("failed flushing output")?;
+    Ok(())
+}
+
+async fn execute_routine_command<W>(
+    client: &ControlClient,
+    action: &RoutineCommands,
+    json_mode: bool,
+    out: &mut W,
+) -> Result<()>
+where
+    W: Write + Send + ?Sized,
+{
+    match action {
+        RoutineCommands::Ls {
+            agent,
+            status,
+            origin,
+        } => {
+            let query = ListRoutinesQuery {
+                agent_id: agent.clone(),
+                status: status.clone(),
+                origin: origin.clone(),
+            };
+            let resp = client.list_routines(&query).await?;
+            write_output(out, json_mode, &resp, format_routines_list)?;
+        }
+        RoutineCommands::Inspect { routine_id } => {
+            let resp = client.get_routine(routine_id).await?;
+            write_output(out, json_mode, &resp, format_routine_detail)?;
+        }
+        RoutineCommands::Add {
+            id,
+            agent,
+            name,
+            cron,
+            every,
+            at,
+            tz,
+            mode,
+            prompt,
+        } => {
+            let trigger = if let Some(expr) = cron.as_ref() {
+                TriggerSpec::Cron {
+                    expr: expr.clone(),
+                    tz: tz.clone(),
+                    misfire: MisfirePolicy::default(),
+                }
+            } else if let Some(dur_str) = every.as_ref() {
+                let dur = parse_duration_str(dur_str)
+                    .with_context(|| format!("invalid --every duration '{dur_str}'"))?;
+                let every_ms = u64::try_from(dur.as_millis())
+                    .context("--every duration overflowed u64 milliseconds")?;
+                TriggerSpec::Interval {
+                    every_ms,
+                    jitter_ms: 0,
+                }
+            } else if let Some(at_str) = at.as_ref() {
+                let timestamp_ms = parse_at_timestamp_ms(at_str)?;
+                TriggerSpec::At {
+                    timestamp_ms,
+                    misfire: MisfirePolicy::default(),
+                }
+            } else {
+                bail!("one of --cron, --every, or --at must be provided");
+            };
+
+            let spec = RoutineSpec {
+                id: id.clone(),
+                name: name.clone().unwrap_or_else(|| id.clone()),
+                agent_id: agent.clone(),
+                enabled: true,
+                mode: *mode,
+                triggers: vec![trigger],
+                filter: FilterSpec::default(),
+                execution: ExecutionPolicy::default(),
+                policy_override: None,
+                prompt_template: prompt.clone(),
+                max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
+            };
+            spec.validate()?;
+
+            let req = CreateRoutineRequest {
+                spec,
+                created_by: Some("cli".to_string()),
+            };
+            let resp = client.create_routine(&req).await?;
+            write_output(out, json_mode, &resp, format_routine_summary)?;
+        }
+        RoutineCommands::Fire {
+            routine_id,
+            event_json,
+            dry_run,
+        } => {
+            let mock_event = match event_json.as_deref() {
+                Some(raw) => Some(parse_event_json_arg(raw)?),
+                None => None,
+            };
+            let req = FireRoutineRequest {
+                mock_event,
+                dry_run: *dry_run,
+            };
+            let resp = client.fire_routine(routine_id, &req).await?;
+            write_output(out, json_mode, &resp, format_fire_routine)?;
+        }
+        RoutineCommands::Pause { routine_id } => {
+            let resp = client.pause_routine(routine_id).await?;
+            write_output(out, json_mode, &resp, format_routine_mutation)?;
+        }
+        RoutineCommands::Resume { routine_id } => {
+            let resp = client.resume_routine(routine_id).await?;
+            write_output(out, json_mode, &resp, format_routine_mutation)?;
+        }
+        RoutineCommands::Rm { routine_id } => {
+            let resp = client.delete_routine(routine_id).await?;
+            write_output(out, json_mode, &resp, format_routine_mutation)?;
+        }
+    }
     Ok(())
 }
 
@@ -431,4 +693,210 @@ where
         write!(out, "{rendered}")?;
     }
     Ok(())
+}
+
+/// Parses `--event-json <path_or_inline_json>`: if `<path_or_inline_json>` points to an existing
+/// file, reads and parses JSON from disk; otherwise parses it as an inline JSON value.
+pub fn parse_event_json_arg(raw: &str) -> Result<Value> {
+    let expanded = expand_path(raw);
+    if expanded.exists() && expanded.is_file() {
+        let contents = fs::read_to_string(&expanded)
+            .with_context(|| format!("failed reading --event-json file {}", expanded.display()))?;
+        return serde_json::from_str(&contents).with_context(|| {
+            format!(
+                "failed parsing JSON from --event-json file {}",
+                expanded.display()
+            )
+        });
+    }
+
+    let direct = Path::new(raw);
+    if direct.exists() && direct.is_file() {
+        let contents = fs::read_to_string(direct)
+            .with_context(|| format!("failed reading --event-json file {}", direct.display()))?;
+        return serde_json::from_str(&contents).with_context(|| {
+            format!(
+                "failed parsing JSON from --event-json file {}",
+                direct.display()
+            )
+        });
+    }
+
+    serde_json::from_str(raw.trim()).with_context(|| {
+        format!("failed parsing --event-json as an existing file path or inline JSON: '{raw}'")
+    })
+}
+
+/// Parses `--at <epoch_ms_or_rfc3339>` into Unix epoch milliseconds.
+pub fn parse_at_timestamp_ms(raw: &str) -> Result<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("--at timestamp cannot be empty");
+    }
+    if let Ok(epoch_ms) = trimmed.parse::<i64>() {
+        return Ok(epoch_ms);
+    }
+    parse_rfc3339_to_epoch_ms(trimmed).with_context(|| {
+        format!(
+            "invalid --at timestamp '{trimmed}' (expected integer epoch ms or RFC3339 timestamp)"
+        )
+    })
+}
+
+fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = (year as i64) - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn parse_rfc3339_to_epoch_ms(s: &str) -> Result<i64> {
+    // Format: YYYY-MM-DD('T'|'t'|' ')HH:MM:SS(.frac)?('Z'|'z'|('+'|'-')HH:MM)
+    let bytes = s.as_bytes();
+    if bytes.len() < 20 {
+        bail!("RFC3339 timestamp too short");
+    }
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        bail!("expected YYYY-MM-DD date prefix");
+    }
+    if !matches!(bytes[10], b'T' | b't' | b' ') {
+        bail!("expected 'T' separator after date");
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        bail!("expected HH:MM:SS time component");
+    }
+
+    let year: i32 = s[0..4].parse().context("invalid year")?;
+    let month: u32 = s[5..7].parse().context("invalid month")?;
+    let day: u32 = s[8..10].parse().context("invalid day")?;
+    let hour: u32 = s[11..13].parse().context("invalid hour")?;
+    let minute: u32 = s[14..16].parse().context("invalid minute")?;
+    let second_raw: u32 = s[17..19].parse().context("invalid second")?;
+
+    if !(1..=12).contains(&month) {
+        bail!("month {month} out of range 1..=12");
+    }
+    let max_day = days_in_month(year, month);
+    if day == 0 || day > max_day {
+        bail!("day {day} out of range 1..={max_day} for {year:04}-{month:02}");
+    }
+    if hour > 23 {
+        bail!("hour {hour} out of range 0..=23");
+    }
+    if minute > 59 {
+        bail!("minute {minute} out of range 0..=59");
+    }
+    if second_raw > 60 {
+        bail!("second {second_raw} out of range 0..=60");
+    }
+    let second = second_raw.min(59);
+
+    let mut idx = 19usize;
+    let mut frac_ms: i64 = 0;
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        idx += 1;
+        let frac_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        let frac_str = &s[frac_start..idx];
+        if frac_str.is_empty() {
+            bail!("empty fractional seconds after '.'");
+        }
+        let mut ms_val = 0i64;
+        for i in 0..3 {
+            let digit = frac_str
+                .as_bytes()
+                .get(i)
+                .map(|b| (b - b'0') as i64)
+                .unwrap_or(0);
+            ms_val = ms_val * 10 + digit;
+        }
+        frac_ms = ms_val;
+    }
+
+    let tz_part = &s[idx..];
+    let offset_ms: i64 = if tz_part.eq_ignore_ascii_case("Z") {
+        0
+    } else if tz_part.len() == 6
+        && matches!(tz_part.as_bytes()[0], b'+' | b'-')
+        && tz_part.as_bytes()[3] == b':'
+    {
+        let sign: i64 = if tz_part.as_bytes()[0] == b'-' { -1 } else { 1 };
+        let off_h: u32 = tz_part[1..3]
+            .parse()
+            .context("invalid timezone offset hour")?;
+        let off_m: u32 = tz_part[4..6]
+            .parse()
+            .context("invalid timezone offset minute")?;
+        if off_h > 23 || off_m > 59 {
+            bail!("timezone offset '{tz_part}' out of range");
+        }
+        sign * (((off_h as i64) * 3600 + (off_m as i64) * 60) * 1000)
+    } else {
+        bail!("invalid RFC3339 timezone offset '{tz_part}' (expected 'Z' or '+HH:MM'/'-HH:MM')");
+    };
+
+    let days = days_from_civil(year, month, day);
+    let day_seconds = (hour as i64) * 3600 + (minute as i64) * 60 + (second as i64);
+    let naive_ms = days
+        .checked_mul(86_400_000)
+        .and_then(|v| v.checked_add(day_seconds * 1000 + frac_ms))
+        .ok_or_else(|| anyhow::anyhow!("RFC3339 timestamp overflow"))?;
+
+    naive_ms
+        .checked_sub(offset_ms)
+        .ok_or_else(|| anyhow::anyhow!("RFC3339 timestamp offset overflow"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_epoch_ms_and_rfc3339_timestamps_accurately() {
+        assert_eq!(
+            parse_at_timestamp_ms("1797029400000").unwrap(),
+            1_797_029_400_000
+        );
+        assert_eq!(parse_at_timestamp_ms("1970-01-01T00:00:00Z").unwrap(), 0);
+        assert_eq!(
+            parse_at_timestamp_ms("2026-12-11T22:50:00Z").unwrap(),
+            1_797_029_400_000
+        );
+        assert_eq!(
+            parse_at_timestamp_ms("2026-12-11T17:50:00-05:00").unwrap(),
+            1_797_029_400_000
+        );
+        assert_eq!(
+            parse_at_timestamp_ms("2026-12-12T04:20:00.25+05:30").unwrap(),
+            1_797_029_400_250
+        );
+        // Leap day 2024-02-29 passes; non-leap 2026-02-29 fails.
+        assert!(parse_at_timestamp_ms("2024-02-29T12:00:00Z").is_ok());
+        assert!(parse_at_timestamp_ms("2026-02-29T12:00:00Z").is_err());
+        assert!(parse_at_timestamp_ms("not-a-timestamp").is_err());
+    }
 }

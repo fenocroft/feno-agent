@@ -5,13 +5,13 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%h/.cargo/bin/fenod --config %h/.config/feno/fenod.toml
+ExecStart=/usr/bin/fenod
 Restart=always
 RestartSec=3
 Environment=RUST_LOG=fenod=info
 RuntimeDirectory=feno
 RuntimeDirectoryMode=0700
-NoNewPrivileges=true
+# Rootless Podman may need newuidmap/newgidmap; the guest sets no-new-privileges.
 
 [Install]
 WantedBy=default.target

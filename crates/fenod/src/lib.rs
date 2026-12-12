@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod cli;
 pub mod context;
 pub mod control;
 pub mod croft;
@@ -7,6 +8,7 @@ pub mod mcp_host;
 pub mod orchestrator;
 pub mod policy;
 pub mod providers;
+pub mod routines;
 pub mod store;
 
 use anyhow::Result;

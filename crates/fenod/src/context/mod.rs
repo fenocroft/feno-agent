@@ -478,6 +478,7 @@ def summarize_all(collector: MetricsCollector) -> dict:
             repos: vec![repo_cfg.clone()],
             mcp: Vec::new(),
             mcp_events: Vec::new(),
+            routines: Vec::new(),
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into()],

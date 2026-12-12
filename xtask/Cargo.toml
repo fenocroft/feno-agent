@@ -1,0 +1,16 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+clap_complete = "4.5"
+clap_mangen = "0.2"
+feno = { path = "../crates/feno" }
+fenod = { path = "../crates/fenod" }
+flate2 = "1"

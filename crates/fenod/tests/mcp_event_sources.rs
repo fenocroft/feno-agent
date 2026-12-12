@@ -304,6 +304,7 @@ fn base_agent_config(id: &str) -> AgentConfig {
         repos: vec![],
         mcp: vec![],
         mcp_events: vec![],
+        routines: vec![],
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["fs.*".into(), "mcp.*".into()],
@@ -496,6 +497,7 @@ async fn builtin_and_mcp_events_coexist_test() {
             control_bearer_token_env: None,
             webhook_secret_env: None,
             public_webhook_base_url: None,
+            routines_dir: None,
         },
         providers: BTreeMap::from([(
             "mock_p".into(),
@@ -1140,6 +1142,7 @@ async fn webhook_hmac_and_challenge_test() {
         control_bearer_token_env: Some(token_env.into()),
         webhook_secret_env: None,
         public_webhook_base_url: None,
+        routines_dir: None,
     };
 
     let control_state = Arc::new(

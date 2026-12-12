@@ -1,13 +1,17 @@
 use crate::{client::ControlClient, format::format_duration_ms};
 use anyhow::{Context, Result};
-use futures_util::future::join_all;
+use feno_protocol::paths::{PlatformPaths, is_executable_file};
 use feno_protocol::{
     CroftKind, FenoConfig, McpPluginConfig, McpPluginTransportKind, ProviderConfig, expand_path,
+    parse_routine_playbook_markdown,
 };
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -42,7 +46,7 @@ impl DoctorReport {
     }
 }
 
-/// Scaffolds starter `fenod.toml`, `prompts/core-maintainer.md`, and (optionally) `fenod.service`.
+/// Scaffolds starter `fenod.toml`, `prompts/core-maintainer.md`, `routines/`, and (optionally) `fenod.service`.
 pub fn run_init(
     config_dir: &Path,
     systemd_dir: &Path,
@@ -51,13 +55,28 @@ pub fn run_init(
 ) -> Result<InitReport> {
     let resolved_config_dir = expand_path(&config_dir.to_string_lossy());
     let prompts_dir = resolved_config_dir.join("prompts");
+    let routines_dir = resolved_config_dir.join("routines");
     let config_path = resolved_config_dir.join("fenod.toml");
     let prompt_path = prompts_dir.join("core-maintainer.md");
 
-    let starter_toml = generate_starter_fenod_toml(&prompt_path);
+    let paths = PlatformPaths::discover();
+    let starter_toml = generate_starter_fenod_toml(&paths, &prompt_path, &routines_dir)?;
     // Guarantee the scaffolded configuration parses and passes all invariants before writing.
     FenoConfig::from_toml_str(&starter_toml)
         .context("internal error: generated starter fenod.toml failed validation")?;
+
+    for dir in [
+        &prompts_dir,
+        &routines_dir,
+        &paths.data_dir.join("mirrors"),
+        &paths.data_dir.join("worktrees"),
+    ] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .with_context(|| format!("failed creating directory {}", dir.display()))?;
+    }
 
     let starter_prompt = generate_starter_prompt();
 
@@ -76,7 +95,8 @@ pub fn run_init(
     if !skip_systemd {
         let resolved_systemd_dir = expand_path(&systemd_dir.to_string_lossy());
         let service_path = resolved_systemd_dir.join("fenod.service");
-        let service_unit = generate_systemd_unit(&config_path);
+        let service_unit =
+            crate::service::systemd_unit(&crate::service::daemon_binary(), &config_path);
         write_scaffold_file(
             &service_path,
             &service_unit,
@@ -89,7 +109,7 @@ pub fn run_init(
     Ok(InitReport { created, skipped })
 }
 
-fn write_scaffold_file(
+pub(crate) fn write_scaffold_file(
     path: &Path,
     contents: &str,
     force: bool,
@@ -103,20 +123,31 @@ fn write_scaffold_file(
     }
 
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
             .with_context(|| format!("failed creating directory {}", parent.display()))?;
     }
 
-    fs::write(path, contents).with_context(|| format!("failed writing {}", path.display()))?;
+    let mut options = OpenOptions::new();
+    options.write(true).mode(0o600);
+    if force {
+        anyhow::ensure!(
+            !path.is_symlink(),
+            "refusing to overwrite symbolic link {}",
+            path.display()
+        );
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    options
+        .open(path)
+        .and_then(|mut f| f.write_all(contents.as_bytes()))
+        .with_context(|| format!("failed writing {}", path.display()))?;
     created.push(display);
     Ok(())
-}
-
-fn default_runtime_socket_dir_token() -> &'static str {
-    match std::env::var("XDG_RUNTIME_DIR") {
-        Ok(val) if !val.trim().is_empty() => "$XDG_RUNTIME_DIR/feno",
-        _ => "/tmp/opencode/feno",
-    }
 }
 
 fn toml_quote(raw: &str) -> String {
@@ -136,102 +167,40 @@ fn toml_quote(raw: &str) -> String {
     out
 }
 
-fn generate_starter_fenod_toml(prompt_path: &Path) -> String {
-    let socket_dir = default_runtime_socket_dir_token();
-    let control_socket = format!("{socket_dir}/control.sock");
-    let prompt_quoted = toml_quote(&prompt_path.to_string_lossy());
-    let socket_dir_quoted = toml_quote(socket_dir);
-    let control_socket_quoted = toml_quote(&control_socket);
-
-    format!(
-        r#"[daemon]
-state_db = "~/.local/share/feno/state.db"
-mirror_dir = "~/.local/share/feno/mirrors"
-worktree_dir = "~/.local/share/feno/worktrees"
-socket_dir = {socket_dir_quoted}
-control_unix_socket = {control_socket_quoted}
-# control_tcp_bind = "127.0.0.1:8420"          # Optional; requires control_bearer_token_env if non-loopback
-# control_bearer_token_env = "FENOD_CONTROL_TOKEN"
-# webhook_secret_env = "FENOD_WEBHOOK_SECRET"   # Optional HMAC/token secret for POST /v1/webhooks/{{github|forgejo|gitea|gitlab}}
-# public_webhook_base_url = ""                 # Optional public HTTPS URL for SEP-3415 /v1/mcp-webhooks/* (empty = NAT-first push/poll)
-
-# --- External / Self-Hosted Inference Providers ---
-[providers.local_vllm]
-protocol = "openai_chat"                     # "openai_chat" | "openai_responses" | "anthropic_messages"
-base_url = "http://127.0.0.1:8000/v1"
-api_key_env = ""                             # Empty allowed for local endpoints
-max_concurrency = 2
-
-[providers.anthropic]
-protocol = "anthropic_messages"
-base_url = "https://api.anthropic.com/v1"
-api_key_env = "ANTHROPIC_API_KEY"
-max_concurrency = 4
-enable_explicit_cache_breakpoints = true
-
-# --- Named Model Profiles ---
-[models.local_primary]
-provider = "local_vllm"
-model = "Qwen3-30B-A3B"
-max_context_tokens = 32768
-max_output_tokens = 4096
-temperature = 0.0
-compaction_trigger_ratio = 0.70
-
-[models.cloud_frontier]
-provider = "anthropic"
-model = "claude-sonnet-4-5"
-max_context_tokens = 200000
-max_output_tokens = 8192
-temperature = 0.0
-compaction_trigger_ratio = 0.75
-
-# --- Agent (Feno) Definitions ---
-[[agents]]
-id = "core-maintainer"
-system_prompt_file = {prompt_quoted}
-gate_model = "local_primary"
-worker_model = "local_primary"
-compactor_model = "local_primary"
-escalation_model = "cloud_frontier"
-escalation_failure_threshold = 3
-heartbeat_interval = "20m"
-max_steps_per_wake = 25
-lease_ms = 180000
-
-[agents.croft]
-kind = "podman"                              # "native" | "podman" (crun) | "microvm" (libkrun KVM)
-image = "localhost/feno-croft:latest"
-cpus = 2
-memory_mb = 4096
-max_ephemeral_workers = 2
-network_mode = "allowlist"                   # "none" | "allowlist" | "public_only" | "unrestricted"
-allowed_domains = [
-    "crates.io",
-    "static.crates.io",
-    "index.crates.io",
-    "registry.npmjs.org",
-    "pypi.org",
-    "files.pythonhosted.org",
-]
-
-# [[agents.repos]]
-# id = "core-repo"
-# remote = "git@github.com:org/core-repo.git"
-# poll_interval = "5m"
-# watch_branches = ["main"]
-# repomap_token_budget = 3072
-# docs_globs = ["README.md", "docs/**/*.md"]
-# scm_kind = "github"                        # "github" | "forgejo" | "gitea" | "gitlab"
-# scm_token_env = "GITHUB_TOKEN"
-
-[agents.policy]
-autonomous = ["fs.*", "search.*", "shell.*", "git.history", "memory.*"]
-require_approval = ["git.remote.push_branch", "scm.open_pull_request"]
-deny = ["git.remote.force_push", "scm.merge_pull_request"]
-approval_ttl_ms = 86400000
-"#
-    )
+fn generate_starter_fenod_toml(
+    paths: &PlatformPaths,
+    prompt_path: &Path,
+    routines_dir: &Path,
+) -> Result<String> {
+    let template_path = paths.share_dir.join("fenod.example.toml");
+    let template = match fs::read_to_string(&template_path) {
+        Ok(template) => template,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            include_str!("../../../config/fenod.example.toml").to_string()
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("reading {}", template_path.display()));
+        }
+    };
+    let mut config = String::new();
+    for line in template.lines() {
+        if line.trim() == "[daemon]" {
+            config.push_str(line);
+            config.push_str(&format!(
+                "\nroutines_dir = {}",
+                toml_quote(&routines_dir.to_string_lossy())
+            ));
+        } else if line.starts_with("system_prompt_file =") {
+            config.push_str(&format!(
+                "system_prompt_file = {}",
+                toml_quote(&prompt_path.to_string_lossy())
+            ));
+        } else {
+            config.push_str(line);
+        }
+        config.push('\n');
+    }
+    Ok(config)
 }
 
 fn generate_starter_prompt() -> String {
@@ -259,41 +228,12 @@ You are an autonomous software maintainer running inside an isolated `feno-croft
     .to_string()
 }
 
-fn generate_systemd_unit(config_path: &Path) -> String {
-    let cfg_str = config_path.to_string_lossy();
-    let cfg_arg = if cfg_str.chars().any(char::is_whitespace) {
-        format!("\"{}\"", cfg_str.replace('\\', "\\\\").replace('"', "\\\""))
-    } else {
-        cfg_str.into_owned()
-    };
-
-    format!(
-        r#"[Unit]
-Description=fenod Self-Hosted Always-On Agent Daemon
-After=network-online.target podman.socket
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=%h/.cargo/bin/fenod --config {cfg_arg}
-Restart=always
-RestartSec=3
-Environment=RUST_LOG=fenod=info
-RuntimeDirectory=feno
-RuntimeDirectoryMode=0700
-NoNewPrivileges=true
-
-[Install]
-WantedBy=default.target
-"#
-    )
-}
-
-/// Runs preflight checks (`config`, `host_tools`, `native_sandbox`, `podman`, `croft_image`,
+/// Runs preflight checks (`config`, `routines`, `host_tools`, `native_sandbox`, `podman`, `croft_image`,
 /// `microvm_krun`, `mcp_plugins`, `providers`, `daemon`) and returns a structured [`DoctorReport`].
 pub async fn run_doctor(client: &ControlClient, config_arg: &Path) -> DoctorReport {
     let config_path = expand_path(&config_arg.to_string_lossy());
     let (config_check, loaded_cfg) = check_config(&config_path);
+    let routines_check = check_routines(loaded_cfg.as_ref());
 
     let (
         host_tools_check,
@@ -304,6 +244,9 @@ pub async fn run_doctor(client: &ControlClient, config_arg: &Path) -> DoctorRepo
         mcp_plugins_check,
         providers_check,
         daemon_check,
+        guest_payload_check,
+        linger_check,
+        pasta_check,
     ) = tokio::join!(
         check_host_tools(),
         check_native_sandbox(loaded_cfg.as_ref()),
@@ -313,10 +256,14 @@ pub async fn run_doctor(client: &ControlClient, config_arg: &Path) -> DoctorRepo
         check_mcp_plugins(loaded_cfg.as_ref()),
         check_providers(loaded_cfg.as_ref()),
         check_daemon(client),
+        check_guest_payload(loaded_cfg.as_ref()),
+        check_ssh_linger(),
+        check_pasta(loaded_cfg.as_ref()),
     );
 
     DoctorReport::from_checks(vec![
         config_check,
+        routines_check,
         host_tools_check,
         native_sandbox_check,
         podman_check,
@@ -325,6 +272,9 @@ pub async fn run_doctor(client: &ControlClient, config_arg: &Path) -> DoctorRepo
         mcp_plugins_check,
         providers_check,
         daemon_check,
+        guest_payload_check,
+        linger_check,
+        pasta_check,
     ])
 }
 
@@ -390,6 +340,153 @@ fn check_config(config_path: &Path) -> (DoctorCheck, Option<FenoConfig>) {
                 detail: format!("invalid config {}: {err:#}", config_path.display()),
             },
             None,
+        ),
+    }
+}
+
+fn check_routines(cfg: Option<&FenoConfig>) -> DoctorCheck {
+    let Some(cfg) = cfg else {
+        return DoctorCheck {
+            name: "routines".to_string(),
+            status: "warn".to_string(),
+            detail: "skipped routine playbook validation (no valid config loaded)".to_string(),
+        };
+    };
+
+    let configured_agents: BTreeSet<&str> = cfg.agents.iter().map(|a| a.id.as_str()).collect();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let mut inline_count = 0usize;
+    for agent in &cfg.agents {
+        for routine in &agent.routines {
+            inline_count += 1;
+            seen_ids.insert(routine.id.clone());
+        }
+    }
+
+    let Some(raw_dir) = cfg
+        .daemon
+        .routines_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return DoctorCheck {
+            name: "routines".to_string(),
+            status: "ok".to_string(),
+            detail: format!(
+                "0 file playbook(s) (daemon.routines_dir disabled), {inline_count} inline TOML routine(s) valid"
+            ),
+        };
+    };
+
+    let dir_path = expand_path(raw_dir);
+    if !dir_path.exists() {
+        return DoctorCheck {
+            name: "routines".to_string(),
+            status: "ok".to_string(),
+            detail: format!(
+                "0 file playbook(s) ({} not created yet), {inline_count} inline TOML routine(s) valid",
+                dir_path.display()
+            ),
+        };
+    }
+
+    if !dir_path.is_dir() {
+        return DoctorCheck {
+            name: "routines".to_string(),
+            status: "fail".to_string(),
+            detail: format!(
+                "daemon.routines_dir {} exists but is not a directory",
+                dir_path.display()
+            ),
+        };
+    }
+
+    let entries = match fs::read_dir(&dir_path) {
+        Ok(rd) => rd,
+        Err(err) => {
+            return DoctorCheck {
+                name: "routines".to_string(),
+                status: "fail".to_string(),
+                detail: format!(
+                    "failed reading daemon.routines_dir {}: {err}",
+                    dir_path.display()
+                ),
+            };
+        }
+    };
+
+    let mut md_paths: Vec<PathBuf> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+
+    for entry_res in entries {
+        match entry_res {
+            Ok(entry) => {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("md") && !p.is_dir() {
+                    md_paths.push(p);
+                }
+            }
+            Err(err) => errors.push(format!("directory entry error: {err}")),
+        }
+    }
+    md_paths.sort();
+
+    let mut valid_file_count = 0usize;
+    for md_path in &md_paths {
+        let fname = md_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| md_path.display().to_string());
+
+        let raw = match fs::read_to_string(md_path) {
+            Ok(s) => s,
+            Err(err) => {
+                errors.push(format!("{fname}: failed reading file: {err}"));
+                continue;
+            }
+        };
+
+        match parse_routine_playbook_markdown(&raw) {
+            Ok(spec) => {
+                if !configured_agents.contains(spec.agent_id.as_str()) {
+                    errors.push(format!(
+                        "{fname}: routine '{}' references unknown agent_id '{}'",
+                        spec.id, spec.agent_id
+                    ));
+                    continue;
+                }
+                if !seen_ids.insert(spec.id.clone()) {
+                    errors.push(format!("{fname}: duplicate routine id '{}'", spec.id));
+                    continue;
+                }
+                valid_file_count += 1;
+            }
+            Err(err) => {
+                errors.push(format!("{fname}: {err:#}"));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return DoctorCheck {
+            name: "routines".to_string(),
+            status: "fail".to_string(),
+            detail: format!(
+                "{} invalid routine playbook(s) in {}: {}",
+                errors.len(),
+                dir_path.display(),
+                errors.join("; ")
+            ),
+        };
+    }
+
+    DoctorCheck {
+        name: "routines".to_string(),
+        status: "ok".to_string(),
+        detail: format!(
+            "{valid_file_count} file playbook(s) in {}, {inline_count} inline TOML routine(s) valid",
+            dir_path.display()
         ),
     }
 }
@@ -460,11 +557,21 @@ fn find_on_path(program: &str) -> Option<PathBuf> {
 }
 
 fn discover_feno_croft_bin(cfg: Option<&FenoConfig>) -> Result<Option<PathBuf>, String> {
+    if let Some(config) = cfg {
+        for agent in &config.agents {
+            if agent.croft.kind == CroftKind::Native {
+                let path = expand_path(&agent.croft.image);
+                if is_executable_file(&path) {
+                    return Ok(Some(path));
+                }
+            }
+        }
+    }
     if let Ok(raw_env) = std::env::var("FENO_CROFT_BIN") {
         let trimmed = raw_env.trim();
         if !trimmed.is_empty() {
             let expanded = expand_path(trimmed);
-            if expanded.exists() && !expanded.is_dir() {
+            if is_executable_file(&expanded) {
                 return Ok(Some(expanded));
             }
             return Err(format!(
@@ -474,6 +581,10 @@ fn discover_feno_croft_bin(cfg: Option<&FenoConfig>) -> Result<Option<PathBuf>, 
         }
     }
 
+    let exe = std::env::current_exe().ok();
+    if let Some(path) = PlatformPaths::native_croft_libexec(exe.as_deref()) {
+        return Ok(Some(path));
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
@@ -495,21 +606,112 @@ fn discover_feno_croft_bin(cfg: Option<&FenoConfig>) -> Result<Option<PathBuf>, 
         return Ok(Some(found));
     }
 
-    if let Some(c) = cfg {
-        for agent in &c.agents {
-            if agent.croft.kind == CroftKind::Native {
-                let custom = agent.croft.image.trim();
-                if !custom.is_empty() && !custom.contains(':') {
-                    let expanded = expand_path(custom);
-                    if expanded.exists() && !expanded.is_dir() {
-                        return Ok(Some(expanded));
-                    }
-                }
+    Ok(None)
+}
+
+async fn check_guest_payload(cfg: Option<&FenoConfig>) -> DoctorCheck {
+    let name = "croft_guest".to_string();
+    if !config_uses_container_croft(cfg) {
+        return DoctorCheck {
+            name,
+            status: "ok".into(),
+            detail: "container guest not required".into(),
+        };
+    }
+    let path = match PlatformPaths::guest_binary() {
+        Ok(Some(path)) => path,
+        Ok(None) => {
+            return DoctorCheck {
+                name,
+                status: "warn".into(),
+                detail: "no host guest payload; Podman images must supply feno-croft".into(),
+            };
+        }
+        Err(err) => {
+            return DoctorCheck {
+                name,
+                status: "fail".into(),
+                detail: err.to_string(),
+            };
+        }
+    };
+    let mut status = "ok";
+    let mut detail = path.display().to_string();
+    if cfg!(target_os = "linux") {
+        let bin = crate::service::daemon_binary();
+        let guest_bin = path.to_string_lossy();
+        let daemon_bin = bin.to_string_lossy();
+        let (guest, daemon) = tokio::join!(
+            command_version_first_line(&guest_bin, &["--version"]),
+            command_version_first_line(&daemon_bin, &["--version"]),
+        );
+        if let (Ok(guest), Ok(daemon)) = (guest, daemon) {
+            if guest.split_whitespace().last() == daemon.split_whitespace().last() {
+                detail.push_str(&format!(" ({guest}, matches {daemon})"));
+            } else {
+                status = "fail";
+                detail.push_str(&format!(" ({guest}, does not match {daemon})"));
             }
+        } else {
+            status = "warn";
+            detail.push_str(" (could not compare guest and daemon versions)");
         }
     }
+    DoctorCheck {
+        name,
+        status: status.into(),
+        detail,
+    }
+}
 
-    Ok(None)
+async fn check_ssh_linger() -> DoctorCheck {
+    let name = "ssh_linger".into();
+    if !cfg!(target_os = "linux") || std::env::var_os("SSH_CONNECTION").is_none() {
+        return DoctorCheck {
+            name,
+            status: "ok".into(),
+            detail: "SSH linger check not applicable".into(),
+        };
+    }
+    let uid = feno_protocol::paths::user_id().to_string();
+    let result = command_version_first_line("loginctl", &["show-user", &uid, "-p", "Linger"]).await;
+    match result.as_deref() {
+        Ok("Linger=yes") => DoctorCheck {
+            name,
+            status: "ok".into(),
+            detail: "user service can survive SSH logout".into(),
+        },
+        Ok("Linger=no") => DoctorCheck {
+            name,
+            status: "warn".into(),
+            detail: format!("enable persistence with `sudo loginctl enable-linger {uid}`"),
+        },
+        _ => DoctorCheck {
+            name,
+            status: "warn".into(),
+            detail: "could not query systemd user linger".into(),
+        },
+    }
+}
+
+async fn check_pasta(cfg: Option<&FenoConfig>) -> DoctorCheck {
+    let required = cfg.is_some_and(|cfg| {
+        cfg.agents
+            .iter()
+            .any(|agent| agent.croft.network_mode == feno_protocol::NetworkMode::PublicOnly)
+    });
+    let (status, detail) = if !required {
+        ("ok", "no agent uses public_only networking")
+    } else if find_on_path("pasta").is_some() {
+        ("ok", "pasta is on PATH")
+    } else {
+        ("fail", "install passt for public_only networking")
+    };
+    DoctorCheck {
+        name: "pasta".into(),
+        status: status.into(),
+        detail: detail.into(),
+    }
 }
 
 async fn probe_os_native_sandbox() -> Result<String, String> {
@@ -721,7 +923,7 @@ async fn check_croft_images(cfg: Option<&FenoConfig>) -> DoctorCheck {
             name: "croft_image".to_string(),
             status: status.to_string(),
             detail: format!(
-                "missing image(s): {} (build with `podman build -f Containerfile.croft -t localhost/feno-croft:latest .`)",
+                "missing image(s): {} (pull the configured image, or build the default image from a source checkout using `podman build -f Containerfile.croft -t localhost/feno-croft:latest .`)",
                 missing.join(", ")
             ),
         }

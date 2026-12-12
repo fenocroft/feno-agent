@@ -10,17 +10,17 @@ Before implementing or modifying any subsystem, read:
 - **`docs/SPEC.md`** — System architecture, SQLite WAL schema, wire contracts, and REST/SSE API specification.
 - **`docs/PLAN.md`** — Engineering implementation plan, Option B (`podman` + `krun` MicroVM) sandbox design, and critical bug fixes over `docs/reference-sketch/`.
 - **`docs/TASKS.md`** — Granular work-package checklist (`WP-0` through `WP-6`). Keep task statuses (`[ ]`, `[~]`, `[x]`) up to date as work progresses.
-- **`docs/work-packages/WP-1..9`** — Individual work-package scope & done criteria (including `WP-7-host-mcp-plugins.md`, `WP-8-mcp-chat-channels.md`, and `WP-9-additive-mcp-event-sources.md`).
+- **`docs/work-packages/WP-1..10`** — Individual work-package scope & done criteria (including `WP-7-host-mcp-plugins.md`, `WP-8-mcp-chat-channels.md`, `WP-9-additive-mcp-event-sources.md`, and `WP-10-routine-playbooks.md`).
 - **`docs/reference-sketch/`** — Early design sketches (`types.rs`, `store.rs`, `providers.rs`, `orchestrator.rs`). **Do NOT copy blindly**—apply all fixes documented in `docs/PLAN.md` Section 2.
 
 ---
 
 ## 2. Crate Glossary
 
-- **`crates/feno-protocol`** — Pure-data shared crate (canonical turns/blocks, `BTreeMap` JSON schema canonicalization, `fenod.toml` config structs & validation including `CroftKind::Native`, `McpPluginConfig` / `AgentMcpAttachment`, `ChatConfig` / `ChatRbacConfig`, and `AgentMcpEventSourceConfig`, stateless MCP `2026-07-28` JSON-RPC 2.0 types, `feno_chat.*` ChatOps DTOs, SEP-3415 `io.modelcontextprotocol/events` DTOs, and control-plane REST/SSE DTOs). **Zero async runtime or DB dependencies.**
+- **`crates/feno-protocol`** — Pure-data shared crate (canonical turns/blocks, `BTreeMap` JSON schema canonicalization, `fenod.toml` config structs & validation including `CroftKind::Native`, `McpPluginConfig` / `AgentMcpAttachment`, `ChatConfig` / `ChatRbacConfig`, `AgentMcpEventSourceConfig`, and `RoutineSpec` / `parse_routine_playbook_markdown`, stateless MCP `2026-07-28` JSON-RPC 2.0 types, `feno_chat.*` ChatOps DTOs, SEP-3415 `io.modelcontextprotocol/events` DTOs, `/v1/routines/*` DTOs, and control-plane REST/SSE DTOs). **Zero async runtime or DB dependencies.**
 - **`crates/feno-croft`** — Unprivileged stateless MCP guest server executed directly inside native OS sandboxes (`croft.kind = "native"`) or baked into `Containerfile.croft` (`localhost/feno-croft:latest`). Exposes `fs.*`, `search.*`, and `shell.*` tools with `/tmp/artifacts/{call_id}.log` spillover truncation and process-group cancellation.
-- **`crates/fenod`** — Privileged host daemon: SQLite WAL `StateStore`, BYOM HTTP `ModelProvider`s (`SemaphoreProvider`), Git mirror + Tree-sitter + FTS5 context engine, `NativeCroftManager` (`bwrap` / `sandbox-exec`) & `PodmanCroftManager` (`crun` containers + `krun` KVM MicroVMs), DNS-safe `CONNECT` allowlist proxy, host-side `McpPluginManager` (`mcp_host` stdio & HTTP MCP servers), bidirectional `ChatCoordinator` (`WP-8` MCP ChatOps channels, `[chat.rbac]`, 3s status coalescer, durable `notification_outbox`), additive `McpEventSupervisor` (`WP-9` SEP-3415 `push`/`poll`/Standard Webhooks + `events.watch_and_sleep`), house-rule `PolicyEvaluator`, crash-only `Orchestrator`, and `axum` Unix/TCP HTTP + SSE control plane.
-- **`crates/feno`** — Thin CLI & `ratatui` TUI client (`init`, `doctor`, `tui`, `status`, `trigger`, `runs`, `logs -f`, `steer`, `approvals`, `approve`, `deny`, `cancel`) talking exclusively to `control.sock` or Bearer-authenticated TCP.
+- **`crates/fenod`** — Privileged host daemon: SQLite WAL `StateStore`, BYOM HTTP `ModelProvider`s (`SemaphoreProvider`), Git mirror + Tree-sitter + FTS5 context engine, `NativeCroftManager` (`bwrap` / `sandbox-exec`) & `PodmanCroftManager` (`crun` containers + `krun` KVM MicroVMs), DNS-safe `CONNECT` allowlist proxy, host-side `McpPluginManager` (`mcp_host` stdio & HTTP MCP servers), bidirectional `ChatCoordinator` (`WP-8` MCP ChatOps channels, `[chat.rbac]`, 3s status coalescer, durable `notification_outbox`), additive `McpEventSupervisor` (`WP-9` SEP-3415 `push`/`poll`/Standard Webhooks + `events.watch_and_sleep`), `RoutineEngine` (`WP-10` scheduled & event-driven playbooks, predicate filter, partitioned debounce, concurrency arbiter, `routines.*` host tools), house-rule `PolicyEvaluator`, crash-only `Orchestrator`, and `axum` Unix/TCP HTTP + SSE control plane.
+- **`crates/feno`** — Thin CLI & `ratatui` TUI client (`init`, `doctor`, `tui`, `status`, `trigger`, `routine`, `runs`, `logs -f`, `steer`, `approvals`, `approve`, `deny`, `cancel`) talking exclusively to `control.sock` or Bearer-authenticated TCP.
 
 ---
 
@@ -55,7 +55,7 @@ Before implementing or modifying any subsystem, read:
 
 ## 5. Parallel Agent Coordination & File Ownership
 
-When running parallel subagents across `WP-2`..`WP-9` (after `WP-1` completes), **strictly respect file ownership boundaries** so concurrent tracks never cause merge conflicts:
+When running parallel subagents across `WP-2`..`WP-10` (after `WP-1` completes), **strictly respect file ownership boundaries** so concurrent tracks never cause merge conflicts:
 
 - **`WP-1` (Foundation — must complete first):** `Cargo.toml`, `config/fenod.example.toml`, `crates/feno-protocol/**`, `crates/*/Cargo.toml`, `crates/fenod/src/lib.rs`
 - **`WP-2` (Track A):** `crates/feno-croft/**`, `Containerfile.croft`
@@ -66,12 +66,15 @@ When running parallel subagents across `WP-2`..`WP-9` (after `WP-1` completes), 
 - **`WP-7` (Host MCP Plugins):** `crates/fenod/src/mcp_host/**`
 - **`WP-8` (Bidirectional MCP ChatOps Channels):** `migrations/0002_chat_channels.sql`, `crates/feno-protocol/src/chat.rs`, `crates/fenod/src/chat/**`
 - **`WP-9` (Additive MCP Event Sources / SEP-3415):** `migrations/0003_mcp_events.sql`, `crates/feno-protocol/src/mcp_events.rs`, `crates/fenod/src/mcp_host/events_client.rs`, `crates/fenod/src/ingress/mcp_events.rs` (`crates/fenod/src/ingress/schedulers.rs` remains untouched)
+- **`WP-10` (Routine Playbooks & Event Dispatch):** `migrations/0004_routines.sql`, `crates/feno-protocol/src/routines.rs`, `crates/fenod/src/routines/**`, `crates/feno/src/{client,cli,format,onboarding}.rs`, `crates/feno/tests/routine_cli_tests.rs`
 
 If a parallel track needs a new shared trait method or dependency in `Cargo.toml` / `crates/fenod/src/lib.rs`, coordinate through the lead agent rather than making uncoordinated edits outside owned paths.
 
+Packaging (`WP-11`) uses `feno_protocol::paths::PlatformPaths` for configuration, data, sockets, shared assets, and guest discovery. Release builds link Linux host tools against glibc 2.34 and ship a static musl `feno-croft` under `libexec/feno`. Podman and MicroVM launches bind that guest read-only at `/run/feno/bin/feno-croft`; image-bundled guests serve source installs without an installed static payload. Package hooks reload unit definitions only; use `feno service install --enable` as the daemon user.
+
 ---
 
-## 6. Sandbox Runtime Tiers, Host MCP Plugins, ChatOps Channels & Additive MCP Events
+## 6. Sandbox Runtime Tiers, Host MCP Plugins, ChatOps Channels, Additive MCP Events & Routine Playbooks
 
 - **Three Croft Sandbox Tiers (`[agents.croft] kind`):**
   - **`kind = "native"`:** Zero-image OS process sandbox (`bubblewrap` / `bwrap` namespaces on Linux; Seatbelt `/usr/bin/sandbox-exec` seam on macOS) running the `feno-croft` binary directly (resolved via `FENO_CROFT_BIN`, adjacent to current executable, `$PATH`, or `croft.image` path override) over host `AF_UNIX` RPC and proxy sockets. Requires zero Podman or OCI images.
@@ -92,3 +95,8 @@ If a parallel track needs a new shared trait method or dependency in `Cargo.toml
   - NAT-first delivery negotiation (`push` `events/stream` -> `poll` `events/poll` with `Mcp-Name` HTTP headers, or Standard Webhooks `events/subscribe` + HMAC-SHA256 challenge/delivery verification on `POST /v1/mcp-webhooks/{id}` when `daemon.public_webhook_base_url` is set).
   - Commits client-owned SQLite `cursor` watermarks atomically with `events` writes (`max_replay_age_ms` bounded replay; `-32023 InvalidCursor` auto-reset).
   - Wraps external payloads in an explicit `UNTRUSTED_EXTERNAL_MCP_EVENT` envelope, clamps run mode to `min(inferred_mode, max_run_mode)`, and exposes the dynamic host tool `events.watch_and_sleep` so active runs can yield (`SLEEPING`) until a one-shot external MCP occurrence or timeout wakes them.
+- **Routine Playbooks & Event Dispatch (`WP-10` — `~/.config/feno/routines/*.md`, `[[agents.routines]]` & `feno routine`):**
+  - Hot-reloads `+++` TOML-frontmatter Markdown playbooks (`*.md`) from `daemon.routines_dir` (`~/.config/feno/routines`, created by `feno init` and validated by `feno doctor`) via `inotify` content hashing; static playbooks (`origin IN ('file', 'toml')`) are immutable at runtime (`DELETE /v1/routines/{id}` returns `409 Conflict`).
+  - Supports IANA DST-aware `cron`, post-completion `interval` (with `jitter_ms`), and one-shot `at` triggers with homelab misfire policies (`skip` vs `fire_once_within`), alongside `built_in_event` (`git_poll`, `inotify`, `webhook`) and `mcp_event` triggers.
+  - Evaluates zero-token JSON dot-path predicate filters (`eq`, `ne`, `in`, `contains`, 64 KiB bounded-DFA `matches`, `exists`) in Rust before `gate_model` or `feno-croft`, coalesces bursts per `partition_key` inside `routine_batches` (`debounce_ms` / `max_batch_wait_ms`), and arbitrates concurrency via `queue`, `forbid`, `steer_active`, `cancel_previous`, or `parallel` (`readonly` only).
+  - Isolates external payloads inside `<untrusted_event_batch>` tags (sanitizing scalar `{{ event.data.* }}` placeholders), monotonically narrows agent capabilities via `[policy_override] allow_only`, gates agent-proposed routines (`routines.propose`) in `PENDING_APPROVAL` until human approval, promotes `routines.set_cursor` watermarks transactionally only on `COMPLETED` runs, trips an `ERROR` circuit breaker after `max_consecutive_failures`, and exposes `/v1/routines/*` via `feno routine {ls,inspect,add,fire,pause,resume,rm}`.

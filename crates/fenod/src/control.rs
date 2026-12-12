@@ -7,7 +7,14 @@ use crate::{
         webhooks::{build_webhook_router, hmac_sha256},
     },
     orchestrator::{Orchestrator, OrchestratorError},
-    store::StateStore,
+    routines::{
+        RoutineEngine,
+        filter::evaluate_filter_predicates,
+        template::{
+            format_epoch_ms_iso, render_partition_key, render_routine_prompt, render_worktree_ref,
+        },
+    },
+    store::{CreateRoutineRunSpec, RoutineStoreError, StagedRoutineEvent, StateStore},
 };
 use anyhow::{Context, Result, bail};
 use axum::{
@@ -24,12 +31,15 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use feno_protocol::{
-    ApprovalDecisionRequest, ApprovalDecisionResponse, CancelRunResponse, DaemonConfig,
-    EventOccurrence, HEADER_MCP_SUBSCRIPTION_ID, HealthResponse, InboundChatNotificationParams,
-    ListApprovalsResponse, ListRunsQuery, ListRunsResponse, McpEventDeliveryMode, PostEventRequest,
-    PostEventResponse, RunDetailResponse, RunEventsQuery, RunStreamEvent,
-    STANDARD_WEBHOOK_TOLERANCE_SECS, SteerRequest, SteerResponse, VerifiedInboundChatEvent,
-    WebhookOccurrencePayload, decode_standard_webhook_secret, expand_path,
+    ApprovalDecisionRequest, ApprovalDecisionResponse, CancelRunResponse, CreateRoutineRequest,
+    DaemonConfig, EventOccurrence, FireRoutineRequest, FireRoutineResponse,
+    HEADER_MCP_SUBSCRIPTION_ID, HealthResponse, InboundChatNotificationParams,
+    ListApprovalsResponse, ListRoutinesQuery, ListRoutinesResponse, ListRunsQuery,
+    ListRunsResponse, McpEventDeliveryMode, PostEventRequest, PostEventResponse,
+    RoutineDetailResponse, RoutineMutationResponse, RoutineOrigin, RoutineSummaryDto,
+    RunDetailResponse, RunEventsQuery, RunStreamEvent, STANDARD_WEBHOOK_TOLERANCE_SECS,
+    SteerRequest, SteerResponse, VerifiedInboundChatEvent, WebhookOccurrencePayload,
+    decode_standard_webhook_secret,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -59,6 +69,7 @@ pub struct ControlState {
     pub croft: Arc<dyn CroftManager>,
     pub chat: Option<Arc<ChatCoordinator>>,
     pub mcp_events: Option<Arc<McpEventSupervisor>>,
+    pub routines: Option<Arc<RoutineEngine>>,
     pub started_at: Instant,
 }
 
@@ -76,6 +87,7 @@ impl ControlState {
             croft,
             chat: None,
             mcp_events: None,
+            routines: None,
             started_at: Instant::now(),
         }
     }
@@ -87,6 +99,11 @@ impl ControlState {
 
     pub fn with_mcp_event_supervisor(mut self, mcp_events: Arc<McpEventSupervisor>) -> Self {
         self.mcp_events = Some(mcp_events);
+        self
+    }
+
+    pub fn with_routine_engine(mut self, routines: Arc<RoutineEngine>) -> Self {
+        self.routines = Some(routines);
         self
     }
 }
@@ -138,6 +155,24 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
+impl From<RoutineStoreError> for ApiError {
+    fn from(err: RoutineStoreError) -> Self {
+        match err {
+            RoutineStoreError::NotFound(id) => Self::NotFound(format!("routine '{id}' not found")),
+            RoutineStoreError::UnknownAgent(agent) => {
+                Self::NotFound(format!("unknown agent '{agent}'"))
+            }
+            RoutineStoreError::AlreadyExists { id } => {
+                Self::Conflict(format!("routine '{id}' already exists"))
+            }
+            s @ RoutineStoreError::StaticRoutineImmutable { .. } => Self::Conflict(s.to_string()),
+            s @ RoutineStoreError::PendingApproval(_) => Self::Conflict(s.to_string()),
+            RoutineStoreError::Validation(msg) => Self::BadRequest(msg),
+            RoutineStoreError::Internal(inner) => Self::from(inner),
+        }
+    }
+}
+
 fn build_cli_control_routes(state: Arc<ControlState>) -> Router {
     Router::new()
         .route("/v1/health", get(handle_health))
@@ -149,6 +184,17 @@ fn build_cli_control_routes(state: Arc<ControlState>) -> Router {
         .route("/v1/runs/{id}/cancel", post(handle_cancel_run))
         .route("/v1/approvals", get(handle_list_approvals))
         .route("/v1/approvals/{id}/decide", post(handle_decide_approval))
+        .route(
+            "/v1/routines",
+            get(handle_list_routines).post(handle_create_routine),
+        )
+        .route(
+            "/v1/routines/{id}",
+            get(handle_get_routine).delete(handle_delete_routine),
+        )
+        .route("/v1/routines/{id}/pause", post(handle_pause_routine))
+        .route("/v1/routines/{id}/resume", post(handle_resume_routine))
+        .route("/v1/routines/{id}/fire", post(handle_fire_routine))
         .with_state(state)
 }
 
@@ -249,7 +295,8 @@ pub async fn serve_control_plane(
     state: Arc<ControlState>,
     shutdown: CancellationToken,
 ) -> Result<ControlPlaneHandles> {
-    let unix_socket_path = expand_path(&daemon_cfg.control_unix_socket);
+    let unix_socket_path = daemon_cfg.control_socket_path();
+    feno_protocol::paths::PlatformPaths::validate_socket_path(&unix_socket_path)?;
     prepare_unix_socket_path(&unix_socket_path)?;
 
     let unix_listener = UnixListener::bind(&unix_socket_path).with_context(|| {
@@ -358,20 +405,22 @@ fn prepare_unix_socket_path(sock_path: &FsPath) -> Result<()> {
     if let Some(parent) = sock_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).with_context(|| {
+        feno_protocol::paths::PlatformPaths::ensure_private_dir(parent).with_context(|| {
             format!(
                 "failed creating parent directory for Unix socket {}",
                 sock_path.display()
             )
         })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("failed chmod 0700 on {}", parent.display()))?;
-        }
     }
-    if sock_path.exists() {
+    if let Ok(meta) = std::fs::symlink_metadata(sock_path) {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_socket() {
+            match std::os::unix::net::UnixStream::connect(sock_path) {
+                Ok(_) => anyhow::bail!("fenod is already listening at {}", sock_path.display()),
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                Err(err) => return Err(err).context("checking existing control socket"),
+            }
+        }
         std::fs::remove_file(sock_path).with_context(|| {
             format!(
                 "failed removing stale Unix control socket {}",
@@ -794,6 +843,15 @@ async fn handle_decide_approval(
         .record_approval_decision(&id, req.decision, decided_by, req.note.as_deref())
         .await?;
 
+    if let Some(re) = state
+        .routines
+        .as_ref()
+        .cloned()
+        .or_else(|| state.ingress.routine_engine())
+    {
+        re.notify();
+    }
+
     if resp.run_state == "QUEUED" {
         state
             .orchestrator
@@ -805,6 +863,208 @@ async fn handle_decide_approval(
         state.orchestrator.notify();
     }
 
+    Ok(Json(resp))
+}
+
+async fn handle_list_routines(
+    State(state): State<Arc<ControlState>>,
+    Query(query): Query<ListRoutinesQuery>,
+) -> Result<Json<ListRoutinesResponse>, ApiError> {
+    let resp = state.store.list_routines(&query).await?;
+    Ok(Json(resp))
+}
+
+async fn handle_create_routine(
+    State(state): State<Arc<ControlState>>,
+    Json(req): Json<CreateRoutineRequest>,
+) -> Result<(StatusCode, Json<RoutineSummaryDto>), ApiError> {
+    let created_by = req.created_by.as_deref().unwrap_or("cli");
+    let now_ms = StateStore::now_ms();
+    let summary = state
+        .store
+        .create_dynamic_routine(&req.spec, RoutineOrigin::Cli, created_by, None, now_ms)
+        .await
+        .map_err(ApiError::from)?;
+
+    if let Some(re) = state
+        .routines
+        .as_ref()
+        .cloned()
+        .or_else(|| state.ingress.routine_engine())
+    {
+        re.notify();
+    }
+
+    Ok((StatusCode::CREATED, Json(summary)))
+}
+
+async fn handle_get_routine(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+) -> Result<Json<RoutineDetailResponse>, ApiError> {
+    let detail = state
+        .store
+        .get_routine_detail(&id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("routine '{id}' not found")))?;
+    Ok(Json(detail))
+}
+
+async fn handle_pause_routine(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+) -> Result<Json<RoutineMutationResponse>, ApiError> {
+    let resp = state
+        .store
+        .pause_routine(&id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(resp))
+}
+
+async fn handle_resume_routine(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+) -> Result<Json<RoutineMutationResponse>, ApiError> {
+    let now_ms = StateStore::now_ms();
+    let resp = state
+        .store
+        .resume_routine(&id, now_ms)
+        .await
+        .map_err(ApiError::from)?;
+    if let Some(re) = state
+        .routines
+        .as_ref()
+        .cloned()
+        .or_else(|| state.ingress.routine_engine())
+    {
+        re.notify();
+    }
+    Ok(Json(resp))
+}
+
+async fn handle_fire_routine(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+    raw_body: Bytes,
+) -> Result<Json<FireRoutineResponse>, ApiError> {
+    let req: FireRoutineRequest = if raw_body.iter().all(|b| b.is_ascii_whitespace()) {
+        FireRoutineRequest::default()
+    } else {
+        serde_json::from_slice(&raw_body)
+            .map_err(|e| ApiError::BadRequest(format!("invalid FireRoutineRequest JSON: {e}")))?
+    };
+
+    let now_ms = StateStore::now_ms();
+    if let Some(re) = state
+        .routines
+        .as_ref()
+        .cloned()
+        .or_else(|| state.ingress.routine_engine())
+    {
+        let resp = re
+            .fire_routine(&id, &req, now_ms)
+            .await
+            .map_err(ApiError::from)?;
+        return Ok(Json(resp));
+    }
+
+    // Fallback when `RoutineEngine` was not attached to `ControlState`:
+    let routine = state
+        .store
+        .get_routine(&id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("routine '{id}' not found")))?;
+
+    let (predicates_matched, events) = match &req.mock_event {
+        Some(ev_val) => {
+            let matched = evaluate_filter_predicates(ev_val, &routine.filter.predicates);
+            let staged = StagedRoutineEvent {
+                event_id: format!("manual-{}", ulid::Ulid::new()),
+                source_label: "manual_fire".to_string(),
+                timestamp: format_epoch_ms_iso(now_ms),
+                payload: ev_val.clone(),
+                max_run_mode: None,
+            };
+            (matched, vec![staged])
+        }
+        None => (true, Vec::new()),
+    };
+
+    let partition_key = render_partition_key(&routine, &events, now_ms);
+    let rendered_prompt = render_routine_prompt(&routine, &events, events.len(), now_ms);
+
+    if req.dry_run || !predicates_matched {
+        return Ok(Json(FireRoutineResponse {
+            routine_id: routine.id,
+            dry_run: req.dry_run,
+            predicates_matched,
+            partition_key,
+            rendered_prompt,
+            run_id: None,
+        }));
+    }
+
+    let worktree_ref = render_worktree_ref(&routine, &events, now_ms);
+    let goal_summary = format!("Routine '{}': {}", routine.id, routine.name);
+    let repo_id = state
+        .ingress
+        .agent_config(&routine.agent_id)
+        .and_then(|a| a.repos.first().map(|r| r.id.clone()));
+    let narrowed_tools = routine
+        .policy_override
+        .as_ref()
+        .and_then(|ov| ov.allow_only.as_deref());
+    let notify_channels = routine
+        .policy_override
+        .as_ref()
+        .and_then(|ov| ov.notify_channels.as_deref());
+
+    let run_id = state
+        .store
+        .create_routine_run(&CreateRoutineRunSpec {
+            routine_id: &routine.id,
+            agent_id: &routine.agent_id,
+            trigger_event_id: None,
+            mode: routine.mode,
+            goal_summary: &goal_summary,
+            repo_id: repo_id.as_deref(),
+            worktree_ref: worktree_ref.as_deref(),
+            initial_user_prompt: &rendered_prompt,
+            partition_key: &partition_key,
+            trigger_summary: "manual_fire",
+            narrowed_tools,
+            max_steps: routine.execution.max_steps,
+            notify_channels,
+            fired_at_ms: now_ms,
+            consume_batch: false,
+        })
+        .await
+        .map_err(|err| match err.downcast::<RoutineStoreError>() {
+            Ok(err) => ApiError::from(err),
+            Err(err) => ApiError::from(err),
+        })?;
+    state.orchestrator.notify();
+
+    Ok(Json(FireRoutineResponse {
+        routine_id: routine.id,
+        dry_run: false,
+        predicates_matched: true,
+        partition_key,
+        rendered_prompt,
+        run_id: Some(run_id),
+    }))
+}
+
+async fn handle_delete_routine(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+) -> Result<Json<RoutineMutationResponse>, ApiError> {
+    let resp = state
+        .store
+        .delete_dynamic_routine(&id)
+        .await
+        .map_err(ApiError::from)?;
     Ok(Json(resp))
 }
 

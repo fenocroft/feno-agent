@@ -1,0 +1,64 @@
+name: feno
+arch: "${NFPM_ARCH}"
+platform: linux
+version: "${FENO_VERSION}"
+release: "1"
+section: devel
+priority: optional
+maintainer: "feno contributors <fenocroft@users.noreply.github.com>"
+description: Self-hosted background agent daemon and CLI with rootless sandboxes.
+homepage: https://fenocroft.dev
+license: MIT OR Apache-2.0
+# The release build appends the commit timestamp as mtime.
+
+depends:
+  - ca-certificates
+recommends:
+  - podman
+  - passt
+  - git
+  - ripgrep
+suggests:
+  - crun-krun
+  - cloud-hypervisor
+
+overrides:
+  deb:
+    depends: [ca-certificates, "libc6 (>= 2.34)"]
+    recommends: [podman, passt, uidmap, git, ripgrep]
+  rpm:
+    depends: [ca-certificates, "glibc >= 2.34", libgcc]
+    recommends: [podman, passt, shadow-utils-subid, git, ripgrep]
+  archlinux:
+    depends: [ca-certificates, glibc, gcc-libs]
+    suggests: [podman, passt, shadow, git, ripgrep, crun-krun, cloud-hypervisor]
+
+rpm:
+  group: Development/Tools
+  compression: zstd
+deb:
+  compression: xz
+archlinux:
+  packager: "feno contributors <fenocroft@users.noreply.github.com>"
+
+contents:
+  - src: "${FENO_ROOTFS}/usr/bin/*"
+    dst: /usr/bin/
+    expand: true
+    file_info: { mode: 0755 }
+  - src: "${FENO_ROOTFS}/usr/libexec/feno/feno-croft"
+    dst: /usr/libexec/feno/feno-croft
+    expand: true
+    file_info: { mode: 0755 }
+  - src: "${FENO_ROOTFS}/usr/lib/systemd/user/fenod.service"
+    dst: /usr/lib/systemd/user/fenod.service
+    expand: true
+    file_info: { mode: 0644 }
+  - src: "${FENO_ROOTFS}/usr/share/"
+    dst: /usr/share/
+    expand: true
+    type: tree
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh

@@ -2,14 +2,17 @@ pub mod mcp_events;
 pub mod schedulers;
 pub mod webhooks;
 
-use crate::{ModelProvider, store::StateStore};
+use crate::{ModelProvider, routines::RoutineEngine, store::StateStore};
 use anyhow::{Context, Result, anyhow, bail};
 use feno_protocol::{
     AgentConfig, CanonicalTurn, ChatOriginMetadata, ContentBlock, ContextPayload, FenoConfig,
     PostEventRequest, PostEventResponse, RunMode, TriageVerdict, clamp_run_mode, expand_path,
 };
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as StdMutex},
+};
 use thiserror::Error;
 use tokio::sync::Notify;
 use tracing::{info, warn};
@@ -40,6 +43,7 @@ pub struct IngressEngine {
     agents: HashMap<String, AgentIngressSlot>,
     agent_order: Vec<String>,
     daemon_webhook_secret_env: Option<String>,
+    routine_engine: StdMutex<Option<Arc<RoutineEngine>>>,
     wake_signal: Arc<Notify>,
 }
 
@@ -78,6 +82,7 @@ impl IngressEngine {
             agents: slots,
             agent_order,
             daemon_webhook_secret_env: None,
+            routine_engine: StdMutex::new(None),
             wake_signal,
         })
     }
@@ -112,6 +117,39 @@ impl IngressEngine {
 
     pub fn daemon_webhook_secret_env(&self) -> Option<&str> {
         self.daemon_webhook_secret_env.as_deref()
+    }
+
+    pub fn attach_routine_engine(&self, engine: Arc<RoutineEngine>) {
+        *self
+            .routine_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(engine);
+    }
+
+    pub fn routine_engine(&self) -> Option<Arc<RoutineEngine>> {
+        self.routine_engine
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Attempts to route a newly committed `PENDING` event directly to `RoutineEngine` (if one or
+    /// more `ACTIVE` routines match its trigger) before falling back to background `gate_model` triage.
+    pub async fn try_route_event_to_routines(&self, event_id: &str) -> Result<bool> {
+        let Some(routine_engine) = self.routine_engine() else {
+            return Ok(false);
+        };
+        let Some(ev) = self.store.get_event(event_id).await? else {
+            return Ok(false);
+        };
+        if ev.triage_status != "PENDING" {
+            return Ok(false);
+        }
+        let payload: Value =
+            serde_json::from_str(&ev.payload_json).unwrap_or(Value::String(ev.payload_json));
+        routine_engine
+            .on_inbound_event(&ev.id, &ev.agent_id, &ev.source, &payload, ev.created_at)
+            .await
     }
 
     pub fn agent_config(&self, agent_id: &str) -> Option<&AgentConfig> {
@@ -284,10 +322,22 @@ impl IngressEngine {
         explicit_goal: Option<&str>,
         payload: &Value,
     ) -> Result<Option<String>> {
-        let mut event_prompt = format!(
-            "Agent ID: {}\nEvent Source: {}\n",
-            slot.config.id, source
-        );
+        if let Some(routine_engine) = self.routine_engine() {
+            let created_at = self
+                .store
+                .get_event(event_id)
+                .await?
+                .map(|e| e.created_at)
+                .unwrap_or_else(StateStore::now_ms);
+            if routine_engine
+                .on_inbound_event(event_id, &slot.config.id, source, payload, created_at)
+                .await?
+            {
+                return Ok(None);
+            }
+        }
+
+        let mut event_prompt = format!("Agent ID: {}\nEvent Source: {}\n", slot.config.id, source);
         if !slot.system_context_hint.trim().is_empty() {
             event_prompt.push_str("Agent Role Hint:\n");
             event_prompt.push_str(slot.system_context_hint.trim());
@@ -590,6 +640,7 @@ mod tests {
             repos: vec![],
             mcp: vec![],
             mcp_events: vec![],
+            routines: vec![],
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into()],

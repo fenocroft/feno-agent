@@ -859,6 +859,7 @@ mod tests {
                 control_bearer_token_env: None,
                 webhook_secret_env: None,
                 public_webhook_base_url: None,
+                routines_dir: None,
             },
             providers,
             models,

@@ -2,7 +2,16 @@ pub use crate::{
     PolicyDecision, PolicyEvaluator, PullRequestSpec, ScmProvider, ToolCallContext, ToolRouter,
 };
 
-use crate::{ContextProvider, CroftManager, mcp_host::McpPluginManager, store::StateStore};
+use crate::{
+    ContextProvider, CroftManager,
+    mcp_host::McpPluginManager,
+    routines::tools::{
+        HOST_TOOL_ROUTINES_LIST, HOST_TOOL_ROUTINES_PROPOSE, HOST_TOOL_ROUTINES_SET_CURSOR,
+        exec_routines_list, exec_routines_propose, exec_routines_set_cursor, is_routine_host_tool,
+        routine_host_tool_specs,
+    },
+    store::StateStore,
+};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -104,6 +113,15 @@ impl PolicyEvaluator for GlobPolicyEvaluator {
             );
         }
 
+        // WP-10 Hard Invariant #3: `routines.propose` MUST ALWAYS require human approval
+        // even if `autonomous = ["*"]` or `autonomous = ["routines.*"]`.
+        if tool_name == HOST_TOOL_ROUTINES_PROPOSE {
+            return (
+                PolicyDecision::RequireApproval,
+                summarize_tool_risk(tool_name, args),
+            );
+        }
+
         if self.require_approval.is_match(tool_name) {
             return (
                 PolicyDecision::RequireApproval,
@@ -125,11 +143,62 @@ impl PolicyEvaluator for GlobPolicyEvaluator {
             );
         }
 
+        if matches!(
+            tool_name,
+            HOST_TOOL_ROUTINES_LIST | HOST_TOOL_ROUTINES_SET_CURSOR
+        ) {
+            return (
+                PolicyDecision::Autonomous,
+                format!("built-in routine tool '{tool_name}' allowed autonomously"),
+            );
+        }
+
         (
             PolicyDecision::Deny,
             "tool not matched by agent autonomous/approval policy".to_string(),
         )
     }
+}
+
+/// Monotonic privilege-narrowing policy wrapper (`WP-10` Hard Invariant #1):
+/// Rejects any tool outside `allow_only` globs immediately with `PolicyDecision::Deny`,
+/// and delegates matched tools to `base` so `allow_only` can NEVER downgrade a `Deny` or
+/// `RequireApproval` rule to `Autonomous`.
+pub struct NarrowedPolicyEvaluator {
+    base: Arc<dyn PolicyEvaluator>,
+    allow_only: GlobSet,
+}
+
+impl NarrowedPolicyEvaluator {
+    pub fn new(base: Arc<dyn PolicyEvaluator>, allow_only_patterns: &[String]) -> Result<Self> {
+        Ok(Self {
+            base,
+            allow_only: compile_policy_globs(allow_only_patterns)?,
+        })
+    }
+}
+
+impl PolicyEvaluator for NarrowedPolicyEvaluator {
+    fn evaluate(&self, mode: RunMode, tool_name: &str, args: &Value) -> (PolicyDecision, String) {
+        if !self.allow_only.is_match(tool_name) {
+            return (
+                PolicyDecision::Deny,
+                format!("Tool '{tool_name}' excluded by routine allow_only policy"),
+            );
+        }
+        self.base.evaluate(mode, tool_name, args)
+    }
+}
+
+/// Filters `ToolSpec`s against a routine's `allow_only` glob list while preserving canonical ordering.
+pub fn filter_tool_specs_by_allow_only(
+    specs: Vec<ToolSpec>,
+    allow_only_patterns: &[String],
+) -> Result<Vec<ToolSpec>> {
+    let allow_set = compile_policy_globs(allow_only_patterns)?;
+    Ok(canonicalize_tool_specs(
+        specs.into_iter().filter(|s| allow_set.is_match(&s.name)),
+    ))
 }
 
 /// Produces a concise human-readable risk summary for approval prompts and outbound webhooks.
@@ -820,7 +889,8 @@ pub fn is_host_tool(tool_name: &str) -> bool {
             | "git.remote.push_branch"
             | "scm.open_pull_request"
             | HOST_TOOL_WATCH_AND_SLEEP
-    ) || tool_name.starts_with("mcp.")
+    ) || is_routine_host_tool(tool_name)
+        || tool_name.starts_with("mcp.")
 }
 
 /// Returns the canonical `ToolSpec` for the dynamic SEP-3415 `events.watch_and_sleep` host tool
@@ -1007,6 +1077,8 @@ pub fn host_tool_specs(mode: RunMode) -> Vec<ToolSpec> {
             }),
         });
     }
+
+    specs.extend(routine_host_tool_specs());
 
     canonicalize_tool_specs(specs)
 }
@@ -1605,6 +1677,9 @@ impl ToolRouter for HostAndCroftToolRouter {
             "memory.upsert_note" => self.exec_memory_upsert_note(ctx, args).await,
             "git.remote.push_branch" => self.exec_git_push_branch(ctx, args).await,
             "scm.open_pull_request" => self.exec_scm_open_pr(ctx, args).await,
+            HOST_TOOL_ROUTINES_LIST => exec_routines_list(&self.store, ctx, args).await,
+            HOST_TOOL_ROUTINES_SET_CURSOR => exec_routines_set_cursor(&self.store, ctx, args).await,
+            HOST_TOOL_ROUTINES_PROPOSE => exec_routines_propose(&self.store, ctx, args).await,
             HOST_TOOL_WATCH_AND_SLEEP => {
                 bail!("events.watch_and_sleep must be handled directly by Orchestrator")
             }
@@ -1911,6 +1986,7 @@ mod tests {
             repos: vec![repo_cfg.clone()],
             mcp: vec![],
             mcp_events: vec![],
+            routines: vec![],
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["*".into()],
@@ -1983,7 +2059,14 @@ mod tests {
         let ro_names: Vec<&str> = ro_specs.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
             ro_names,
-            vec!["fs.read_range", "git.history", "memory.search_docs"]
+            vec![
+                "fs.read_range",
+                "git.history",
+                "memory.search_docs",
+                "routines.list",
+                "routines.propose",
+                "routines.set_cursor",
+            ]
         );
 
         let mut_specs = router.tool_specs("agent-1", RunMode::Mutating).await.unwrap();
@@ -1997,6 +2080,9 @@ mod tests {
                 "git.remote.push_branch",
                 "memory.search_docs",
                 "memory.upsert_note",
+                "routines.list",
+                "routines.propose",
+                "routines.set_cursor",
                 "scm.open_pull_request",
             ]
         );

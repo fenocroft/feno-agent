@@ -51,10 +51,12 @@ async fn feno_init_creates_valid_scaffold_respects_idempotency_and_force() {
 
     let toml_path = cfg_dir.join("fenod.toml");
     let prompt_path = cfg_dir.join("prompts").join("core-maintainer.md");
+    let routines_dir_path = cfg_dir.join("routines");
     let service_path = sys_dir.join("fenod.service");
 
     assert!(toml_path.exists());
     assert!(prompt_path.exists());
+    assert!(routines_dir_path.is_dir());
     assert!(service_path.exists());
 
     // Validate generated fenod.toml via FenoConfig::load_from_path.
@@ -63,6 +65,10 @@ async fn feno_init_creates_valid_scaffold_respects_idempotency_and_force() {
     assert_eq!(
         parsed_cfg.agents[0].system_prompt_file,
         prompt_path.to_string_lossy()
+    );
+    assert_eq!(
+        parsed_cfg.daemon.routines_dir.as_deref(),
+        Some(routines_dir_path.to_str().unwrap())
     );
 
     let prompt_contents = fs::read_to_string(&prompt_path).unwrap();
@@ -321,6 +327,8 @@ fn example_fenod_toml_parses_cleanly_for_default_and_native_croft() {
 
     let raw = fs::read_to_string(&example_path).unwrap();
     assert!(raw.contains("public_webhook_base_url = \"\""));
+    assert!(raw.contains("routines_dir = \"~/.config/feno/routines\""));
+    assert!(raw.contains("[[agents.routines]]"));
     assert!(raw.contains("[mcp_plugins.linear]"));
     assert!(raw.contains("[mcp_plugins.jira]"));
     assert!(raw.contains("[mcp_plugins.slack_chat]"));
@@ -380,6 +388,8 @@ fn example_fenod_toml_parses_cleanly_for_default_and_native_croft() {
     assert_eq!(full_cfg.agents[0].mcp_events.len(), 1);
     assert_eq!(full_cfg.agents[0].mcp_events[0].plugin, "linear");
     assert_eq!(full_cfg.agents[0].mcp_events[0].event, "issue.labeled");
+    assert_eq!(full_cfg.agents[0].routines.len(), 1);
+    assert_eq!(full_cfg.agents[0].routines[0].id, "weekday-triage-digest");
 }
 
 fn write_executable_script(path: &std::path::Path, body: &str) {

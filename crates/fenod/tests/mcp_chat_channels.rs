@@ -394,6 +394,7 @@ fn sample_agent_config(id: &str, announce_channels: Vec<String>) -> AgentConfig 
         repos: vec![],
         mcp: vec![],
         mcp_events: vec![],
+        routines: vec![],
         chat: AgentChatRouteConfig {
             announce_channels,
             mention_approvers_on_gate: true,

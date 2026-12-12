@@ -6,6 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/feno-{ version }-{ target }.tar.zst"
+pkg-fmt = "tzst"
+bin-dir = "usr/bin/{ bin }"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/feno-{ version }-x86_64-unknown-linux-musl.tar.zst"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "{ repo }/releases/download/v{ version }/feno-{ version }-aarch64-unknown-linux-musl.tar.zst"
+
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true

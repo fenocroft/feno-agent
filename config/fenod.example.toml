@@ -1,13 +1,15 @@
 [daemon]
-state_db = "~/.local/share/feno/state.db"
-mirror_dir = "~/.local/share/feno/mirrors"
-worktree_dir = "~/.local/share/feno/worktrees"
-socket_dir = "/run/user/1000/feno"            # Fallback to $XDG_RUNTIME_DIR/feno
-control_unix_socket = "/run/user/1000/feno/control.sock"
-control_tcp_bind = "127.0.0.1:8420"          # Optional; requires control_bearer_token_env if non-loopback
-control_bearer_token_env = "FENOD_CONTROL_TOKEN"
+# --- Data and socket paths default to the platform directories (see README) ---
+# state_db = "~/.local/share/feno/state.db"
+# mirror_dir = "~/.local/share/feno/mirrors"
+# worktree_dir = "~/.local/share/feno/worktrees"
+# socket_dir = "$XDG_RUNTIME_DIR/feno"
+# control_unix_socket = "$XDG_RUNTIME_DIR/feno/control.sock"
+# control_tcp_bind = "127.0.0.1:8420"        # Optional; requires control_bearer_token_env if non-loopback
+# control_bearer_token_env = "FENOD_CONTROL_TOKEN"
 # webhook_secret_env = "FENOD_WEBHOOK_SECRET" # Optional HMAC/token secret for POST /v1/webhooks/{github|forgejo|gitea|gitlab}
 public_webhook_base_url = ""                 # Optional public HTTPS URL (e.g. Tailscale Funnel / Cloudflare Tunnel) for SEP-3415 /v1/mcp-webhooks/*; empty = NAT-first outbound push/poll
+# routines_dir = "~/.config/feno/routines"   # Defaults to routines/ under the platform config directory.
 
 # --- External / Self-Hosted Inference Providers ---
 [providers.local_vllm]
@@ -123,13 +125,13 @@ allowed_domains = [
     "files.pythonhosted.org"
 ]
 
-[[agents.repos]]
-id = "core-repo"
-remote = "git@github.com:org/core-repo.git"
-poll_interval = "5m"                         # Built-in git ls-remote poller (runs natively alongside any [[agents.mcp_events]])
-watch_branches = ["main"]
-repomap_token_budget = 3072
-docs_globs = ["README.md", "docs/**/*.md", "ARCHITECTURE.md"]
+# [[agents.repos]]
+# id = "core-repo"
+# remote = "git@github.com:org/core-repo.git"
+# poll_interval = "5m"
+# watch_branches = ["main"]
+# repomap_token_budget = 3072
+# docs_globs = ["README.md", "docs/**/*.md", "ARCHITECTURE.md"]
 # scm_kind = "github"                        # "github" | "forgejo" | "gitea" | "gitlab"
 # scm_token_env = "GITHUB_TOKEN"             # Host PAT env var for scm.open_pull_request
 # scm_api_base_url = "https://api.github.com" # Optional self-hosted forge API URL
@@ -156,6 +158,20 @@ docs_globs = ["README.md", "docs/**/*.md", "ARCHITECTURE.md"]
 # max_replay_age_ms = 300000                 # Bounded reconnect replay window (5m) using SQLite cursor watermarks
 # max_run_mode = "readonly"                  # Privilege ceiling clamp ("readonly" | "mutating") on untrusted external payloads
 # bypass_triage_gate = false
+#
+# # --- Routine Playbooks (WP-10: Inline TOML or hot-reloaded ~/.config/feno/routines/*.md) ---
+# [[agents.routines]]
+# id = "weekday-triage-digest"
+# name = "Weekday Morning Read-Only Triage Digest"
+# mode = "readonly"                          # "readonly" | "mutating" (monotonic narrowing under [agents.policy])
+# triggers = [
+#     { kind = "cron", expr = "0 9 * * MON-FRI", tz = "America/New_York" },
+#     { kind = "mcp_event", plugin = "linear", event = "issue.labeled" }
+# ]
+# filter = { triage = "skip", predicates = [{ path = "data.team", op = "eq", value = "CORE" }] }
+# execution = { partition_key = "team:{{ event.data.team }}", debounce_ms = 30000, max_batch_wait_ms = 180000, concurrency = "queue", max_steps = 12 }
+# policy_override = { allow_only = ["fs.read_range", "fs.list_dir", "search.*", "git.history", "mcp.linear.get_*", "mcp.linear.list_*"], notify_channels = ["slack_chat:C06ABC123"] }
+# prompt_template = "Summarize newly labeled CORE issues since cursor `{{ routine.cursor }}`.\n\n{{ untrusted_events_xml }}"
 
 [agents.policy]
 # Host MCP plugin tools use `mcp.<plugin_id>.<tool>` globs (e.g. "mcp.linear.*", "mcp.linear.get_*",

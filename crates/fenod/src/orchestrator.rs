@@ -3,11 +3,16 @@ use crate::{
     StreamDeltaCallback, ToolCallContext, ToolRouter,
     ingress::mcp_events::McpEventSupervisor,
     policy::{
-        GlobPolicyEvaluator, HOST_TOOL_WATCH_AND_SLEEP, compute_approval_diff_preview,
-        fire_notify_webhooks, primary_workspace_dir,
+        GlobPolicyEvaluator, HOST_TOOL_WATCH_AND_SLEEP, NarrowedPolicyEvaluator,
+        compute_approval_diff_preview, filter_tool_specs_by_allow_only, fire_notify_webhooks,
+        primary_workspace_dir,
     },
     providers::{compute_static_prefix_sha, format_prompt_cache_key},
-    store::{ActiveRun, ActiveStep, StateStore, compute_safe_compaction_split},
+    routines::tools::HOST_TOOL_ROUTINES_PROPOSE,
+    store::{
+        ActiveRun, ActiveStep, StateStore, compute_safe_compaction_split,
+        parse_and_validate_proposed_routine,
+    },
 };
 use anyhow::{Context, Result, anyhow, bail};
 use feno_protocol::{
@@ -475,14 +480,19 @@ impl Orchestrator {
             match run.mode {
                 RunMode::Readonly => {
                     if let Some(ref rid) = repo_id {
-                        let (wt_path, head_sha) = self
+                        let (wt_path, mut head_sha) = self
                             .context
                             .checkout_readonly_worktree(rid, &run.id)
                             .await?;
+                        readonly_cleanup = Some((rid.clone(), wt_path.clone()));
+                        if let Some(ref requested_ref) = run.worktree_head_sha
+                            && requested_ref != &head_sha
+                        {
+                            head_sha = checkout_detached_ref(&wt_path, requested_ref).await?;
+                        }
                         self.store
                             .set_run_worktree(&run.id, Some("detached"), Some(&head_sha))
                             .await?;
-                        readonly_cleanup = Some((rid.clone(), wt_path.clone()));
                         Ok(Some(wt_path))
                     } else {
                         Ok(None)
@@ -566,8 +576,9 @@ impl Orchestrator {
                     let _ = self.store.transition_run_state(&run.id, "QUEUED").await;
                 }
             } else {
+                let err_msg = format!("{err:#}");
                 error!(run_id = %run.id, agent_id = %run.agent_id, error = ?err, "Run execution failed");
-                let _ = self.store.transition_run_state(&run.id, "FAILED").await;
+                let _ = self.store.fail_run_with_error(&run.id, &err_msg).await;
                 self.publish_state_changed(&run.id, "FAILED");
             }
         }
@@ -600,16 +611,41 @@ impl Orchestrator {
         let mut last_prompt_tokens = run.last_prompt_tokens;
 
         let repo_map = self.context.current_repomap(&run.agent_id).await?;
-        let allowed_tools = self.tool_router.tool_specs(&run.agent_id, run.mode).await?;
+        let mut allowed_tools = self.tool_router.tool_specs(&run.agent_id, run.mode).await?;
+        let mut effective_policy: Arc<dyn PolicyEvaluator> = Arc::clone(&profile.policy);
+        let mut effective_max_steps = profile.agent.max_steps_per_wake;
+
+        let routine_run = self.store.get_routine_run(&run.id).await?;
+        let has_narrowed_tools = if let Some(ref rr) = routine_run {
+            if let Some(r_max_steps) = rr.max_steps {
+                // WP-10 Hard Invariant #1: Monotonic narrowing on `max_steps`.
+                effective_max_steps = r_max_steps.min(profile.agent.max_steps_per_wake).max(1);
+            }
+            if let Some(ref allow_only) = rr.narrowed_tools {
+                allowed_tools = filter_tool_specs_by_allow_only(allowed_tools, allow_only)?;
+                effective_policy = Arc::new(NarrowedPolicyEvaluator::new(
+                    Arc::clone(&profile.policy),
+                    allow_only,
+                )?);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
         let static_prefix_sha =
             compute_static_prefix_sha(&profile.system_instructions, &repo_map, &allowed_tools);
-        let _ = self
-            .store
-            .set_agent_static_prefix_sha(&run.agent_id, &static_prefix_sha)
-            .await;
+        if !has_narrowed_tools {
+            let _ = self
+                .store
+                .set_agent_static_prefix_sha(&run.agent_id, &static_prefix_sha)
+                .await;
+        }
         let prompt_cache_key = Some(format_prompt_cache_key(&run.agent_id, &static_prefix_sha));
 
-        for step_idx in 0..profile.agent.max_steps_per_wake {
+        for step_idx in 0..effective_max_steps {
             // ----------------------------------------------------------------
             // Stage 1: Cancellation & Lease Check
             // ----------------------------------------------------------------
@@ -781,8 +817,7 @@ impl Orchestrator {
             // ----------------------------------------------------------------
             let mut should_park_waiting = false;
             for (call_id, tool_name, args) in &tool_calls {
-                let (decision, risk_summary) =
-                    profile.policy.evaluate(run.mode, tool_name, args);
+                let (decision, risk_summary) = effective_policy.evaluate(run.mode, tool_name, args);
                 if decision == PolicyDecision::RequireApproval {
                     match self
                         .store
@@ -790,6 +825,21 @@ impl Orchestrator {
                         .await?
                     {
                         None => {
+                            if tool_name == HOST_TOOL_ROUTINES_PROPOSE {
+                                match parse_and_validate_proposed_routine(&run.agent_id, args) {
+                                    Ok(ref spec) => {
+                                        if self.store.get_routine(&spec.id).await?.is_some() {
+                                            // Defer collision error to Stage 5 tool result instead of parking.
+                                            continue;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        // Defer validation error to Stage 5 tool result instead of parking.
+                                        continue;
+                                    }
+                                }
+                            }
+
                             let diff_preview = self
                                 .compute_run_approval_diff(
                                     run,
@@ -881,7 +931,7 @@ impl Orchestrator {
                     bail!("daemon shutting down before tool execution");
                 }
 
-                let (decision, reason) = profile.policy.evaluate(run.mode, &tool_name, &args);
+                let (decision, reason) = effective_policy.evaluate(run.mode, &tool_name, &args);
                 if decision == PolicyDecision::Deny {
                     turn_had_error = true;
                     let msg = format!("POLICY_DENIED: {reason}");
@@ -924,6 +974,41 @@ impl Orchestrator {
                             continue;
                         }
                         None => {
+                            if tool_name == HOST_TOOL_ROUTINES_PROPOSE {
+                                let prop_err =
+                                    match parse_and_validate_proposed_routine(&run.agent_id, &args)
+                                    {
+                                        Ok(spec) => {
+                                            if self.store.get_routine(&spec.id).await?.is_some() {
+                                                Some(format!(
+                                                    "routine '{}' already exists",
+                                                    spec.id
+                                                ))
+                                            } else {
+                                                None
+                                            }
+                                        }
+                                        Err(e) => Some(format!("{e:#}")),
+                                    };
+                                if let Some(err_detail) = prop_err {
+                                    turn_had_error = true;
+                                    let msg = format!("TOOL_EXEC_ERROR: {err_detail}");
+                                    if turn_has_watch {
+                                        self.store
+                                            .record_tool_receipt(
+                                                &run.id, &call_id, &tool_name, &msg, true,
+                                            )
+                                            .await?;
+                                    }
+                                    result_blocks.push(ContentBlock::ToolResult {
+                                        tool_use_id: call_id,
+                                        content: msg,
+                                        is_error: true,
+                                    });
+                                    continue;
+                                }
+                            }
+
                             // Defensive fallback if approval row disappeared mid-turn
                             let diff_preview = self
                                 .compute_run_approval_diff(
@@ -1324,4 +1409,49 @@ impl Orchestrator {
         }
         Ok(count)
     }
+}
+
+async fn checkout_detached_ref(wt_path: &Path, requested_ref: &str) -> Result<String> {
+    // Some context providers expose a virtual worktree and have no Git metadata.
+    if !wt_path.join(".git").exists() {
+        return Ok(requested_ref.to_string());
+    }
+
+    let rev = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(wt_path)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{requested_ref}^{{commit}}"),
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    anyhow::ensure!(
+        rev.status.success(),
+        "could not resolve routine worktree ref '{requested_ref}'"
+    );
+    let sha = std::str::from_utf8(&rev.stdout)?.trim();
+    let checkout = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(wt_path)
+        .args(["checkout", "--detach", "--force", sha])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await?;
+    anyhow::ensure!(
+        checkout.success(),
+        "could not check out routine worktree ref '{requested_ref}'"
+    );
+    Ok(sha.to_string())
 }

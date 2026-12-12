@@ -2,6 +2,7 @@ pub mod cli;
 pub mod client;
 pub mod format;
 pub mod onboarding;
+pub mod service;
 pub mod sse;
 pub mod tui;
 

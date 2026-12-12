@@ -3,8 +3,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use feno_protocol::{
-    ApprovalDecisionRequest, ApprovalDecisionResponse, CancelRunResponse, HealthResponse,
-    ListApprovalsResponse, ListRunsQuery, ListRunsResponse, PostEventRequest, PostEventResponse,
+    ApprovalDecisionRequest, ApprovalDecisionResponse, CancelRunResponse, CreateRoutineRequest,
+    FireRoutineRequest, FireRoutineResponse, HealthResponse, ListApprovalsResponse,
+    ListRoutinesQuery, ListRoutinesResponse, ListRunsQuery, ListRunsResponse, PostEventRequest,
+    PostEventResponse, RoutineDetailResponse, RoutineMutationResponse, RoutineSummaryDto,
     RunDetailResponse, SteerRequest, SteerResponse,
 };
 use http::{Method, Request, header};
@@ -12,10 +14,11 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+};
 use tokio::net::UnixStream;
-
-pub const DEFAULT_FALLBACK_SOCKET: &str = "/tmp/opencode/feno/control.sock";
 
 /// Resolved transport target for talking to `fenod`'s control plane.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,8 +33,7 @@ pub enum ControlEndpoint {
     },
 }
 
-/// Resolves the default Unix domain socket path using `$XDG_RUNTIME_DIR/feno/control.sock`,
-/// falling back to `/tmp/opencode/feno/control.sock`.
+/// Resolves the local socket using the platform runtime directory and FENO overrides.
 pub fn default_control_socket_path() -> PathBuf {
     default_control_socket_path_with_env(|k| std::env::var(k).ok())
 }
@@ -40,20 +42,16 @@ pub fn default_control_socket_path_with_env<F>(get_env: F) -> PathBuf
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(xdg) = get_env("XDG_RUNTIME_DIR") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(format!("{}/feno/control.sock", trimmed.trim_end_matches('/')));
-        }
-    }
-    PathBuf::from(DEFAULT_FALLBACK_SOCKET)
+    feno_protocol::paths::PlatformPaths::control_socket_with_env(|key| {
+        get_env(key).map(|val| val.trim().into())
+    })
 }
 
 /// Resolves the [`ControlEndpoint`] from explicit CLI options and environment variables.
 ///
 /// Precedence:
 /// 1. `--url` or `$FENO_URL` -> TCP HTTP/HTTPS (attaching `Authorization: Bearer <token>` if `--token` or `$FENOD_CONTROL_TOKEN` is set).
-/// 2. `--socket`, `$FENO_SOCKET`, `$XDG_RUNTIME_DIR/feno/control.sock`, or `/tmp/opencode/feno/control.sock` -> Unix domain socket.
+/// 2. `--socket`, `$FENO_SOCKET`, or the platform runtime directory -> Unix domain socket.
 pub fn resolve_endpoint(
     socket: Option<PathBuf>,
     url: Option<String>,
@@ -112,18 +110,22 @@ where
 #[derive(Debug, Clone)]
 pub struct ControlClient {
     endpoint: ControlEndpoint,
-    http_client: reqwest::Client,
+    http_client: Arc<OnceLock<std::result::Result<reqwest::Client, reqwest::Error>>>,
 }
 
 impl ControlClient {
     pub fn new(endpoint: ControlEndpoint) -> Self {
-        let http_client = reqwest::Client::builder()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             endpoint,
-            http_client,
+            http_client: Arc::new(OnceLock::new()),
         }
+    }
+
+    fn http_client(&self) -> Result<&reqwest::Client> {
+        self.http_client
+            .get_or_init(|| reqwest::Client::builder().build())
+            .as_ref()
+            .map_err(|err| anyhow!("initializing HTTP control client: {err:#}"))
     }
 
     pub fn from_options(
@@ -232,6 +234,106 @@ impl ControlClient {
     ) -> Result<ApprovalDecisionResponse> {
         let path = format!("/v1/approvals/{}/decide", encode_uri_component(approval_id));
         self.request_json(Method::POST, &path, Some(req)).await
+    }
+
+    /// `GET /v1/routines`
+    pub async fn list_routines(&self, query: &ListRoutinesQuery) -> Result<ListRoutinesResponse> {
+        let mut params = Vec::new();
+        if let Some(agent_id) = query.agent_id.as_deref() {
+            params.push(format!("agent_id={}", encode_uri_component(agent_id)));
+        }
+        if let Some(status) = query.status.as_deref() {
+            params.push(format!("status={}", encode_uri_component(status)));
+        }
+        if let Some(origin) = query.origin.as_deref() {
+            params.push(format!("origin={}", encode_uri_component(origin)));
+        }
+
+        let path = if params.is_empty() {
+            "/v1/routines".to_string()
+        } else {
+            format!("/v1/routines?{}", params.join("&"))
+        };
+
+        self.request_json::<(), ListRoutinesResponse>(Method::GET, &path, None)
+            .await
+    }
+
+    /// `POST /v1/routines`
+    pub async fn create_routine(&self, req: &CreateRoutineRequest) -> Result<RoutineSummaryDto> {
+        self.request_json(Method::POST, "/v1/routines", Some(req))
+            .await
+    }
+
+    /// `GET /v1/routines/{id}`
+    pub async fn get_routine(&self, routine_id: &str) -> Result<RoutineDetailResponse> {
+        let path = format!("/v1/routines/{}", encode_uri_component(routine_id));
+        self.request_json::<(), RoutineDetailResponse>(Method::GET, &path, None)
+            .await
+    }
+
+    /// `POST /v1/routines/{id}/pause`
+    pub async fn pause_routine(&self, routine_id: &str) -> Result<RoutineMutationResponse> {
+        let path = format!("/v1/routines/{}/pause", encode_uri_component(routine_id));
+        self.request_json::<(), RoutineMutationResponse>(Method::POST, &path, None)
+            .await
+    }
+
+    /// `POST /v1/routines/{id}/resume`
+    pub async fn resume_routine(&self, routine_id: &str) -> Result<RoutineMutationResponse> {
+        let path = format!("/v1/routines/{}/resume", encode_uri_component(routine_id));
+        self.request_json::<(), RoutineMutationResponse>(Method::POST, &path, None)
+            .await
+    }
+
+    /// `POST /v1/routines/{id}/fire`
+    pub async fn fire_routine(
+        &self,
+        routine_id: &str,
+        req: &FireRoutineRequest,
+    ) -> Result<FireRoutineResponse> {
+        let path = format!("/v1/routines/{}/fire", encode_uri_component(routine_id));
+        self.request_json(Method::POST, &path, Some(req)).await
+    }
+
+    /// `DELETE /v1/routines/{id}`
+    pub async fn delete_routine(&self, routine_id: &str) -> Result<RoutineMutationResponse> {
+        let path = format!("/v1/routines/{}", encode_uri_component(routine_id));
+        let resp_bytes = match &self.endpoint {
+            ControlEndpoint::Unix {
+                path: sock,
+                bearer_token,
+            } => {
+                self.unix_request_bytes(sock, bearer_token.as_deref(), Method::DELETE, &path, None)
+                    .await?
+            }
+            ControlEndpoint::Http {
+                base_url,
+                bearer_token,
+            } => {
+                self.http_request_bytes(
+                    base_url,
+                    bearer_token.as_deref(),
+                    Method::DELETE,
+                    &path,
+                    None,
+                )
+                .await?
+            }
+        };
+
+        if resp_bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(RoutineMutationResponse {
+                routine_id: routine_id.to_string(),
+                status: "DELETED".to_string(),
+                next_fire_at: None,
+            });
+        }
+
+        serde_json::from_slice::<RoutineMutationResponse>(&resp_bytes).with_context(|| {
+            let preview = String::from_utf8_lossy(&resp_bytes);
+            format!("failed to parse JSON response from DELETE {path}: {preview}")
+        })
     }
 
     /// `GET /v1/runs/{id}/events?after_seq={n}` (Server-Sent Events stream)
@@ -476,7 +578,7 @@ impl ControlClient {
             .context("invalid HTTP method")?;
 
         let mut rb = self
-            .http_client
+            .http_client()?
             .request(reqwest_method, &full_url)
             .header(reqwest::header::ACCEPT, "application/json");
 
@@ -524,7 +626,7 @@ impl ControlClient {
     ) -> Result<BoxByteStream> {
         let full_url = format!("{base_url}{path_and_query}");
         let mut rb = self
-            .http_client
+            .http_client()?
             .get(&full_url)
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(reqwest::header::CACHE_CONTROL, "no-cache");
@@ -634,6 +736,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn resolves_xdg_runtime_dir_and_fallback_socket() {
         let xdg_ep = resolve_endpoint_with_env(None, None, None, |k| match k {
@@ -654,7 +757,10 @@ mod tests {
         assert_eq!(
             fallback_ep,
             ControlEndpoint::Unix {
-                path: PathBuf::from("/tmp/opencode/feno/control.sock"),
+                path: PathBuf::from(format!(
+                    "/tmp/feno-{}/control.sock",
+                    feno_protocol::paths::user_id()
+                )),
                 bearer_token: None,
             }
         );

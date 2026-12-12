@@ -1,4 +1,4 @@
-use crate::canonical::RunMode;
+use crate::{canonical::RunMode, paths::PlatformPaths, routines::RoutineSpec};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,12 +26,15 @@ pub struct FenoConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonConfig {
+    #[serde(default = "default_state_db")]
     pub state_db: String,
+    #[serde(default = "default_mirror_dir")]
     pub mirror_dir: String,
+    #[serde(default = "default_worktree_dir")]
     pub worktree_dir: String,
     #[serde(default = "default_socket_dir")]
     pub socket_dir: String,
-    #[serde(default = "default_control_unix_socket")]
+    #[serde(default)]
     pub control_unix_socket: String,
     #[serde(default)]
     pub control_tcp_bind: Option<String>,
@@ -41,19 +44,64 @@ pub struct DaemonConfig {
     pub webhook_secret_env: Option<String>,
     #[serde(default)]
     pub public_webhook_base_url: Option<String>,
+    #[serde(default = "default_routines_dir")]
+    pub routines_dir: Option<String>,
+}
+
+fn default_routines_dir() -> Option<String> {
+    Some(
+        PlatformPaths::discover()
+            .config_dir
+            .join("routines")
+            .to_string_lossy()
+            .into(),
+    )
+}
+
+fn default_state_db() -> String {
+    PlatformPaths::discover()
+        .data_dir
+        .join("state.db")
+        .to_string_lossy()
+        .into()
+}
+
+fn default_mirror_dir() -> String {
+    PlatformPaths::discover()
+        .data_dir
+        .join("mirrors")
+        .to_string_lossy()
+        .into()
+}
+
+fn default_worktree_dir() -> String {
+    PlatformPaths::discover()
+        .data_dir
+        .join("worktrees")
+        .to_string_lossy()
+        .into()
 }
 
 fn default_socket_dir() -> String {
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
-        && !xdg.trim().is_empty()
-    {
-        return format!("{}/feno", xdg.trim_end_matches('/'));
-    }
-    "/tmp/opencode/feno".to_string()
+    PlatformPaths::discover()
+        .socket_dir
+        .to_string_lossy()
+        .into()
 }
 
-fn default_control_unix_socket() -> String {
-    format!("{}/control.sock", default_socket_dir())
+impl DaemonConfig {
+    pub fn control_socket_path(&self) -> PathBuf {
+        if !self.control_unix_socket.is_empty() {
+            return expand_path(&self.control_unix_socket);
+        }
+        std::env::var("FENO_SOCKET")
+            .ok()
+            .filter(|p| !p.is_empty())
+            .map_or_else(
+                || expand_path(&self.socket_dir).join("control.sock"),
+                |p| expand_path(&p),
+            )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +173,8 @@ pub struct AgentConfig {
     pub mcp: Vec<AgentMcpAttachment>,
     #[serde(default)]
     pub mcp_events: Vec<AgentMcpEventSourceConfig>,
+    #[serde(default)]
+    pub routines: Vec<RoutineSpec>,
     #[serde(default)]
     pub chat: AgentChatRouteConfig,
     pub policy: PolicyConfig,
@@ -479,9 +529,15 @@ pub fn expand_path(raw: &str) -> PathBuf {
     if expanded.contains("$XDG_RUNTIME_DIR") {
         let xdg = std::env::var("XDG_RUNTIME_DIR")
             .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "/tmp/opencode".to_string());
-        expanded = expanded.replace("$XDG_RUNTIME_DIR", xdg.trim_end_matches('/'));
+            .filter(|v| !v.is_empty());
+        if let Some(xdg) = xdg {
+            expanded = expanded.replace("$XDG_RUNTIME_DIR", xdg.trim_end_matches('/'));
+        } else {
+            let runtime = PlatformPaths::discover().socket_dir;
+            expanded = expanded
+                .replace("$XDG_RUNTIME_DIR/feno", &runtime.to_string_lossy())
+                .replace("$XDG_RUNTIME_DIR", &runtime.to_string_lossy());
+        }
     }
     if expanded.contains("$HOME")
         && let Ok(home) = std::env::var("HOME")
@@ -658,6 +714,7 @@ impl FenoConfig {
         }
 
         let mut seen_agents = HashSet::new();
+        let mut seen_routines = HashSet::new();
         for agent in &self.agents {
             if agent.id.trim().is_empty() {
                 bail!("agent id cannot be empty");
@@ -811,6 +868,58 @@ impl FenoConfig {
                             agent.id,
                             ev_src.event
                         );
+                    }
+                }
+            }
+
+            for mut routine in agent.routines.iter().cloned() {
+                if routine.agent_id.trim().is_empty() {
+                    routine.agent_id = agent.id.clone();
+                } else if routine.agent_id != agent.id {
+                    bail!(
+                        "agent '{}' inline routine '{}' specifies mismatched agent_id '{}'",
+                        agent.id,
+                        routine.id,
+                        routine.agent_id
+                    );
+                }
+                routine.validate().with_context(|| {
+                    format!(
+                        "agent '{}' has invalid inline routine '{}'",
+                        agent.id, routine.id
+                    )
+                })?;
+                if !seen_routines.insert(routine.id.clone()) {
+                    bail!("duplicate routine id '{}' in configuration", routine.id);
+                }
+                for trig in &routine.triggers {
+                    if let crate::routines::TriggerSpec::McpEvent { plugin, .. } = trig
+                        && !self.mcp_plugins.contains_key(plugin)
+                    {
+                        bail!(
+                            "routine '{}' mcp_event trigger references unknown mcp plugin '{plugin}'",
+                            routine.id
+                        );
+                    }
+                }
+                if let Some(ref ov) = routine.policy_override
+                    && let Some(ref chans) = ov.notify_channels
+                {
+                    for ch in chans {
+                        if let Some((pid, _)) = ch.split_once(':') {
+                            let Some(pcfg) = self.mcp_plugins.get(pid) else {
+                                bail!(
+                                    "routine '{}' notify_channels references unknown mcp plugin '{pid}'",
+                                    routine.id
+                                );
+                            };
+                            if pcfg.chat_platform.is_none() {
+                                bail!(
+                                    "routine '{}' notify_channels references non-chat mcp plugin '{pid}'",
+                                    routine.id
+                                );
+                            }
+                        }
                     }
                 }
             }

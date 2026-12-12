@@ -10,17 +10,22 @@ FROM ${RUST_IMAGE} AS builder
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
+        musl-tools \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY xtask ./xtask
 
-RUN cargo build --release -p feno-croft --bin feno-croft \
-    && strip /src/target/release/feno-croft
+RUN target="$(rustc -vV | sed -n 's/^host: \(.*\)-gnu$/\1-musl/p')" \
+    && rustup target add "$target" \
+    && CARGO_PROFILE_RELEASE_STRIP=true cargo build --locked --release -p feno-croft --target "$target" \
+    && cp "target/$target/release/feno-croft" /feno-croft
 
-FROM ${RUNTIME_IMAGE}
+FROM ${RUNTIME_IMAGE} AS runtime
+LABEL org.opencontainers.image.source="https://github.com/fenocroft/feno-agent"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -37,9 +42,6 @@ RUN groupadd --gid 1000 feno \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash feno \
     && install -d -m 0755 -o 1000 -g 1000 /workspace /cache /run/feno /tmp/artifacts
 
-COPY --from=builder --chown=0:0 /src/target/release/feno-croft /usr/local/bin/feno-croft
-RUN chmod 0755 /usr/local/bin/feno-croft
-
 ENV HOME=/home/feno \
     USER=feno \
     CARGO_HOME=/cache/cargo \
@@ -52,3 +54,10 @@ USER 1000:1000
 
 ENTRYPOINT ["/usr/local/bin/feno-croft"]
 CMD ["--listen", "unix:///run/feno/rpc.sock"]
+
+FROM runtime AS packaged
+ARG TARGETARCH
+COPY --chmod=0755 feno-croft-linux-${TARGETARCH} /usr/local/bin/feno-croft
+
+FROM runtime AS source
+COPY --from=builder --chmod=0755 /feno-croft /usr/local/bin/feno-croft

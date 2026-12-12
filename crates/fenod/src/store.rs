@@ -2,26 +2,34 @@ use crate::{DocSearchHit, RepoSnapshotInfo};
 use anyhow::{Context, Result, bail};
 use feno_protocol::{
     ApprovalDecisionResponse, ApprovalDecisionValue, ApprovalItem, CanonicalTurn,
-    ChatOriginMetadata, ContentBlock, EventOccurrence, CroftKind, ListRunsQuery, ListRunsResponse,
-    McpEventDeliveryMode, Role, RunMode, RunStepDto, RunSummary, TokenUsage,
-    UntrustedMcpEventEnvelope, run_short_code,
+    ChatOriginMetadata, ContentBlock, CroftKind, EventOccurrence, ExecutionPolicy, FilterSpec,
+    ListRoutinesQuery, ListRoutinesResponse, ListRunsQuery, ListRunsResponse, McpEventDeliveryMode,
+    Role, RoutineDetailResponse, RoutineMutationResponse, RoutineOrigin, RoutinePolicyOverride,
+    RoutineRunHistoryItem, RoutineSpec, RoutineStatus, RoutineSummaryDto, RunMode, RunStepDto,
+    RunSummary, TokenUsage, TriggerSpec, UntrustedMcpEventEnvelope, compute_initial_next_fire_ms,
+    run_short_code,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous},
 };
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     str::FromStr,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+use thiserror::Error;
+use tracing::warn;
 use ulid::{Generator as UlidGenerator, Ulid};
 
 const V1_SCHEMA_SQL: &str = include_str!("../../../migrations/0001_v1_schema.sql");
 const V2_CHAT_SCHEMA_SQL: &str = include_str!("../../../migrations/0002_chat_channels.sql");
 const V3_MCP_EVENTS_SCHEMA_SQL: &str = include_str!("../../../migrations/0003_mcp_events.sql");
+const V4_ROUTINES_SCHEMA_SQL: &str = include_str!("../../../migrations/0004_routines.sql");
 
 fn next_monotonic_ulid() -> String {
     static GEN: OnceLock<Mutex<UlidGenerator>> = OnceLock::new();
@@ -197,6 +205,188 @@ pub struct ExpiredWatchOutcome {
     pub woke_run: bool,
 }
 
+pub const MAX_ROUTINE_BATCH_EVENTS: usize = 50;
+
+#[derive(Debug, Error)]
+pub enum RoutineStoreError {
+    #[error("routine '{0}' not found")]
+    NotFound(String),
+    #[error("unknown agent '{0}'")]
+    UnknownAgent(String),
+    #[error("routine '{id}' already exists")]
+    AlreadyExists { id: String },
+    #[error("routine '{0}' is pending human approval")]
+    PendingApproval(String),
+    #[error(
+        "static routine '{id}' (origin = '{origin}'{hint}) is immutable at runtime; edit or delete the source file instead"
+    )]
+    StaticRoutineImmutable {
+        id: String,
+        origin: String,
+        source_path: Option<String>,
+        hint: String,
+    },
+    #[error("{0}")]
+    Validation(String),
+    #[error("{0:#}")]
+    Internal(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutineRecord {
+    pub id: String,
+    pub agent_id: String,
+    pub name: String,
+    pub origin: RoutineOrigin,
+    pub source_path: Option<String>,
+    pub source_hash: Option<String>,
+    pub status: RoutineStatus,
+    pub mode: RunMode,
+    pub triggers: Vec<TriggerSpec>,
+    pub filter: FilterSpec,
+    pub execution: ExecutionPolicy,
+    pub policy_override: Option<RoutinePolicyOverride>,
+    pub prompt_template: String,
+    pub next_fire_at: Option<i64>,
+    pub trigger_deadlines: Vec<Option<i64>>,
+    pub last_fired_at: Option<i64>,
+    pub last_success_at: Option<i64>,
+    pub run_count: i64,
+    pub cursor: Option<Value>,
+    pub consecutive_failures: u32,
+    pub max_consecutive_failures: u32,
+    pub last_error: Option<String>,
+    pub created_by: String,
+    pub updated_at: i64,
+}
+
+impl RoutineRecord {
+    pub fn to_spec(&self) -> RoutineSpec {
+        RoutineSpec {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            agent_id: self.agent_id.clone(),
+            enabled: self.status == RoutineStatus::Active,
+            mode: self.mode,
+            triggers: self.triggers.clone(),
+            filter: self.filter.clone(),
+            execution: self.execution.clone(),
+            policy_override: self.policy_override.clone(),
+            prompt_template: self.prompt_template.clone(),
+            max_consecutive_failures: self.max_consecutive_failures,
+        }
+    }
+
+    pub fn to_summary_dto(&self, pending_batch_count: usize) -> RoutineSummaryDto {
+        RoutineSummaryDto {
+            id: self.id.clone(),
+            agent_id: self.agent_id.clone(),
+            name: self.name.clone(),
+            origin: self.origin.as_str().to_string(),
+            source_path: self.source_path.clone(),
+            status: self.status.as_str().to_string(),
+            mode: self.mode.as_str().to_string(),
+            next_fire_at: self.next_fire_at,
+            last_fired_at: self.last_fired_at,
+            last_success_at: self.last_success_at,
+            run_count: self.run_count,
+            consecutive_failures: self.consecutive_failures,
+            max_consecutive_failures: self.max_consecutive_failures,
+            last_error: self.last_error.clone(),
+            pending_batch_count,
+            created_by: self.created_by.clone(),
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StaticRoutineSyncItem {
+    pub spec: RoutineSpec,
+    pub source_path: Option<String>,
+    pub source_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StagedRoutineEvent {
+    pub event_id: String,
+    pub source_label: String,
+    pub timestamp: String,
+    pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_run_mode: Option<RunMode>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutineBatchRecord {
+    pub routine_id: String,
+    pub partition_key: String,
+    pub events: Vec<StagedRoutineEvent>,
+    pub event_count: i64,
+    pub first_event_at: i64,
+    pub fire_after_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutineRunRecord {
+    pub run_id: String,
+    pub routine_id: Option<String>,
+    pub partition_key: String,
+    pub trigger_summary: String,
+    pub narrowed_tools: Option<Vec<String>>,
+    pub max_steps: Option<usize>,
+    pub notify_channels: Option<Vec<String>>,
+    pub proposed_cursor: Option<Value>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivePartitionRun {
+    pub run_id: String,
+    pub state: String,
+    pub mode: RunMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateRoutineRunSpec<'a> {
+    pub routine_id: &'a str,
+    pub agent_id: &'a str,
+    pub trigger_event_id: Option<&'a str>,
+    pub mode: RunMode,
+    pub goal_summary: &'a str,
+    pub repo_id: Option<&'a str>,
+    pub worktree_ref: Option<&'a str>,
+    pub initial_user_prompt: &'a str,
+    pub partition_key: &'a str,
+    pub trigger_summary: &'a str,
+    pub narrowed_tools: Option<&'a [String]>,
+    pub max_steps: Option<usize>,
+    pub notify_channels: Option<&'a [String]>,
+    pub fired_at_ms: i64,
+    pub consume_batch: bool,
+}
+
+/// Parses and validates a `routines.propose` JSON argument object, pinning `agent_id` to
+/// `run_agent_id` so an agent can never propose a routine onto a different agent.
+pub fn parse_and_validate_proposed_routine(
+    run_agent_id: &str,
+    tool_args: &Value,
+) -> Result<RoutineSpec> {
+    let mut spec: RoutineSpec = serde_json::from_value(tool_args.clone())
+        .context("invalid arguments for routines.propose")?;
+    if spec.agent_id.trim().is_empty() {
+        spec.agent_id = run_agent_id.to_string();
+    } else if spec.agent_id.trim() != run_agent_id {
+        bail!(
+            "routines.propose cannot target agent '{}' from run belonging to agent '{run_agent_id}'",
+            spec.agent_id
+        );
+    }
+    spec.enabled = true;
+    spec.validate()?;
+    Ok(spec)
+}
+
 /// Computes a tool-pairing-safe compaction split index `split_idx` over `steps` (`steps[..split_idx]`
 /// will be summarized and compacted; `steps[split_idx..]` will remain uncompacted in recent context).
 ///
@@ -352,6 +542,11 @@ impl StateStore {
             .execute(&writer)
             .await
             .context("failed to apply v3 MCP event subscriptions SQLite schema")?;
+
+        sqlx::raw_sql(V4_ROUTINES_SCHEMA_SQL)
+            .execute(&writer)
+            .await
+            .context("failed to apply v4 routines SQLite schema")?;
 
         // Automatically upgrade pre-existing state.db files created before `diff_preview` existed.
         let _ = sqlx::query("ALTER TABLE approvals ADD COLUMN diff_preview TEXT")
@@ -979,6 +1174,21 @@ impl StateStore {
     }
 
     pub async fn transition_run_state(&self, run_id: &str, new_state: &str) -> Result<()> {
+        self.transition_run_state_with_error(run_id, new_state, None)
+            .await
+    }
+
+    pub async fn fail_run_with_error(&self, run_id: &str, error_msg: &str) -> Result<()> {
+        self.transition_run_state_with_error(run_id, "FAILED", Some(error_msg))
+            .await
+    }
+
+    pub async fn transition_run_state_with_error(
+        &self,
+        run_id: &str,
+        new_state: &str,
+        error_msg: Option<&str>,
+    ) -> Result<()> {
         let now = Self::now_ms();
         let mut tx = self.writer.begin().await?;
 
@@ -1019,6 +1229,11 @@ impl StateStore {
                 )
                 .await?;
             } else if prev_state != new_state {
+                let circuit_breaker_notice = Self::apply_routine_terminal_hook_in_tx(
+                    &mut tx, run_id, new_state, error_msg, now,
+                )
+                .await?;
+
                 let outbox_kind = match new_state {
                     "COMPLETED" => Some("RUN_COMPLETED"),
                     "FAILED" => Some("RUN_FAILED"),
@@ -1037,7 +1252,7 @@ impl StateStore {
                     .fetch_optional(&mut *tx)
                     .await?;
 
-                    let summary_markdown = latest_model_json
+                    let mut summary_markdown = latest_model_json
                         .as_deref()
                         .and_then(|raw| serde_json::from_str::<CanonicalTurn>(raw).ok())
                         .map(|turn| {
@@ -1053,7 +1268,16 @@ impl StateStore {
                                 .join("\n")
                         })
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format!("Run {new_state}: {goal_summary}"));
+                        .unwrap_or_else(|| match error_msg {
+                            Some(e) if !e.trim().is_empty() => {
+                                format!("Run {new_state}: {goal_summary} ({e})")
+                            }
+                            _ => format!("Run {new_state}: {goal_summary}"),
+                        });
+
+                    if let Some(cb_alert) = circuit_breaker_notice {
+                        summary_markdown = format!("{cb_alert}\n\n{summary_markdown}");
+                    }
 
                     let payload_json = serde_json::to_string(&json!({
                         "run_id": run_id,
@@ -1365,6 +1589,17 @@ impl StateStore {
         author: &str,
         message: &str,
     ) -> Result<(String, String)> {
+        self.queue_steering_with_batch(run_id, author, message, None)
+            .await
+    }
+
+    pub(crate) async fn queue_steering_with_batch(
+        &self,
+        run_id: &str,
+        author: &str,
+        message: &str,
+        batch: Option<(&str, &str)>,
+    ) -> Result<(String, String)> {
         let now = Self::now_ms();
         let steering_id = next_monotonic_ulid();
         let mut tx = self.writer.begin().await?;
@@ -1377,6 +1612,15 @@ impl StateStore {
         let Some(current_state) = current_state else {
             bail!("run '{run_id}' not found");
         };
+        if let Some((routine_id, partition)) = batch {
+            if !matches!(
+                current_state.as_str(),
+                "QUEUED" | "RUNNING" | "WAITING_APPROVAL" | "SLEEPING"
+            ) {
+                bail!("run '{run_id}' finished before routine steering");
+            }
+            Self::consume_routine_batch(&mut tx, routine_id, partition).await?;
+        }
 
         sqlx::query(
             "INSERT INTO run_steering (id, run_id, author, message, created_at)
@@ -1694,9 +1938,9 @@ impl StateStore {
                 .bind(run_id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        if agent_id.is_none() {
+        let Some(resolved_agent_str) = agent_id.as_deref() else {
             bail!("run '{run_id}' not found");
-        }
+        };
 
         if let Some(existing) = sqlx::query(
             "SELECT id, decision, decision_note, decided_by, decided_at, expires_at, diff_preview
@@ -1754,7 +1998,55 @@ impl StateStore {
             return Ok(item);
         }
 
+        // WP-10 Hard Invariant #3: When parking `routines.propose` for human approval, stage the
+        // validated routine into `routines` with `origin = 'agent'` and `status = 'PENDING_APPROVAL'`
+        // (`next_fire_at = NULL`) inside the exact same transaction so it cannot self-activate.
         let approval_id = next_monotonic_ulid();
+        if tool_name == "routines.propose" {
+            let spec = parse_and_validate_proposed_routine(resolved_agent_str, tool_args)?;
+            let existing_routine: Option<String> =
+                sqlx::query_scalar("SELECT origin FROM routines WHERE id = ?1")
+                    .bind(&spec.id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if existing_routine.is_some() {
+                bail!("routine '{}' already exists", spec.id);
+            }
+            let triggers_json = serde_json::to_string(&spec.triggers)?;
+            let filter_json = serde_json::to_string(&spec.filter)?;
+            let execution_json = serde_json::to_string(&spec.execution)?;
+            let policy_override_json = spec
+                .policy_override
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?;
+            let created_by = format!("agent:{resolved_agent_str}");
+
+            sqlx::query(
+                "INSERT INTO routines
+                    (id, agent_id, name, origin, source_path, source_hash, status, mode,
+                     triggers_json, filter_json, execution_json, policy_override_json,
+                     prompt_template, next_fire_at, max_consecutive_failures, created_by, updated_at,
+                     proposal_approval_id)
+                 VALUES (?1, ?2, ?3, 'agent', NULL, NULL, 'PENDING_APPROVAL', ?4,
+                         ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12, ?13)",
+            )
+            .bind(&spec.id)
+            .bind(&spec.agent_id)
+            .bind(&spec.name)
+            .bind(spec.mode.as_str())
+            .bind(&triggers_json)
+            .bind(&filter_json)
+            .bind(&execution_json)
+            .bind(policy_override_json.as_deref())
+            .bind(&spec.prompt_template)
+            .bind(i64::from(spec.max_consecutive_failures))
+            .bind(&created_by)
+            .bind(now)
+            .bind(&approval_id)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         sqlx::query(
             "INSERT INTO approvals
@@ -1892,16 +2184,19 @@ impl StateStore {
         let now = Self::now_ms();
         let mut tx = self.writer.begin().await?;
 
-        let row = sqlx::query("SELECT run_id, decision FROM approvals WHERE id = ?1")
-            .bind(approval_id)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let row = sqlx::query(
+            "SELECT run_id, decision, tool_name, tool_args_json FROM approvals WHERE id = ?1",
+        )
+        .bind(approval_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
         let Some(row) = row else {
             bail!("approval '{approval_id}' not found");
         };
         let run_id: String = row.get("run_id");
         let current_decision: String = row.get("decision");
+        let tool_name: String = row.get("tool_name");
         if current_decision != "PENDING" {
             bail!("approval '{approval_id}' is already decided ({current_decision})");
         }
@@ -1918,6 +2213,27 @@ impl StateStore {
         .bind(approval_id)
         .execute(&mut *tx)
         .await?;
+
+        if tool_name == "routines.propose"
+            && decision == ApprovalDecisionValue::Approved
+            && let Some(row) = sqlx::query(
+                "SELECT id, triggers_json FROM routines
+                 WHERE proposal_approval_id = ?1 AND status = 'PENDING_APPROVAL'",
+            )
+            .bind(approval_id)
+            .fetch_optional(&mut *tx)
+            .await?
+        {
+            let id: String = row.get("id");
+            let triggers: Vec<TriggerSpec> =
+                serde_json::from_str(row.get::<&str, _>("triggers_json"))?;
+            Self::reset_routine_schedule(&mut tx, &id, &triggers, now).await?;
+            sqlx::query("UPDATE routines SET status = 'ACTIVE', updated_at = ?1 WHERE id = ?2")
+                .bind(now)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
 
         sqlx::query(
             "UPDATE runs
@@ -1950,7 +2266,7 @@ impl StateStore {
         let mut tx = self.writer.begin().await?;
 
         let stale_rows = sqlx::query(
-            "SELECT id, run_id
+            "SELECT id, run_id, tool_name, tool_args_json
              FROM approvals
              WHERE decision = 'PENDING' AND expires_at <= ?1",
         )
@@ -1962,6 +2278,8 @@ impl StateStore {
         for row in stale_rows {
             let approval_id: String = row.get("id");
             let run_id: String = row.get("run_id");
+            let tool_name: String = row.get("tool_name");
+            let tool_args_json: String = row.get("tool_args_json");
 
             sqlx::query(
                 "UPDATE approvals
@@ -1974,6 +2292,20 @@ impl StateStore {
             .bind(&approval_id)
             .execute(&mut *tx)
             .await?;
+
+            if tool_name == "routines.propose"
+                && let Ok(args_val) = serde_json::from_str::<Value>(&tool_args_json)
+                && let Some(routine_id) = args_val.get("id").and_then(Value::as_str).map(str::trim)
+                && !routine_id.is_empty()
+            {
+                sqlx::query(
+                    "DELETE FROM routines
+                     WHERE id = ?1 AND origin = 'agent' AND status = 'PENDING_APPROVAL'",
+                )
+                .bind(routine_id)
+                .execute(&mut *tx)
+                .await?;
+            }
 
             sqlx::query(
                 "UPDATE runs
@@ -3358,7 +3690,15 @@ impl StateStore {
         // Branch A: Static Agent Trigger (`wake_run_id IS NULL`)
         let dedupe_key = format!("mcp:{}:{}:{}", sub.plugin_id, sub.id, occurrence.event_id);
         let candidate_event_id = next_monotonic_ulid();
-        let (triage_status, inferred_mode, triage_reason) = if sub.bypass_triage {
+        let has_matching_routine = Self::has_active_mcp_event_routine_in_tx(
+            tx,
+            &sub.agent_id,
+            &sub.plugin_id,
+            &occurrence.name,
+        )
+        .await?;
+        let effective_bypass = sub.bypass_triage && !has_matching_routine;
+        let (triage_status, inferred_mode, triage_reason) = if effective_bypass {
             (
                 "ACCEPTED",
                 Some(sub.max_run_mode.as_str()),
@@ -3410,7 +3750,7 @@ impl StateStore {
             });
         }
 
-        let bypassed_run_id = if sub.bypass_triage {
+        let bypassed_run_id = if effective_bypass {
             let run_id = next_monotonic_ulid();
             let goal_summary = format!(
                 "MCP event {}:{} ({})",
@@ -3812,6 +4152,1541 @@ impl StateStore {
             duration_ms: Some(0),
             created_at: now,
         }))
+    }
+
+    // ========================================================================
+    // 10. Routine Playbooks, Partitioned Batches & Routine Runs (`WP-10`)
+    // ========================================================================
+
+    async fn has_active_mcp_event_routine_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        agent_id: &str,
+        plugin_id: &str,
+        event_name: &str,
+    ) -> Result<bool> {
+        let rows = sqlx::query(
+            "SELECT triggers_json
+             FROM routines
+             WHERE agent_id = ?1 AND status = 'ACTIVE'",
+        )
+        .bind(agent_id)
+        .fetch_all(&mut **tx)
+        .await?;
+
+        for row in rows {
+            let raw: String = row.get("triggers_json");
+            if let Ok(triggers) = serde_json::from_str::<Vec<TriggerSpec>>(&raw)
+                && triggers.iter().any(|t| {
+                    matches!(
+                        t,
+                        TriggerSpec::McpEvent { plugin, event }
+                            if plugin.trim() == plugin_id && event.trim() == event_name
+                    )
+                })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn reset_routine_schedule(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        routine_id: &str,
+        triggers: &[TriggerSpec],
+        now_ms: i64,
+    ) -> Result<()> {
+        let deadlines = triggers
+            .iter()
+            .map(|trigger| compute_initial_next_fire_ms(std::slice::from_ref(trigger), now_ms))
+            .collect::<Result<Vec<_>>>()?;
+        Self::save_routine_deadlines(tx, routine_id, &deadlines).await
+    }
+
+    async fn save_routine_deadlines(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        routine_id: &str,
+        deadlines: &[Option<i64>],
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE routines SET next_fire_at = ?1, trigger_deadlines_json = ?2 WHERE id = ?3",
+        )
+        .bind(deadlines.iter().flatten().min().copied())
+        .bind(serde_json::to_string(deadlines)?)
+        .bind(routine_id)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn apply_routine_terminal_hook_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        run_id: &str,
+        new_state: &str,
+        error_msg: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<String>> {
+        if !matches!(new_state, "COMPLETED" | "FAILED" | "CANCELLED") {
+            return Ok(None);
+        }
+
+        let rr_row = sqlx::query(
+            "SELECT routine_id, partition_key, proposed_cursor_json
+             FROM routine_runs
+             WHERE run_id = ?1",
+        )
+        .bind(run_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        let Some(rr_row) = rr_row else {
+            return Ok(None);
+        };
+
+        let Some(routine_id): Option<String> = rr_row.get("routine_id") else {
+            return Ok(None);
+        };
+        let partition_key: String = rr_row.get("partition_key");
+        let proposed_cursor_json: Option<String> = rr_row.get("proposed_cursor_json");
+
+        // Unblock any `ConcurrencyMode::Queue` batch waiting on this partition immediately.
+        sqlx::query(
+            "UPDATE routine_batches
+             SET fire_after_at = MIN(fire_after_at, ?1)
+             WHERE routine_id = ?2 AND partition_key = ?3",
+        )
+        .bind(now_ms)
+        .bind(&routine_id)
+        .bind(&partition_key)
+        .execute(&mut **tx)
+        .await?;
+
+        let routine_row = sqlx::query(
+            "SELECT name, status, triggers_json, trigger_deadlines_json, consecutive_failures, max_consecutive_failures
+             FROM routines
+             WHERE id = ?1",
+        )
+        .bind(&routine_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        let Some(routine_row) = routine_row else {
+            return Ok(None);
+        };
+
+        let routine_name: String = routine_row.get("name");
+        let current_status: String = routine_row.get("status");
+        let triggers_raw: String = routine_row.get("triggers_json");
+        let consecutive_failures: i64 = routine_row.get("consecutive_failures");
+        let max_consecutive_failures: i64 = routine_row.get("max_consecutive_failures");
+        if current_status == "ACTIVE"
+            && let Some(raw) = routine_row.get::<Option<String>, _>("trigger_deadlines_json")
+        {
+            let triggers: Vec<TriggerSpec> = serde_json::from_str(&triggers_raw)?;
+            let mut deadlines: Vec<Option<i64>> = serde_json::from_str(&raw)?;
+            let mut changed = false;
+            for (trigger, deadline) in triggers.iter().zip(&mut deadlines) {
+                if let TriggerSpec::Interval {
+                    every_ms,
+                    jitter_ms,
+                } = trigger
+                    && deadline.is_none()
+                {
+                    let delay = every_ms.saturating_add(rand::random_range(0..=*jitter_ms));
+                    *deadline = Some(now_ms.saturating_add(delay.min(i64::MAX as u64) as i64));
+                    changed = true;
+                }
+            }
+            if changed {
+                Self::save_routine_deadlines(tx, &routine_id, &deadlines).await?;
+            }
+        }
+
+        match new_state {
+            "COMPLETED" => {
+                sqlx::query(
+                    "UPDATE routines
+                     SET cursor_json = COALESCE(?1, cursor_json),
+                         last_success_at = ?2,
+                         consecutive_failures = 0,
+                         last_error = NULL,
+                         run_count = run_count + 1,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                )
+                .bind(proposed_cursor_json.as_deref())
+                .bind(now_ms)
+                .bind(&routine_id)
+                .execute(&mut **tx)
+                .await?;
+
+                Ok(None)
+            }
+            "FAILED" => {
+                // Hard Invariant #6: NEVER promote `proposed_cursor_json` on FAILED!
+                let new_failures = consecutive_failures.saturating_add(1);
+                let err_detail = error_msg
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("run finished in FAILED state");
+
+                if new_failures >= max_consecutive_failures.max(1) && current_status != "ERROR" {
+                    sqlx::query(
+                        "UPDATE routines
+                         SET status = 'ERROR',
+                             consecutive_failures = ?1,
+                             last_error = ?2,
+                             next_fire_at = NULL,
+                             updated_at = ?3
+                         WHERE id = ?4",
+                    )
+                    .bind(new_failures)
+                    .bind(err_detail)
+                    .bind(now_ms)
+                    .bind(&routine_id)
+                    .execute(&mut **tx)
+                    .await?;
+
+                    sqlx::query("DELETE FROM routine_batches WHERE routine_id = ?1")
+                        .bind(&routine_id)
+                        .execute(&mut **tx)
+                        .await?;
+
+                    return Ok(Some(format!(
+                        "[ROUTINE CIRCUIT BREAKER TRIPPED] Routine '{routine_id}' ({routine_name}) transitioned to ERROR after {new_failures} consecutive failures. Last error: {err_detail}"
+                    )));
+                }
+
+                sqlx::query(
+                    "UPDATE routines
+                     SET consecutive_failures = ?1,
+                         last_error = ?2,
+                         updated_at = ?3
+                     WHERE id = ?4",
+                )
+                .bind(new_failures)
+                .bind(err_detail)
+                .bind(now_ms)
+                .bind(&routine_id)
+                .execute(&mut **tx)
+                .await?;
+
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn decode_routine_record(r: &SqliteRow) -> Result<RoutineRecord> {
+        let origin_raw: String = r.get("origin");
+        let origin = RoutineOrigin::from_str(&origin_raw)?;
+        let status_raw: String = r.get("status");
+        let status = RoutineStatus::from_str(&status_raw)?;
+        let mode_raw: String = r.get("mode");
+        let mode = RunMode::from_str(&mode_raw)?;
+
+        let triggers_raw: String = r.get("triggers_json");
+        let triggers: Vec<TriggerSpec> = serde_json::from_str(&triggers_raw)
+            .context("failed decoding routines.triggers_json")?;
+        let filter_raw: String = r.get("filter_json");
+        let filter: FilterSpec =
+            serde_json::from_str(&filter_raw).context("failed decoding routines.filter_json")?;
+        let execution_raw: String = r.get("execution_json");
+        let execution: ExecutionPolicy = serde_json::from_str(&execution_raw)
+            .context("failed decoding routines.execution_json")?;
+        let policy_ov_raw: Option<String> = r.get("policy_override_json");
+        let policy_override: Option<RoutinePolicyOverride> = policy_ov_raw
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str)
+            .transpose()
+            .context("failed decoding routines.policy_override_json")?;
+        let cursor_raw: Option<String> = r.get("cursor_json");
+        let cursor: Option<Value> = cursor_raw
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str)
+            .transpose()
+            .context("failed decoding routines.cursor_json")?;
+
+        let consecutive_failures_i64: i64 = r.get("consecutive_failures");
+        let max_consecutive_failures_i64: i64 = r.get("max_consecutive_failures");
+
+        Ok(RoutineRecord {
+            id: r.get("id"),
+            agent_id: r.get("agent_id"),
+            name: r.get("name"),
+            origin,
+            source_path: r.get("source_path"),
+            source_hash: r.get("source_hash"),
+            status,
+            mode,
+            triggers,
+            filter,
+            execution,
+            policy_override,
+            prompt_template: r.get("prompt_template"),
+            next_fire_at: r.get("next_fire_at"),
+            trigger_deadlines: r
+                .try_get::<Option<&str>, _>("trigger_deadlines_json")
+                .ok()
+                .flatten()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default(),
+            last_fired_at: r.get("last_fired_at"),
+            last_success_at: r.get("last_success_at"),
+            run_count: r.get("run_count"),
+            cursor,
+            consecutive_failures: consecutive_failures_i64.max(0) as u32,
+            max_consecutive_failures: max_consecutive_failures_i64.max(1) as u32,
+            last_error: r.get("last_error"),
+            created_by: r.get("created_by"),
+            updated_at: r.get("updated_at"),
+        })
+    }
+
+    fn decode_routine_batch_record(r: &SqliteRow) -> Result<RoutineBatchRecord> {
+        let events_raw: String = r.get("events_json");
+        let events: Vec<StagedRoutineEvent> = serde_json::from_str(&events_raw)
+            .context("failed decoding routine_batches.events_json")?;
+        Ok(RoutineBatchRecord {
+            routine_id: r.get("routine_id"),
+            partition_key: r.get("partition_key"),
+            events,
+            event_count: r.get("event_count"),
+            first_event_at: r.get("first_event_at"),
+            fire_after_at: r.get("fire_after_at"),
+        })
+    }
+
+    fn decode_routine_run_record(r: &SqliteRow) -> Result<RoutineRunRecord> {
+        let narrowed_raw: Option<String> = r.get("narrowed_tools_json");
+        let narrowed_tools: Option<Vec<String>> = narrowed_raw
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str)
+            .transpose()?;
+        let notify_raw: Option<String> = r.get("notify_channels_json");
+        let notify_channels: Option<Vec<String>> = notify_raw
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str)
+            .transpose()?;
+        let proposed_raw: Option<String> = r.get("proposed_cursor_json");
+        let proposed_cursor: Option<Value> = proposed_raw
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(serde_json::from_str)
+            .transpose()?;
+
+        Ok(RoutineRunRecord {
+            run_id: r.get("run_id"),
+            routine_id: r.get("routine_id"),
+            partition_key: r.get("partition_key"),
+            trigger_summary: r.get("trigger_summary"),
+            narrowed_tools,
+            max_steps: r.get::<Option<i64>, _>("max_steps").map(|n| n as usize),
+            notify_channels,
+            proposed_cursor,
+            created_at: r.get("created_at"),
+        })
+    }
+
+    /// Synchronizes static routines for `origin` (`RoutineOrigin::File` or `RoutineOrigin::Toml`):
+    /// - Skips no-op updates when `source_hash` matches, leaving `next_fire_at`, `cursor_json`,
+    ///   `run_count`, `consecutive_failures`, `last_fired_at`, and `last_success_at` untouched.
+    /// - Recomputes `next_fire_at` only when `triggers_json` or `enabled` changes.
+    /// - Deletes stale rows of the same `origin` whose source was removed without touching other origins.
+    pub async fn sync_static_routines_for_origin(
+        &self,
+        origin: RoutineOrigin,
+        items: &[StaticRoutineSyncItem],
+        unreadable_paths: &HashSet<String>,
+        now_ms: i64,
+    ) -> Result<usize> {
+        if !origin.is_immutable_static() {
+            bail!("sync_static_routines_for_origin only accepts 'file' or 'toml', got '{origin}'");
+        }
+        let origin_str = origin.as_str();
+        let mut tx = self.writer.begin().await?;
+        let mut seen_ids = HashSet::with_capacity(items.len());
+        let mut synced = 0_usize;
+
+        for item in items {
+            item.spec.validate()?;
+
+            let agent_exists: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM agents WHERE id = ?1")
+                    .bind(&item.spec.agent_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if agent_exists.is_none() {
+                warn!(
+                    routine_id = %item.spec.id,
+                    agent_id = %item.spec.agent_id,
+                    origin = %origin_str,
+                    "Skipping static routine referencing unconfigured agent_id"
+                );
+                continue;
+            }
+
+            let existing_row = sqlx::query(
+                "SELECT origin, source_path, source_hash, source_enabled, status, triggers_json, next_fire_at
+                 FROM routines
+                 WHERE id = ?1",
+            )
+            .bind(&item.spec.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            if let Some(ex) = existing_row {
+                let ex_origin: String = ex.get("origin");
+                if ex_origin != origin_str {
+                    warn!(
+                        routine_id = %item.spec.id,
+                        existing_origin = %ex_origin,
+                        new_origin = %origin_str,
+                        "Skipping static routine due to routine id collision with different origin"
+                    );
+                    continue;
+                }
+
+                seen_ids.insert(item.spec.id.clone());
+                let ex_path: Option<String> = ex.get("source_path");
+                let ex_hash: Option<String> = ex.get("source_hash");
+
+                // WP-10 Section 5.1: If `source_hash` matches, leave `next_fire_at`, `cursor_json`,
+                // `run_count`, and all runtime counters completely untouched!
+                if ex_hash.as_deref() == Some(item.source_hash.as_str()) {
+                    if ex_path != item.source_path {
+                        sqlx::query("UPDATE routines SET source_path = ?1 WHERE id = ?2")
+                            .bind(item.source_path.as_deref())
+                            .bind(&item.spec.id)
+                            .execute(&mut *tx)
+                            .await?;
+                    }
+                    synced += 1;
+                    continue;
+                }
+
+                let old_status = RoutineStatus::from_str(ex.get("status"))?;
+                let ex_triggers_json: String = ex.get("triggers_json");
+                let ex_next_fire_at: Option<i64> = ex.get("next_fire_at");
+
+                let new_triggers_json = serde_json::to_string(&item.spec.triggers)?;
+                let new_filter_json = serde_json::to_string(&item.spec.filter)?;
+                let new_execution_json = serde_json::to_string(&item.spec.execution)?;
+                let new_policy_ov_json = item
+                    .spec
+                    .policy_override
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+
+                let triggers_changed = new_triggers_json != ex_triggers_json;
+                let enabled_changed = ex.get::<bool, _>("source_enabled") != item.spec.enabled;
+                let new_status = if enabled_changed {
+                    if item.spec.enabled {
+                        RoutineStatus::Active
+                    } else {
+                        RoutineStatus::Paused
+                    }
+                } else if old_status == RoutineStatus::Completed && triggers_changed {
+                    RoutineStatus::Active
+                } else {
+                    old_status
+                };
+
+                sqlx::query(
+                    "UPDATE routines
+                     SET agent_id = ?1,
+                         name = ?2,
+                         source_path = ?3,
+                         source_hash = ?4,
+                         status = ?5,
+                         mode = ?6,
+                         triggers_json = ?7,
+                         filter_json = ?8,
+                         execution_json = ?9,
+                         policy_override_json = ?10,
+                         prompt_template = ?11,
+                         next_fire_at = ?12,
+                         max_consecutive_failures = ?13,
+                         consecutive_failures = CASE WHEN ?14 = 1 THEN 0 ELSE consecutive_failures END,
+                         last_error = CASE WHEN ?14 = 1 THEN NULL ELSE last_error END,
+                         updated_at = ?15,
+                         source_enabled = ?17
+                     WHERE id = ?16",
+                )
+                .bind(&item.spec.agent_id)
+                .bind(&item.spec.name)
+                .bind(item.source_path.as_deref())
+                .bind(&item.source_hash)
+                .bind(new_status.as_str())
+                .bind(item.spec.mode.as_str())
+                .bind(&new_triggers_json)
+                .bind(&new_filter_json)
+                .bind(&new_execution_json)
+                .bind(new_policy_ov_json.as_deref())
+                .bind(&item.spec.prompt_template)
+                .bind(ex_next_fire_at.filter(|_| new_status == RoutineStatus::Active))
+                .bind(i64::from(item.spec.max_consecutive_failures))
+                .bind(i64::from(enabled_changed && item.spec.enabled))
+                .bind(now_ms)
+                .bind(&item.spec.id)
+                .bind(item.spec.enabled)
+                .execute(&mut *tx)
+                .await?;
+
+                if new_status == RoutineStatus::Active && (triggers_changed || enabled_changed) {
+                    Self::reset_routine_schedule(
+                        &mut tx,
+                        &item.spec.id,
+                        &item.spec.triggers,
+                        now_ms,
+                    )
+                    .await?;
+                }
+                if new_status != RoutineStatus::Active || triggers_changed {
+                    sqlx::query("DELETE FROM routine_batches WHERE routine_id = ?1")
+                        .bind(&item.spec.id)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                synced += 1;
+            } else {
+                seen_ids.insert(item.spec.id.clone());
+                let status = if item.spec.enabled {
+                    RoutineStatus::Active
+                } else {
+                    RoutineStatus::Paused
+                };
+                let next_fire_at = if item.spec.enabled {
+                    compute_initial_next_fire_ms(&item.spec.triggers, now_ms)?
+                } else {
+                    None
+                };
+                let triggers_json = serde_json::to_string(&item.spec.triggers)?;
+                let filter_json = serde_json::to_string(&item.spec.filter)?;
+                let execution_json = serde_json::to_string(&item.spec.execution)?;
+                let policy_ov_json = item
+                    .spec
+                    .policy_override
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
+
+                sqlx::query(
+                    "INSERT INTO routines
+                        (id, agent_id, name, origin, source_path, source_hash, status, mode,
+                         triggers_json, filter_json, execution_json, policy_override_json,
+                         prompt_template, next_fire_at, max_consecutive_failures, created_by, updated_at,
+                         source_enabled)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                             ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                )
+                .bind(&item.spec.id)
+                .bind(&item.spec.agent_id)
+                .bind(&item.spec.name)
+                .bind(origin_str)
+                .bind(item.source_path.as_deref())
+                .bind(&item.source_hash)
+                .bind(status.as_str())
+                .bind(item.spec.mode.as_str())
+                .bind(&triggers_json)
+                .bind(&filter_json)
+                .bind(&execution_json)
+                .bind(policy_ov_json.as_deref())
+                .bind(&item.spec.prompt_template)
+                .bind(next_fire_at)
+                .bind(i64::from(item.spec.max_consecutive_failures))
+                .bind(origin_str)
+                .bind(now_ms)
+                .bind(item.spec.enabled)
+                .execute(&mut *tx)
+                .await?;
+                if item.spec.enabled {
+                    Self::reset_routine_schedule(
+                        &mut tx,
+                        &item.spec.id,
+                        &item.spec.triggers,
+                        now_ms,
+                    )
+                    .await?;
+                }
+                synced += 1;
+            }
+        }
+
+        let persisted_origin_rows = sqlx::query("SELECT id, source_path FROM routines WHERE origin = ?1")
+            .bind(origin_str)
+            .fetch_all(&mut *tx)
+            .await?;
+        for row in persisted_origin_rows {
+            let rid: String = row.get("id");
+            let path: Option<&str> = row.get("source_path");
+            if !seen_ids.contains(&rid) && !path.is_some_and(|path| unreadable_paths.contains(path)) {
+                sqlx::query("DELETE FROM routines WHERE id = ?1 AND origin = ?2")
+                    .bind(&rid)
+                    .bind(origin_str)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(synced)
+    }
+
+    pub async fn create_dynamic_routine(
+        &self,
+        spec: &RoutineSpec,
+        origin: RoutineOrigin,
+        created_by: &str,
+        status_override: Option<RoutineStatus>,
+        now_ms: i64,
+    ) -> std::result::Result<RoutineSummaryDto, RoutineStoreError> {
+        spec.validate()
+            .map_err(|e| RoutineStoreError::Validation(format!("{e:#}")))?;
+
+        let mut tx = self
+            .writer
+            .begin()
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        let agent_exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM agents WHERE id = ?1")
+            .bind(&spec.agent_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        if agent_exists.is_none() {
+            return Err(RoutineStoreError::UnknownAgent(spec.agent_id.clone()));
+        }
+
+        let existing: Option<i64> = sqlx::query_scalar("SELECT 1 FROM routines WHERE id = ?1")
+            .bind(&spec.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        if existing.is_some() {
+            return Err(RoutineStoreError::AlreadyExists {
+                id: spec.id.clone(),
+            });
+        }
+
+        let status = status_override.unwrap_or(if spec.enabled {
+            RoutineStatus::Active
+        } else {
+            RoutineStatus::Paused
+        });
+        let next_fire_at = if status == RoutineStatus::Active {
+            compute_initial_next_fire_ms(&spec.triggers, now_ms)?
+        } else {
+            None
+        };
+
+        let triggers_json = serde_json::to_string(&spec.triggers)
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        let filter_json = serde_json::to_string(&spec.filter)
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        let execution_json = serde_json::to_string(&spec.execution)
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        let policy_ov_json = spec
+            .policy_override
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        let actor = if created_by.trim().is_empty() {
+            origin.as_str()
+        } else {
+            created_by.trim()
+        };
+
+        sqlx::query(
+            "INSERT INTO routines
+                (id, agent_id, name, origin, source_path, source_hash, status, mode,
+                 triggers_json, filter_json, execution_json, policy_override_json,
+                 prompt_template, next_fire_at, max_consecutive_failures, created_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5, ?6,
+                     ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        )
+        .bind(&spec.id)
+        .bind(&spec.agent_id)
+        .bind(&spec.name)
+        .bind(origin.as_str())
+        .bind(status.as_str())
+        .bind(spec.mode.as_str())
+        .bind(&triggers_json)
+        .bind(&filter_json)
+        .bind(&execution_json)
+        .bind(policy_ov_json.as_deref())
+        .bind(&spec.prompt_template)
+        .bind(next_fire_at)
+        .bind(i64::from(spec.max_consecutive_failures))
+        .bind(actor)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        if status == RoutineStatus::Active {
+            Self::reset_routine_schedule(&mut tx, &spec.id, &spec.triggers, now_ms).await?;
+        }
+
+        let row = sqlx::query(
+            "SELECT id, agent_id, name, origin, source_path, source_hash, status, mode,
+                    triggers_json, filter_json, execution_json, policy_override_json,
+                    prompt_template, next_fire_at, last_fired_at, last_success_at, run_count,
+                    cursor_json, consecutive_failures, max_consecutive_failures, last_error,
+                    created_by, updated_at
+             FROM routines
+             WHERE id = ?1",
+        )
+        .bind(&spec.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        let decoded = Self::decode_routine_record(&row)?;
+        tx.commit()
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        Ok(decoded.to_summary_dto(0))
+    }
+
+    pub async fn get_routine(&self, routine_id: &str) -> Result<Option<RoutineRecord>> {
+        let row = sqlx::query(
+            "SELECT id, agent_id, name, origin, source_path, source_hash, status, mode,
+                    triggers_json, filter_json, execution_json, policy_override_json,
+                    prompt_template, next_fire_at, last_fired_at, last_success_at, run_count,
+                    cursor_json, consecutive_failures, max_consecutive_failures, last_error,
+                    created_by, updated_at
+             FROM routines
+             WHERE id = ?1",
+        )
+        .bind(routine_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        row.as_ref().map(Self::decode_routine_record).transpose()
+    }
+
+    pub async fn list_active_routines_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<RoutineRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, agent_id, name, origin, source_path, source_hash, status, mode,
+                    triggers_json, filter_json, execution_json, policy_override_json,
+                    prompt_template, next_fire_at, last_fired_at, last_success_at, run_count,
+                    cursor_json, consecutive_failures, max_consecutive_failures, last_error,
+                    created_by, updated_at
+             FROM routines
+             WHERE agent_id = ?1 AND status = 'ACTIVE'
+             ORDER BY id ASC",
+        )
+        .bind(agent_id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        rows.iter().map(Self::decode_routine_record).collect()
+    }
+
+    pub async fn list_due_time_routines(&self, now_ms: i64) -> Result<Vec<RoutineRecord>> {
+        let rows = sqlx::query(
+            "SELECT id, agent_id, name, origin, source_path, source_hash, status, mode,
+                    triggers_json, filter_json, execution_json, policy_override_json,
+                    prompt_template, next_fire_at, last_fired_at, last_success_at, run_count,
+                    cursor_json, consecutive_failures, max_consecutive_failures, last_error,
+                    created_by, updated_at, trigger_deadlines_json
+             FROM routines
+             WHERE status = 'ACTIVE'
+               AND next_fire_at IS NOT NULL
+               AND next_fire_at <= ?1
+             ORDER BY next_fire_at ASC, id ASC",
+        )
+        .bind(now_ms)
+        .fetch_all(&self.reader)
+        .await?;
+
+        rows.iter().map(Self::decode_routine_record).collect()
+    }
+
+    pub async fn list_routines(&self, query: &ListRoutinesQuery) -> Result<ListRoutinesResponse> {
+        let agent_filter = query
+            .agent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let status_filter = query
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let origin_filter = query
+            .origin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let rows = sqlx::query(
+            "SELECT r.id, r.agent_id, r.name, r.origin, r.source_path, r.source_hash,
+                    r.status, r.mode, r.triggers_json, r.filter_json, r.execution_json,
+                    r.policy_override_json, r.prompt_template, r.next_fire_at, r.last_fired_at,
+                    r.last_success_at, r.run_count, r.cursor_json, r.consecutive_failures,
+                    r.max_consecutive_failures, r.last_error, r.created_by, r.updated_at,
+                    (SELECT COUNT(*) FROM routine_batches rb WHERE rb.routine_id = r.id) AS pending_batch_count
+             FROM routines r
+             WHERE (?1 IS NULL OR r.agent_id = ?1)
+               AND (?2 IS NULL OR r.status = ?2)
+               AND (?3 IS NULL OR r.origin = ?3)
+             ORDER BY r.id ASC",
+        )
+        .bind(agent_filter)
+        .bind(status_filter)
+        .bind(origin_filter)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let mut summaries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let rec = Self::decode_routine_record(&row)?;
+            let batch_cnt: i64 = row.get("pending_batch_count");
+            summaries.push(rec.to_summary_dto(batch_cnt.max(0) as usize));
+        }
+
+        Ok(ListRoutinesResponse {
+            routines: summaries,
+        })
+    }
+
+    pub async fn get_routine_detail(
+        &self,
+        routine_id: &str,
+    ) -> Result<Option<RoutineDetailResponse>> {
+        let row = sqlx::query(
+            "SELECT r.id, r.agent_id, r.name, r.origin, r.source_path, r.source_hash,
+                    r.status, r.mode, r.triggers_json, r.filter_json, r.execution_json,
+                    r.policy_override_json, r.prompt_template, r.next_fire_at, r.last_fired_at,
+                    r.last_success_at, r.run_count, r.cursor_json, r.consecutive_failures,
+                    r.max_consecutive_failures, r.last_error, r.created_by, r.updated_at,
+                    (SELECT COUNT(*) FROM routine_batches rb WHERE rb.routine_id = r.id) AS pending_batch_count
+             FROM routines r
+             WHERE r.id = ?1",
+        )
+        .bind(routine_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        let rec = Self::decode_routine_record(&row)?;
+        let pending_batch_count: i64 = row.get("pending_batch_count");
+        let summary = rec.to_summary_dto(pending_batch_count.max(0) as usize);
+
+        let history_rows = sqlx::query(
+            "SELECT rr.run_id, rr.routine_id, rr.partition_key, rr.trigger_summary,
+                    rr.proposed_cursor_json, rr.created_at, runs.state AS run_state
+             FROM routine_runs rr
+             LEFT JOIN runs ON runs.id = rr.run_id
+             WHERE rr.routine_id = ?1
+             ORDER BY rr.created_at DESC, rr.run_id DESC
+             LIMIT 25",
+        )
+        .bind(routine_id)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let mut recent_runs = Vec::with_capacity(history_rows.len());
+        for hrow in history_rows {
+            let prop_raw: Option<String> = hrow.get("proposed_cursor_json");
+            let proposed_cursor: Option<Value> = prop_raw
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .and_then(|s| serde_json::from_str(s).ok());
+            recent_runs.push(RoutineRunHistoryItem {
+                run_id: hrow.get("run_id"),
+                routine_id: hrow.get("routine_id"),
+                partition_key: hrow.get("partition_key"),
+                trigger_summary: hrow.get("trigger_summary"),
+                state: hrow.get("run_state"),
+                proposed_cursor,
+                created_at: hrow.get("created_at"),
+            });
+        }
+
+        Ok(Some(RoutineDetailResponse {
+            summary,
+            triggers: rec.triggers,
+            filter: rec.filter,
+            execution: rec.execution,
+            policy_override: rec.policy_override,
+            prompt_template: rec.prompt_template,
+            cursor: rec.cursor,
+            recent_runs,
+        }))
+    }
+
+    pub async fn pause_routine(
+        &self,
+        routine_id: &str,
+    ) -> std::result::Result<RoutineMutationResponse, RoutineStoreError> {
+        let now = Self::now_ms();
+        let mut tx = self
+            .writer
+            .begin()
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM routines WHERE id = ?1")
+                .bind(routine_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        Self::check_routine_approved(routine_id, status.as_deref())?;
+
+        sqlx::query(
+            "UPDATE routines
+             SET status = 'PAUSED', next_fire_at = NULL, updated_at = ?1
+             WHERE id = ?2",
+        )
+        .bind(now)
+        .bind(routine_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        sqlx::query("DELETE FROM routine_batches WHERE routine_id = ?1")
+            .bind(routine_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        Ok(RoutineMutationResponse {
+            routine_id: routine_id.to_string(),
+            status: "PAUSED".to_string(),
+            next_fire_at: None,
+        })
+    }
+
+    pub async fn resume_routine(
+        &self,
+        routine_id: &str,
+        now_ms: i64,
+    ) -> std::result::Result<RoutineMutationResponse, RoutineStoreError> {
+        let mut tx = self
+            .writer
+            .begin()
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        let row = sqlx::query("SELECT status, triggers_json FROM routines WHERE id = ?1")
+            .bind(routine_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        let Some(row) = row else {
+            return Err(RoutineStoreError::NotFound(routine_id.to_string()));
+        };
+        Self::check_routine_approved(routine_id, Some(row.get("status")))?;
+
+        let triggers_raw: String = row.get("triggers_json");
+        let triggers: Vec<TriggerSpec> = serde_json::from_str(&triggers_raw)
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        let deadlines = triggers
+            .iter()
+            .map(|trigger| {
+                compute_initial_next_fire_ms(std::slice::from_ref(trigger), now_ms)
+                    .map(|deadline| deadline.filter(|time| *time > now_ms))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let next_fire_at = deadlines.iter().flatten().min().copied();
+        let status = if next_fire_at.is_none()
+            && triggers.iter().all(|t| matches!(t, TriggerSpec::At { .. }))
+        {
+            RoutineStatus::Completed
+        } else {
+            RoutineStatus::Active
+        };
+
+        sqlx::query(
+            "UPDATE routines
+             SET status = ?1,
+                 consecutive_failures = 0,
+                 last_error = NULL,
+                 updated_at = ?2
+             WHERE id = ?3",
+        )
+        .bind(status.as_str())
+        .bind(now_ms)
+        .bind(routine_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        Self::save_routine_deadlines(&mut tx, routine_id, &deadlines).await?;
+
+        tx.commit()
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        Ok(RoutineMutationResponse {
+            routine_id: routine_id.to_string(),
+            status: status.as_str().to_string(),
+            next_fire_at,
+        })
+    }
+
+    fn check_routine_approved(
+        routine_id: &str,
+        status: Option<&str>,
+    ) -> std::result::Result<(), RoutineStoreError> {
+        match status {
+            None => Err(RoutineStoreError::NotFound(routine_id.to_string())),
+            Some("PENDING_APPROVAL") => {
+                Err(RoutineStoreError::PendingApproval(routine_id.to_string()))
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    pub async fn delete_dynamic_routine(
+        &self,
+        routine_id: &str,
+    ) -> std::result::Result<RoutineMutationResponse, RoutineStoreError> {
+        let mut tx = self
+            .writer
+            .begin()
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        let row = sqlx::query("SELECT origin, source_path FROM routines WHERE id = ?1")
+            .bind(routine_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+        let Some(row) = row else {
+            return Err(RoutineStoreError::NotFound(routine_id.to_string()));
+        };
+
+        let origin_raw: String = row.get("origin");
+        let source_path: Option<String> = row.get("source_path");
+        let origin = RoutineOrigin::from_str(&origin_raw)?;
+        if origin.is_immutable_static() {
+            let hint = match source_path.as_deref() {
+                Some(p) if !p.trim().is_empty() => format!(", source_path = '{p}'"),
+                _ => String::new(),
+            };
+            return Err(RoutineStoreError::StaticRoutineImmutable {
+                id: routine_id.to_string(),
+                origin: origin_raw,
+                source_path,
+                hint,
+            });
+        }
+
+        sqlx::query("DELETE FROM routines WHERE id = ?1")
+            .bind(routine_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| RoutineStoreError::Internal(e.into()))?;
+
+        Ok(RoutineMutationResponse {
+            routine_id: routine_id.to_string(),
+            status: "DELETED".to_string(),
+            next_fire_at: None,
+        })
+    }
+
+    pub async fn stage_routine_schedule(
+        &self,
+        routine: &RoutineRecord,
+        status: RoutineStatus,
+        deadlines: &[Option<i64>],
+        trigger: Option<(&str, StagedRoutineEvent)>,
+        now_ms: i64,
+    ) -> Result<()> {
+        let mut tx = self.writer.begin().await?;
+        let update = sqlx::query(
+            "UPDATE routines
+             SET status = ?1,
+                 updated_at = ?2
+             WHERE id = ?3 AND status = 'ACTIVE' AND next_fire_at = ?4 AND updated_at = ?5",
+        )
+        .bind(status.as_str())
+        .bind(now_ms)
+        .bind(&routine.id)
+        .bind(routine.next_fire_at)
+        .bind(routine.updated_at)
+        .execute(&mut *tx)
+        .await?;
+        if update.rows_affected() > 0 {
+            Self::save_routine_deadlines(&mut tx, &routine.id, deadlines).await?;
+            if let Some((partition, event)) = trigger {
+                Self::stage_routine_batch_event_in_tx(
+                    &mut tx,
+                    &routine.id,
+                    partition,
+                    event,
+                    0,
+                    0,
+                    now_ms,
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_routine_next_fire_at(
+        &self,
+        routine_id: &str,
+        next_fire_at: Option<i64>,
+    ) -> Result<()> {
+        let now = Self::now_ms();
+        sqlx::query(
+            "UPDATE routines SET next_fire_at = ?1, updated_at = ?2,
+             trigger_deadlines_json = json_set(trigger_deadlines_json, '$[0]', ?1)
+             WHERE id = ?3",
+        )
+        .bind(next_fire_at)
+        .bind(now)
+        .bind(routine_id)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    /// Upserts `(routine_id, partition_key)` in `routine_batches` (`WP-10` Section 5.3.3):
+    /// - First event: `first_event_at = now_ms`, `fire_after_at = now_ms + debounce_ms`.
+    /// - Subsequent events: appends to `events_json` (ring-buffer cap 50, increments `event_count`),
+    ///   setting `fire_after_at = min(now_ms + debounce_ms, first_event_at + max_batch_wait_ms)`.
+    pub async fn stage_routine_batch_event(
+        &self,
+        routine_id: &str,
+        partition_key: &str,
+        event: StagedRoutineEvent,
+        debounce_ms: u64,
+        max_batch_wait_ms: u64,
+        now_ms: i64,
+    ) -> Result<RoutineBatchRecord> {
+        let mut tx = self.writer.begin().await?;
+        let batch = Self::stage_routine_batch_event_in_tx(
+            &mut tx,
+            routine_id,
+            partition_key,
+            event,
+            debounce_ms,
+            max_batch_wait_ms,
+            now_ms,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(batch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_routine_batch_event_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        routine_id: &str,
+        partition_key: &str,
+        mut event: StagedRoutineEvent,
+        debounce_ms: u64,
+        max_batch_wait_ms: u64,
+        now_ms: i64,
+    ) -> Result<RoutineBatchRecord> {
+        let existing = sqlx::query(
+            "SELECT events_json, event_count, first_event_at
+             FROM routine_batches
+             WHERE routine_id = ?1 AND partition_key = ?2",
+        )
+        .bind(routine_id)
+        .bind(partition_key)
+        .fetch_optional(&mut **tx)
+        .await?;
+
+        let (events, event_count, first_event_at, fire_after_at) = if let Some(row) = existing {
+            let raw: String = row.get("events_json");
+            let mut events: Vec<StagedRoutineEvent> = serde_json::from_str(&raw)?;
+            // Retain the strictest ceiling even after its original event rolls
+            // out of the bounded payload buffer.
+            if events
+                .iter()
+                .any(|e| e.max_run_mode == Some(RunMode::Readonly))
+            {
+                event.max_run_mode = Some(RunMode::Readonly);
+            }
+            events.push(event);
+            if events.len() > MAX_ROUTINE_BATCH_EVENTS {
+                let excess = events.len() - MAX_ROUTINE_BATCH_EVENTS;
+                events.drain(0..excess);
+            }
+            let prev_count: i64 = row.get("event_count");
+            let first_at: i64 = row.get("first_event_at");
+            let extended = now_ms.saturating_add(debounce_ms.min(i64::MAX as u64) as i64);
+            let cap_deadline =
+                first_at.saturating_add(max_batch_wait_ms.min(i64::MAX as u64) as i64);
+            let fire_at = extended.min(cap_deadline);
+            (events, prev_count.saturating_add(1), first_at, fire_at)
+        } else {
+            let fire_at = now_ms.saturating_add(debounce_ms.min(i64::MAX as u64) as i64);
+            (vec![event], 1_i64, now_ms, fire_at)
+        };
+
+        let events_json = serde_json::to_string(&events)?;
+        sqlx::query(
+            "INSERT INTO routine_batches
+                (routine_id, partition_key, events_json, event_count, first_event_at, fire_after_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(routine_id, partition_key) DO UPDATE SET
+                events_json = excluded.events_json,
+                event_count = excluded.event_count,
+                first_event_at = excluded.first_event_at,
+                fire_after_at = excluded.fire_after_at",
+        )
+        .bind(routine_id)
+        .bind(partition_key)
+        .bind(&events_json)
+        .bind(event_count)
+        .bind(first_event_at)
+        .bind(fire_after_at)
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(RoutineBatchRecord {
+            routine_id: routine_id.to_string(),
+            partition_key: partition_key.to_string(),
+            events,
+            event_count,
+            first_event_at,
+            fire_after_at,
+        })
+    }
+
+    pub(crate) async fn route_routine_event(
+        &self,
+        event_id: &str,
+        matched: Vec<(RoutineRecord, String, StagedRoutineEvent)>,
+        now_ms: i64,
+    ) -> Result<bool> {
+        let mut tx = self.writer.begin().await?;
+        let mut routed = Vec::new();
+        let mut matched_ids = Vec::new();
+        let state: Option<String> =
+            sqlx::query_scalar("SELECT triage_status FROM events WHERE id = ?1")
+                .bind(event_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if state.as_deref() != Some("PENDING") {
+            return Ok(true);
+        }
+        for (routine, partition, event) in matched {
+            let active: i64 = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM routines WHERE id = ?1 AND status = 'ACTIVE' AND updated_at = ?2)"
+            ).bind(&routine.id).bind(routine.updated_at).fetch_one(&mut *tx).await?;
+            if active == 0 {
+                bail!("routine '{}' changed while routing event", routine.id);
+            }
+            matched_ids.push(routine.id.clone());
+            if partition.is_empty() {
+                continue;
+            }
+            Self::stage_routine_batch_event_in_tx(
+                &mut tx,
+                &routine.id,
+                &partition,
+                event,
+                routine.execution.debounce_ms,
+                routine.execution.max_batch_wait_ms,
+                now_ms,
+            )
+            .await?;
+            routed.push(routine.id);
+        }
+        let (status, reason) = if routed.is_empty() {
+            (
+                "DROPPED",
+                format!("filtered_by_routine:{}", matched_ids.join(",")),
+            )
+        } else {
+            (
+                "ACCEPTED",
+                format!("routed_to_routine:{}", routed.join(",")),
+            )
+        };
+        sqlx::query("UPDATE events SET triage_status = ?1, triage_reason = ?2 WHERE id = ?3")
+            .bind(status)
+            .bind(reason)
+            .bind(event_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(!routed.is_empty())
+    }
+
+    pub async fn get_routine_batch(
+        &self,
+        routine_id: &str,
+        partition_key: &str,
+    ) -> Result<Option<RoutineBatchRecord>> {
+        let row = sqlx::query(
+            "SELECT routine_id, partition_key, events_json, event_count, first_event_at, fire_after_at
+             FROM routine_batches
+             WHERE routine_id = ?1 AND partition_key = ?2",
+        )
+        .bind(routine_id)
+        .bind(partition_key)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        row.as_ref()
+            .map(Self::decode_routine_batch_record)
+            .transpose()
+    }
+
+    pub async fn list_due_routine_batches(&self, now_ms: i64) -> Result<Vec<RoutineBatchRecord>> {
+        let rows = sqlx::query(
+            "SELECT routine_id, partition_key, events_json, event_count, first_event_at, fire_after_at
+             FROM routine_batches
+             WHERE fire_after_at <= ?1
+             ORDER BY fire_after_at ASC, routine_id ASC, partition_key ASC",
+        )
+        .bind(now_ms)
+        .fetch_all(&self.reader)
+        .await?;
+
+        rows.iter().map(Self::decode_routine_batch_record).collect()
+    }
+
+    pub async fn next_due_routine_batch_at(&self) -> Result<Option<i64>> {
+        let ts: Option<i64> = sqlx::query_scalar("SELECT MIN(fire_after_at) FROM routine_batches")
+            .fetch_one(&self.reader)
+            .await?;
+        Ok(ts)
+    }
+
+    pub async fn defer_routine_batch(
+        &self,
+        routine_id: &str,
+        partition_key: &str,
+        new_fire_after_at: i64,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE routine_batches
+             SET fire_after_at = ?1
+             WHERE routine_id = ?2 AND partition_key = ?3",
+        )
+        .bind(new_fire_after_at)
+        .bind(routine_id)
+        .bind(partition_key)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_routine_batch(
+        &self,
+        routine_id: &str,
+        partition_key: &str,
+    ) -> Result<bool> {
+        let res = sqlx::query(
+            "DELETE FROM routine_batches
+             WHERE routine_id = ?1 AND partition_key = ?2",
+        )
+        .bind(routine_id)
+        .bind(partition_key)
+        .execute(&self.writer)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn consume_routine_batch(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        routine_id: &str,
+        partition_key: &str,
+    ) -> Result<()> {
+        let deleted =
+            sqlx::query("DELETE FROM routine_batches WHERE routine_id = ?1 AND partition_key = ?2")
+                .bind(routine_id)
+                .bind(partition_key)
+                .execute(&mut **tx)
+                .await?;
+        if deleted.rows_affected() == 0 {
+            bail!("routine batch was cleared before dispatch");
+        }
+        Ok(())
+    }
+
+    pub async fn list_active_routine_runs_on_partition(
+        &self,
+        routine_id: &str,
+        partition_key: &str,
+    ) -> Result<Vec<ActivePartitionRun>> {
+        let rows = sqlx::query(
+            "SELECT r.id AS run_id, r.state, r.mode
+             FROM routine_runs rr
+             JOIN runs r ON r.id = rr.run_id
+             WHERE rr.routine_id = ?1
+               AND rr.partition_key = ?2
+               AND r.state IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'SLEEPING')
+             ORDER BY rr.created_at ASC, r.id ASC",
+        )
+        .bind(routine_id)
+        .bind(partition_key)
+        .fetch_all(&self.reader)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mode_raw: String = row.get("mode");
+            out.push(ActivePartitionRun {
+                run_id: row.get("run_id"),
+                state: row.get("state"),
+                mode: RunMode::from_str(&mode_raw)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn create_routine_run(&self, spec: &CreateRoutineRunSpec<'_>) -> Result<String> {
+        let run_id = next_monotonic_ulid();
+        let init_turn = CanonicalTurn::user_text(spec.initial_user_prompt);
+        let content_json = serde_json::to_string(&init_turn)?;
+        let idempotency_key = format!("init:{run_id}");
+        let narrowed_json = spec.narrowed_tools.map(serde_json::to_string).transpose()?;
+        let notify_json = spec
+            .notify_channels
+            .filter(|c| !c.is_empty())
+            .map(serde_json::to_string)
+            .transpose()?;
+        let worktree_ref = spec.worktree_ref.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut tx = self.writer.begin().await?;
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM routines WHERE id = ?1 AND agent_id = ?2")
+                .bind(spec.routine_id)
+                .bind(spec.agent_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        Self::check_routine_approved(spec.routine_id, status.as_deref())?;
+        if spec.consume_batch {
+            if !matches!(status.as_deref(), Some("ACTIVE" | "COMPLETED")) {
+                bail!(
+                    "routine '{}' is no longer scheduled to run",
+                    spec.routine_id
+                );
+            }
+            Self::consume_routine_batch(&mut tx, spec.routine_id, spec.partition_key).await?;
+        }
+
+        sqlx::query(
+            "INSERT INTO runs
+                (id, agent_id, trigger_event_id, mode, state, goal_summary, repo_id,
+                 worktree_head_sha, step_count, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'QUEUED', ?5, ?6, ?7, 1, ?8)",
+        )
+        .bind(&run_id)
+        .bind(spec.agent_id)
+        .bind(spec.trigger_event_id)
+        .bind(spec.mode.as_str())
+        .bind(spec.goal_summary)
+        .bind(spec.repo_id)
+        .bind(worktree_ref)
+        .bind(spec.fired_at_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO run_steps
+                (run_id, seq, kind, idempotency_key, model_id, content_json, duration_ms, created_at)
+             VALUES (?1, 1, 'SYSTEM_EVENT', ?2, NULL, ?3, 0, ?4)",
+        )
+        .bind(&run_id)
+        .bind(&idempotency_key)
+        .bind(&content_json)
+        .bind(spec.fired_at_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO routine_runs
+                (run_id, routine_id, partition_key, trigger_summary, narrowed_tools_json,
+                 max_steps, notify_channels_json, proposed_cursor_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8)",
+        )
+        .bind(&run_id)
+        .bind(spec.routine_id)
+        .bind(spec.partition_key)
+        .bind(spec.trigger_summary)
+        .bind(narrowed_json.as_deref())
+        .bind(spec.max_steps.map(|n| n.min(i64::MAX as usize) as i64))
+        .bind(notify_json.as_deref())
+        .bind(spec.fired_at_ms)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "UPDATE routines
+             SET last_fired_at = ?1, updated_at = ?1
+             WHERE id = ?2",
+        )
+        .bind(spec.fired_at_ms)
+        .bind(spec.routine_id)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(run_id)
+    }
+
+    pub async fn get_routine_run(&self, run_id: &str) -> Result<Option<RoutineRunRecord>> {
+        let row = sqlx::query(
+            "SELECT run_id, routine_id, partition_key, trigger_summary, narrowed_tools_json, max_steps,
+                    notify_channels_json, proposed_cursor_json, created_at
+             FROM routine_runs
+             WHERE run_id = ?1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.reader)
+        .await?;
+
+        row.as_ref()
+            .map(Self::decode_routine_run_record)
+            .transpose()
+    }
+
+    pub async fn stage_routine_proposed_cursor(&self, run_id: &str, cursor: &Value) -> Result<()> {
+        let cursor_json = serde_json::to_string(cursor)?;
+        let res = sqlx::query(
+            "UPDATE routine_runs
+             SET proposed_cursor_json = ?1
+             WHERE run_id = ?2",
+        )
+        .bind(&cursor_json)
+        .bind(run_id)
+        .execute(&self.writer)
+        .await?;
+
+        if res.rows_affected() == 0 {
+            bail!(
+                "routines.set_cursor is only valid during a routine-backed run (run '{run_id}' has no routine_runs record)"
+            );
+        }
+        Ok(())
     }
 }
 

@@ -748,6 +748,7 @@ async fn live_kvm_microvm_krun_public_only_passt_rpc_and_private_egress_block() 
         repos: vec![],
         mcp: vec![],
         mcp_events: vec![],
+        routines: vec![],
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["shell.*".into(), "fs.*".into()],

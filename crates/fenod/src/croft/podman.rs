@@ -397,6 +397,7 @@ struct AgentCroftSlot {
 pub struct PodmanCroftManager {
     workspace_root: PathBuf,
     socket_dir: PathBuf,
+    guest_binary_path: Option<PathBuf>,
     agents: HashMap<String, Arc<AgentCroftSlot>>,
     runner: Arc<dyn CommandRunner>,
     dns_resolver: Arc<dyn DnsResolver>,
@@ -416,7 +417,15 @@ impl PodmanCroftManager {
     pub fn from_config(cfg: &FenoConfig) -> Result<Self> {
         let workspace_root = expand_path(&cfg.daemon.worktree_dir);
         let socket_dir = expand_path(&cfg.daemon.socket_dir);
-        Self::new(workspace_root, socket_dir, cfg.agents.clone())
+        let mut manager = Self::new(workspace_root, socket_dir, cfg.agents.clone())?;
+        if cfg
+            .agents
+            .iter()
+            .any(|agent| matches!(agent.croft.kind, CroftKind::Podman | CroftKind::Microvm))
+        {
+            manager.guest_binary_path = feno_protocol::paths::PlatformPaths::guest_binary()?;
+        }
+        Ok(manager)
     }
 
     pub fn new(
@@ -458,6 +467,7 @@ impl PodmanCroftManager {
         Ok(Self {
             workspace_root,
             socket_dir,
+            guest_binary_path: None,
             agents,
             runner: Arc::new(SystemCommandRunner),
             dns_resolver: Arc::new(SystemDnsResolver),
@@ -472,6 +482,17 @@ impl PodmanCroftManager {
             active_primary: AtomicUsize::new(0),
             active_ephemeral: AtomicUsize::new(0),
         })
+    }
+
+    pub fn with_guest_binary_path(mut self, binary: &Path) -> Result<Self> {
+        if !feno_protocol::paths::is_static_linux_guest(binary) {
+            bail!(
+                "guest binary is not a static Linux executable for this architecture: {}",
+                binary.display()
+            );
+        }
+        self.guest_binary_path = Some(binary.canonicalize()?);
+        Ok(self)
     }
 
     pub fn with_runner(mut self, runner: Arc<dyn CommandRunner>) -> Self {
@@ -844,7 +865,8 @@ impl PodmanCroftManager {
             &slot.config,
             &rpc_binding.guest_listen_uri,
             &network_plan,
-        );
+            self.guest_binary_path.as_deref(),
+        )?;
 
         Ok(PodmanRunSpec {
             container_name,
@@ -903,7 +925,8 @@ impl PodmanCroftManager {
             &slot.config,
             &rpc_binding.guest_listen_uri,
             &network_plan,
-        );
+            self.guest_binary_path.as_deref(),
+        )?;
 
         Ok(PodmanRunSpec {
             container_name,
@@ -1865,12 +1888,26 @@ fn append_guest_entrypoint_args(
     config: &CroftConfig,
     guest_listen_uri: &str,
     network_plan: &NetworkPlan,
-) {
-    argv.push("--entrypoint=/usr/local/bin/feno-croft".to_string());
+    guest_binary: Option<&Path>,
+) -> Result<()> {
+    let entrypoint = if let Some(binary) = guest_binary {
+        const INJECTED_GUEST: &str = "/run/feno/bin/feno-croft";
+        let source = binary.to_str().context("guest binary path is not UTF-8")?;
+        if source.contains(':') {
+            bail!("guest binary path cannot contain ':' for a Podman volume");
+        }
+        argv.push("--volume".into());
+        argv.push(format!("{source}:{INJECTED_GUEST}:ro"));
+        INJECTED_GUEST
+    } else {
+        "/usr/local/bin/feno-croft"
+    };
+    argv.push(format!("--entrypoint={entrypoint}"));
     argv.push(config.image.clone());
     argv.push("--listen".to_string());
     argv.push(guest_listen_uri.to_string());
     argv.extend(network_plan.croft_args.iter().cloned());
+    Ok(())
 }
 
 fn short_ipc_hash(input: &str) -> String {
@@ -2018,6 +2055,7 @@ mod tests {
             repos: vec![],
             mcp: vec![],
             mcp_events: vec![],
+            routines: vec![],
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into(), "search.*".into(), "shell.*".into()],

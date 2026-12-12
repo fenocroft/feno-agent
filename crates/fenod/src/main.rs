@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use feno_protocol::paths::PlatformPaths;
 use feno_protocol::{FenoConfig, RunMode, expand_path, parse_duration_str};
 use fenod::{
     ContextProvider, CroftManager, ScmProvider, ToolRouter,
     chat::ChatCoordinator,
+    cli::Cli,
     context::ZeroVectorContextEngine,
     control::{ControlState, serve_control_plane},
     croft::PodmanCroftManager,
@@ -14,6 +16,7 @@ use fenod::{
     orchestrator::{Orchestrator, load_system_instructions},
     policy::{HostAndCroftToolRouter, MultiForgeScmProvider, host_tool_specs},
     providers::{build_provider_registry, compute_static_prefix_sha},
+    routines::RoutineEngine,
     store::StateStore,
 };
 use reqwest::Client;
@@ -22,23 +25,6 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
-
-#[derive(Debug, Parser)]
-#[command(
-    name = "fenod",
-    version,
-    about = "Self-hosted always-on background agent orchestrator daemon"
-)]
-struct Cli {
-    /// Path to the fenod TOML configuration file.
-    #[arg(
-        short = 'c',
-        long = "config",
-        env = "FENOD_CONFIG",
-        default_value = "~/.config/feno/fenod.toml"
-    )]
-    config: String,
-}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -60,7 +46,10 @@ async fn main() -> Result<()> {
         .with_target(true)
         .init();
 
-    let config_path = expand_path(&cli.config);
+    let config_path = cli
+        .config
+        .map(|p| expand_path(&p.to_string_lossy()))
+        .unwrap_or_else(|| PlatformPaths::discover().config_file());
     info!(config = %config_path.display(), "Loading fenod configuration");
     let cfg = FenoConfig::load_from_path(&config_path)?;
 
@@ -72,11 +61,12 @@ async fn main() -> Result<()> {
     if let Some(db_parent) = state_db_path.parent()
         && !db_parent.as_os_str().is_empty()
     {
-        ensure_dir(db_parent, false)?;
+        ensure_dir(db_parent)?;
     }
-    ensure_dir(&mirror_dir, false)?;
-    ensure_dir(&worktree_dir, false)?;
-    ensure_dir(&socket_dir, true)?;
+    ensure_dir(&mirror_dir)?;
+    ensure_dir(&worktree_dir)?;
+    PlatformPaths::validate_socket_path(&socket_dir.join("e-000000000000/rpc.sock"))?;
+    PlatformPaths::ensure_private_dir(&socket_dir)?;
 
     let store = StateStore::open(&state_db_path).await?;
     let http_client = Client::builder()
@@ -138,6 +128,14 @@ async fn main() -> Result<()> {
         &providers,
         Arc::clone(&wake_signal),
     )?);
+
+    let routine_engine =
+        RoutineEngine::from_config(store.clone(), &cfg, &providers, Arc::clone(&wake_signal))?;
+    if let Err(err) = routine_engine.sync_all_static(StateStore::now_ms()).await {
+        warn!(error = ?err, "Failed syncing static routine playbooks on startup");
+    }
+    ingress.attach_routine_engine(Arc::clone(&routine_engine));
+
     if let Err(err) = ingress.recover_pending_events().await {
         warn!(error = ?err, "Failed recovering pending triage events on startup");
     }
@@ -163,6 +161,7 @@ async fn main() -> Result<()> {
         )?
         .with_mcp_event_supervisor(Arc::clone(&mcp_event_supervisor)),
     );
+    routine_engine.attach_orchestrator(&orchestrator);
 
     let chat_coordinator = ChatCoordinator::from_config(
         store.clone(),
@@ -180,12 +179,14 @@ async fn main() -> Result<()> {
             Arc::clone(&croft),
         )
         .with_chat_coordinator(Arc::clone(&chat_coordinator))
-        .with_mcp_event_supervisor(Arc::clone(&mcp_event_supervisor)),
+        .with_mcp_event_supervisor(Arc::clone(&mcp_event_supervisor))
+        .with_routine_engine(Arc::clone(&routine_engine)),
     );
 
     let control_handles =
         serve_control_plane(&cfg.daemon, control_state, shutdown.clone()).await?;
     let chat_handles = chat_coordinator.spawn(shutdown.clone());
+    let routine_handles = routine_engine.spawn(shutdown.clone())?;
     let scheduler_handles = spawn_ingress_schedulers(
         &cfg,
         store,
@@ -224,6 +225,10 @@ async fn main() -> Result<()> {
         let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
     }
 
+    for handle in routine_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
+
     for handle in scheduler_handles {
         let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
     }
@@ -250,16 +255,9 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn ensure_dir(path: &Path, private_0700: bool) -> Result<()> {
+fn ensure_dir(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)
-        .with_context(|| format!("failed creating directory {}", path.display()))?;
-    #[cfg(unix)]
-    if private_0700 {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("failed chmod 0700 on {}", path.display()))?;
-    }
-    Ok(())
+        .with_context(|| format!("failed creating directory {}", path.display()))
 }
 
 async fn wait_for_shutdown_signal() {

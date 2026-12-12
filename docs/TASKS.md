@@ -108,3 +108,10 @@ Refer to [`docs/PLAN.md`](./PLAN.md) and [`docs/SPEC.md`](./SPEC.md) for archite
 - [x] **`WP6-3`** Build `localhost/feno-croft:latest` from `Containerfile.croft` and run dual-runtime (`kind = "podman"` and `kind = "microvm"`) sandbox integration tests.
 - [x] **`WP6-4`** Run full CLI smoke test (`feno trigger` -> `feno logs -f` -> `feno steer` -> `WAITING_APPROVAL` -> `feno approve` -> `COMPLETED`) over a temporary Unix control socket.
 - [x] **`WP6-5`** **Final Release Gate:** `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` pass 100%.
+
+## Routine Playbooks and Distribution
+
+- [x] [`WP-10`: Routine Playbooks & Event Dispatch](work-packages/WP-10-routine-playbooks.md)
+- [x] [`WP-11`: Packaging, Release Distribution & macOS Readiness](work-packages/WP-11-packaging-and-distribution.md)
+- [ ] [`WP-12`: Progressive Skills & Three-Tier Taint-Safe Memory](work-packages/WP-12-skills-and-memory.md) — follows WP-11.
+- [ ] [`WP-13`: Project Website & Signed Package Repositories](work-packages/WP-13-website-and-package-repositories.md) — follows WP-12; uses WP-11 release artifacts.

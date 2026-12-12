@@ -157,7 +157,9 @@ main() {
             tar --zstd -xf "$temp/$archive" -C "$temp/unpacked" --no-same-owner --no-same-permissions
             for file in bin/feno bin/fenod libexec/feno/feno-croft; do
                 source="$temp/unpacked/usr/$file"
-                [ -f "$source" ] && [ ! -L "$source" ] || die "archive is missing a regular $file"
+                if [ ! -f "$source" ] || [ -L "$source" ]; then
+                    die "archive is missing a regular $file"
+                fi
             done
             for file in bin/feno bin/fenod libexec/feno/feno-croft; do
                 install -d -m 0755 "$prefix/${file%/*}"

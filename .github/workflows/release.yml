@@ -138,22 +138,6 @@ jobs:
           sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
           cp "$RUNNER_TEMP/SHA256SUMS" .
           cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
-      - name: Sign the checksum manifest for GPG clients
-        env:
-          GPG_KEY_ID: ${{ vars.FENO_GPG_KEY_ID }}
-          FENO_GPG_PRIVATE_KEY: ${{ secrets.FENO_GPG_PRIVATE_KEY }}
-          FENO_GPG_PASSPHRASE: ${{ secrets.FENO_GPG_PASSPHRASE }}
-        run: |
-          if [[ -n "$FENO_GPG_PRIVATE_KEY" ]]; then
-            GNUPGHOME=$(mktemp -d)
-            export GNUPGHOME
-            trap 'gpgconf --kill gpg-agent; rm -rf -- "${GNUPGHOME:?}"' EXIT
-            source packaging/repo/signing.sh
-            import_distribution_subkey
-            sign_with_gpg --detach-sign --output releases/SHA256SUMS.sig releases/SHA256SUMS
-            gpg --batch --export "$GPG_KEY_ID" > "$GNUPGHOME/feno.gpg"
-            gpgv --keyring "$GNUPGHOME/feno.gpg" releases/SHA256SUMS.sig releases/SHA256SUMS
-          fi
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -164,3 +148,11 @@ jobs:
             flags+=(--prerelease)
           fi
           gh release create "$GITHUB_REF_NAME" "${flags[@]}" ./*
+
+  notify-website:
+    # A release published with GITHUB_TOKEN cannot trigger a release-event workflow.
+    needs: publish-release
+    permissions: {}
+    uses: ./.github/workflows/notify-website.yml
+    secrets:
+      FENOCROFT_PAGES_DISPATCH_TOKEN: ${{ secrets.FENOCROFT_PAGES_DISPATCH_TOKEN }}

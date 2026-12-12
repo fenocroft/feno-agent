@@ -1,5 +1,8 @@
 # `WP-13` — Project Website (`fenocroft.dev` / `fenocroft.sh`) & Signed APT/RPM GitHub Pages Repository
 
+This document describes the original WP-13 layout. WP-14 moves website and
+package publishing to the [separate Pages repository](https://github.com/fenocroft/fenocroft.github.io).
+
 ## 1. Objective & Architectural Context
 
 Build the official static project website, universal installer script, and **GPG-signed APT (`.deb`) and DNF/YUM (`.rpm`) package repositories** for **`github.com/fenocroft/feno-agent`**, hosted entirely on **GitHub Pages** behind the registered **`fenocroft.*`** domain family with zero servers to maintain and zero Git history bloat.

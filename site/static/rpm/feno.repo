@@ -1,8 +1,0 @@
-[feno]
-name=FenoCroft Stable Repository (fenocroft.dev)
-baseurl=https://fenocroft.dev/rpm/
-enabled=1
-gpgcheck=1
-repo_gpgcheck=1
-gpgkey=https://fenocroft.dev/gpg.key
-metadata_expire=300

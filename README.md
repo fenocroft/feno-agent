@@ -83,6 +83,10 @@ Each agent chooses one of three isolation tiers via `[agents.croft] kind = "..."
 
 ## Build & Install
 
+See the [Fenocroft website](https://fenocroft.dev) for the universal installer and
+signed APT and DNF sources. The [Pages deployment guide](packaging/repo/README.md)
+covers repository signing and domain setup.
+
 The [release pipeline](.github/workflows/release.yml) builds DEB, RPM, Arch, and fully static
 tarball bundles for Linux x86-64 and ARM64. Packaged `feno` and `fenod` target glibc 2.34;
 `feno-croft` is statically linked with musl. Install a downloaded package with

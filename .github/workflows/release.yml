@@ -12,7 +12,7 @@ jobs:
   macos-compile-gate:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: |
           rustup toolchain install 1.94.0 --profile minimal --target aarch64-apple-darwin
           cargo +1.94.0 check --locked -p feno-protocol -p feno --target aarch64-apple-darwin
@@ -35,7 +35,7 @@ jobs:
       ARCH: ${{ matrix.arch }}
       NFPM_RELEASE_ARCH: ${{ matrix.nfpm_arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.15.2
@@ -76,7 +76,7 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
           pattern: linux-*
@@ -109,7 +109,7 @@ jobs:
       contents: write
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: actions/download-artifact@v4
         with:
           pattern: linux-*
@@ -131,12 +131,35 @@ jobs:
           arm64=$(sha256sum "releases/feno-$version-aarch64-unknown-linux-musl.tar.zst")
           sed -e "s/@VERSION@/$version/g" -e "s/@SHA256_AMD64@/${amd64%% *}/g" \
             -e "s/@SHA256_ARM64@/${arm64%% *}/g" packaging/aur/PKGBUILD.bin > releases/PKGBUILD.feno-bin
-      - name: Sign checksums and publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Prepare and attest the checksum manifest
         run: |
           cd releases
           sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
           cp "$RUNNER_TEMP/SHA256SUMS" .
           cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes ./*
+      - name: Sign the checksum manifest for GPG clients
+        env:
+          GPG_KEY_ID: ${{ vars.FENO_GPG_KEY_ID }}
+          FENO_GPG_PRIVATE_KEY: ${{ secrets.FENO_GPG_PRIVATE_KEY }}
+          FENO_GPG_PASSPHRASE: ${{ secrets.FENO_GPG_PASSPHRASE }}
+        run: |
+          if [[ -n "$FENO_GPG_PRIVATE_KEY" ]]; then
+            GNUPGHOME=$(mktemp -d)
+            export GNUPGHOME
+            trap 'gpgconf --kill gpg-agent; rm -rf -- "${GNUPGHOME:?}"' EXIT
+            source packaging/repo/signing.sh
+            import_distribution_subkey
+            sign_with_gpg --detach-sign --output releases/SHA256SUMS.sig releases/SHA256SUMS
+            gpg --batch --export "$GPG_KEY_ID" > "$GNUPGHOME/feno.gpg"
+            gpgv --keyring "$GNUPGHOME/feno.gpg" releases/SHA256SUMS.sig releases/SHA256SUMS
+          fi
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd releases
+          flags=(--verify-tag --generate-notes)
+          if [[ $GITHUB_REF_NAME == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${flags[@]}" ./*

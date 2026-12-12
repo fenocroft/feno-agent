@@ -5,7 +5,7 @@ main() {
     umask 077
 
     die() {
-        printf 'feno installer: %s\n' "$*" >&2
+        printf 'FenoCroft installer: %s\n' "$*" >&2
         exit 1
     }
 
@@ -125,7 +125,7 @@ main() {
             repository=https://github.com/fenocroft/feno-agent
             api=${FENO_RELEASE_API:-https://api.github.com/repos/fenocroft/feno-agent/releases/latest}
             downloads=${FENO_RELEASE_DOWNLOAD_BASE:-$repository/releases/download}
-            fetch "$api" "$temp/release.json" || die 'could not find a published Feno release'
+            fetch "$api" "$temp/release.json" || die 'could not find a published FenoCroft release'
             tag=$(sed -n 's/^[[:space:]]*"tag_name"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"[[:space:]]*[,}]*[[:space:]]*$/\1/p' "$temp/release.json")
             [ -n "$tag" ] || die 'the release API did not return a stable vX.Y.Z tag'
             archive="feno-${tag#v}-$arch-unknown-linux-musl.tar.zst"
@@ -173,7 +173,7 @@ main() {
             ;;
     esac
 
-    printf '\n%s\n' 'Feno installed successfully!' \
+    printf '\n%s\n' 'FenoCroft installed successfully!' \
         'Next steps (as your regular user):' \
         '  1. feno init' \
         '  2. Configure your model endpoint, then run feno doctor' \

@@ -1,6 +1,6 @@
-# AGENTS.md — `feno` Workspace Guide
+# AGENTS.md — FenoCroft Workspace Guide
 
-`feno` is a self-hosted, always-on background agent runtime for Linux workstations and homelabs (with a platform-agnostic OS sandbox seam for macOS). It strictly separates **privileged event listening, LLM inference, host MCP plugins, and external host mutations** (`fenod`) from **untrusted sandboxed tool execution** (`feno-croft`) running inside zero-image native OS sandboxes (`bubblewrap` / `sandbox-exec`), rootless Podman containers (`crun`), or hardware-isolated KVM MicroVMs (`krun` / `libkrun`).
+FenoCroft is a self-hosted, always-on background agent runtime for Linux workstations and homelabs (with a platform-agnostic OS sandbox seam for macOS). It strictly separates **privileged event listening, LLM inference, host MCP plugins, and external host mutations** (`fenod`) from **untrusted sandboxed tool execution** (`feno-croft`) running inside zero-image native OS sandboxes (`bubblewrap` / `sandbox-exec`), rootless Podman containers (`crun`), or hardware-isolated KVM MicroVMs (`krun` / `libkrun`). Use FenoCroft for the project and `feno` for the CLI, package, or technical identifier.
 
 ---
 

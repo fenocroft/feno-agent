@@ -1,11 +1,11 @@
-# Maintainer: feno contributors
+# Maintainer: FenoCroft contributors
 pkgname=feno-bin
 pkgver=@VERSION@
 pkgrel=1
 pkgdesc='Self-hosted background agent daemon and CLI with rootless sandboxes'
 arch=('x86_64' 'aarch64')
 url='https://fenocroft.dev'
-license=('MIT' 'Apache-2.0')
+license=('Apache-2.0')
 depends=('ca-certificates')
 optdepends=('podman: rootless container sandbox' 'passt: pasta networking'
             'shadow: subordinate ID mapping' 'git: repository integration'
@@ -20,5 +20,4 @@ sha256sums_aarch64=('@SHA256_ARM64@')
 
 package() {
     cp -a "$srcdir/usr" "$pkgdir/"
-    install -Dm644 "$srcdir/usr/share/doc/feno/LICENSE-MIT" "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
 }

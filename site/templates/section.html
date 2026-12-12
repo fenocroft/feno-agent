@@ -2,7 +2,7 @@
 {% block title %}{{ section.title }} · {{ config.title }}{% endblock title %}
 {% block content %}
 <section class="wrap prose">
-  <p class="eyebrow">Feno</p>
+  <p class="eyebrow">{{ config.title }}</p>
   <h1>{{ section.title }}</h1>
   {{ section.content | safe }}
   {% if section.pages %}

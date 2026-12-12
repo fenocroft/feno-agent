@@ -5,7 +5,7 @@ Name:           feno
 Version:        %{feno_version}
 Release:        1%{?dist}
 Summary:        Self-hosted background agent daemon and CLI with rootless sandboxes
-License:        MIT OR Apache-2.0
+License:        Apache-2.0
 URL:            https://fenocroft.dev
 Source0:        https://github.com/fenocroft/feno-agent/archive/refs/tags/v%{version}.tar.gz#/feno-agent-%{version}.tar.gz
 Source1:        https://github.com/fenocroft/feno-agent/releases/download/v%{version}/feno-%{version}-vendor.tar.zst

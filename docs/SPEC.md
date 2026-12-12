@@ -1,7 +1,8 @@
-# `feno` — Self-Hosted Always-On Agent Daemon (v1 Engineering Handoff Spec)
+# FenoCroft — Self-Hosted Always-On Agent Daemon (v1 Engineering Handoff Spec)
 
 ## Naming & Glossary
-* **`feno`** — Workspace name and the thin CLI/TUI client binary (`feno status`, `feno steer`, `feno approve`).
+* **FenoCroft** — The project and agent runtime as a whole.
+* **`feno`** — Thin CLI/TUI client binary (`feno status`, `feno steer`, `feno approve`).
 * **`fenod`** — Privileged Host Orchestrator daemon running as a user-level `systemd` service (`fenod.service`).
 * **`feno-croft`** — Unprivileged, isolated sandbox guest RPC server baked into a rootless Podman container or MicroVM/KVM image (`Containerfile.croft` -> `localhost/feno-croft:latest`).
 * **`feno-protocol`** — Pure-data Rust crate shared across `fenod`, `feno-croft`, and `feno`.
@@ -135,7 +136,7 @@ max_output_tokens = 8192
 temperature = 0.0
 compaction_trigger_ratio = 0.75
 
-# --- Agent (Feno) Definitions ---
+# --- Agent Definitions ---
 [[agents]]
 id = "core-maintainer"
 system_prompt_file = "~/.config/feno/prompts/core-maintainer.md"
@@ -200,7 +201,7 @@ See `migrations/0001_v1_schema.sql` in this archive.
 -- PRAGMA mmap_size = 268435456;
 -- PRAGMA busy_timeout = 5000;
 
--- 1. Agent (Feno) runtime state
+-- 1. Agent runtime state
 CREATE TABLE IF NOT EXISTS agents (
     id                TEXT PRIMARY KEY,
     name              TEXT NOT NULL UNIQUE,

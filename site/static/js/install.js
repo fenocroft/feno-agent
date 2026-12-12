@@ -38,19 +38,39 @@ if (install) {
 }
 
 if (navigator.clipboard) {
+  const copyIcon = '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>';
+  const checkIcon = '<path d="m5 12 4 4L19 6"/>';
+  const errorIcon = '<path d="m6 6 12 12M18 6 6 18"/>';
+
   document.querySelectorAll("[data-panel] pre").forEach(block => {
+    const commands = block.textContent.trim();
+    const frame = document.createElement("div");
+    frame.className = "code-block";
+    frame.classList.toggle("single-line", !commands.includes("\n"));
     const button = document.createElement("button");
     button.className = "copy";
     button.type = "button";
-    button.textContent = "Copy commands";
+
+    function showIcon(icon, label) {
+      button.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"
+        stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icon}</svg>`;
+      button.setAttribute("aria-label", label);
+      button.title = label;
+    }
+
+    let reset;
+    showIcon(copyIcon, "Copy commands");
     button.addEventListener("click", async () => {
       try {
-        await navigator.clipboard.writeText(block.textContent.trim());
-        button.textContent = "Copied";
+        await navigator.clipboard.writeText(commands);
+        showIcon(checkIcon, "Copied");
       } catch {
-        button.textContent = "Copy unavailable";
+        showIcon(errorIcon, "Copy unavailable");
       }
+      clearTimeout(reset);
+      reset = setTimeout(() => showIcon(copyIcon, "Copy commands"), 1800);
     });
-    block.after(button);
+    block.before(frame);
+    frame.append(block, button);
   });
 }

@@ -94,7 +94,7 @@ compaction_trigger_ratio = 0.75
 # steerers = ["slack:U051TEAMMATE"]
 # viewers = ["*"]
 
-# --- Agent (Feno) Definitions ---
+# --- Agent Definitions ---
 [[agents]]
 id = "core-maintainer"
 system_prompt_file = "~/.config/feno/prompts/core-maintainer.md"

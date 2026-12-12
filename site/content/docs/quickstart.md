@@ -1,6 +1,6 @@
 +++
 title = "Quickstart"
-description = "Install Feno, configure a model, and launch your first read-only run."
+description = "Install FenoCroft, configure a model, and launch your first read-only run."
 weight = 10
 [taxonomies]
 topics = ["getting started"]
@@ -14,7 +14,7 @@ Choose an [installation method](/#install) for Linux x86-64 or ARM64. Use a norm
 feno init
 ```
 
-Edit `~/.config/feno/fenod.toml`. Point `[providers.local_vllm]` at your inference server and set `models.local_primary.model` to the exact model identifier the server exposes. See [Local models](@/docs/local-models.md). Add any repos you want Feno to maintain under `[[agents.repos]]`.
+Edit `~/.config/feno/fenod.toml`. Point `[providers.local_vllm]` at your inference server and set `models.local_primary.model` to the exact model identifier the server exposes. See [Local models](@/docs/local-models.md). Add any repos you want FenoCroft to maintain under `[[agents.repos]]`.
 
 ## Pick a croft and start the daemon
 

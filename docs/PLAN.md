@@ -1,6 +1,6 @@
-# `feno` — v1 Implementation Plan
+# FenoCroft — v1 Implementation Plan
 
-This document defines the complete engineering execution plan for **`feno`** (`feno-protocol`, `feno-croft`, `fenod`, and `feno`), incorporating the architectural specification (`docs/SPEC.md`), work-package tickets (`docs/work-packages/WP-1..6`), Option B KVM MicroVM support (`podman --runtime=krun` via `libkrun`), and fixes identified during the pre-implementation audit of `docs/reference-sketch/`.
+This document defines the complete engineering execution plan for **FenoCroft** (`feno-protocol`, `feno-croft`, `fenod`, and `feno`), incorporating the architectural specification (`docs/SPEC.md`), work-package tickets (`docs/work-packages/WP-1..6`), Option B KVM MicroVM support (`podman --runtime=krun` via `libkrun`), and fixes identified during the pre-implementation audit of `docs/reference-sketch/`.
 
 Track execution status in [`docs/TASKS.md`](./TASKS.md).
 

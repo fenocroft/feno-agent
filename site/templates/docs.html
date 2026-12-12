@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}{% if page is defined %}{{ page.title }}{% else %}{{ section.title }}{% endif %} · {{ config.title }}{% endblock title %}
+{% block description %}{% if page is defined %}{{ page.description | default(value=config.description) }}{% else %}{{ config.description }}{% endif %}{% endblock description %}
+{% block main %}
+{% set docs = get_section(path="docs/_index.md") %}
+<div class="wrap docs-layout">
+  <nav class="docs-nav" aria-label="Documentation">
+    <p class="eyebrow">Documentation</p>
+    <ul>
+      <li><a href="{{ docs.permalink }}"{% if current_path == docs.path %} aria-current="page"{% endif %}>Overview</a></li>
+      {% for doc in docs.pages %}
+      <li><a href="{{ doc.permalink }}"{% if current_path == doc.path %} aria-current="page"{% endif %}>{{ doc.title }}</a></li>
+      {% endfor %}
+    </ul>
+  </nav>
+  <main id="main" class="prose" tabindex="-1">
+    {% if page is defined %}
+    <h1>{{ page.title }}</h1>
+    {{ page.content | safe }}
+    {% else %}
+    <h1>{{ section.title }}</h1>
+    {{ section.content | safe }}
+    <ul class="doc-list">
+      {% for doc in docs.pages %}
+      <li><a href="{{ doc.permalink }}">{{ doc.title }}</a><p>{{ doc.description }}</p></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </main>
+</div>
+{% endblock main %}

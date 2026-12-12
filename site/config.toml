@@ -1,5 +1,5 @@
 base_url = "https://fenocroft.dev"
-title = "Feno"
+title = "FenoCroft"
 description = "A self-hosted, always-on agent daemon with isolated croft sandboxes."
 default_language = "en"
 build_search_index = true

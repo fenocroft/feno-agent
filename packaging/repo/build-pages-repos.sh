@@ -51,7 +51,7 @@ done
     apt-ftparchive \
         -o "APT::FTPArchive::Release::Date=$release_date" \
         -o APT::FTPArchive::Release::Origin=Fenocroft \
-        -o APT::FTPArchive::Release::Label=Feno \
+        -o APT::FTPArchive::Release::Label=FenoCroft \
         -o APT::FTPArchive::Release::Suite=stable \
         -o APT::FTPArchive::Release::Codename=stable \
         -o 'APT::FTPArchive::Release::Architectures=amd64 arm64' \

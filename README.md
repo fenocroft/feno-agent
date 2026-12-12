@@ -1,6 +1,6 @@
-# `feno` — Self-Hosted Always-On Agent Daemon
+# FenoCroft — Self-Hosted Always-On Agent Daemon
 
-`feno` ([github.com/fenocroft/feno-agent](https://github.com/fenocroft/feno-agent)) is a self-hosted, event-driven background agent runtime for Linux workstations and homelabs. Named after the *fenoderee*—the helpful household and farmstead sprite of Manx folklore that quietly tends chores overnight in the workshop and croft while respecting strict house rules—it strictly separates **privileged event listening, credentialed LLM inference, and external host mutations** (`fenod`) from **untrusted sandboxed code and tool execution** (`feno-croft`).
+FenoCroft ([github.com/fenocroft/feno-agent](https://github.com/fenocroft/feno-agent)) is a self-hosted, event-driven background agent runtime for Linux workstations and homelabs. Named after the *fenoderee*—the helpful household and farmstead sprite of Manx folklore that quietly tends chores overnight in the workshop and croft while respecting strict house rules—it strictly separates **privileged event listening, credentialed LLM inference, and external host mutations** (`fenod`) from **untrusted sandboxed code and tool execution** (`feno-croft`).
 
 ---
 
@@ -83,7 +83,7 @@ Each agent chooses one of three isolation tiers via `[agents.croft] kind = "..."
 
 ## Build & Install
 
-See the [Fenocroft website](https://fenocroft.dev) for the universal installer and
+See the [FenoCroft website](https://fenocroft.dev) for the universal installer and
 signed APT and DNF sources. The [Pages deployment guide](packaging/repo/README.md)
 covers repository signing and domain setup.
 
@@ -321,3 +321,7 @@ Design and engineering documentation lives under [`docs/`](./docs):
 * [`docs/PLAN.md`](./docs/PLAN.md) — Architecture audit & phased implementation plan
 * [`docs/TASKS.md`](./docs/TASKS.md) — Work-package tracker (`WP-0` .. `WP-6`)
 * [`docs/work-packages/`](./docs/work-packages) — Work-package specifications and handoffs.
+
+## License
+
+FenoCroft is licensed under the [Apache License, Version 2.0](./LICENSE).

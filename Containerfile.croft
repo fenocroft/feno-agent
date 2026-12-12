@@ -42,6 +42,9 @@ RUN groupadd --gid 1000 feno \
     && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash feno \
     && install -d -m 0755 -o 1000 -g 1000 /workspace /cache /run/feno /tmp/artifacts
 
+LABEL org.opencontainers.image.licenses="Apache-2.0"
+COPY --chmod=0644 LICENSE /usr/local/share/doc/feno-croft/LICENSE
+
 ENV HOME=/home/feno \
     USER=feno \
     CARGO_HOME=/cache/cargo \

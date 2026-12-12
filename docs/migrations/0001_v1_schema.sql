@@ -6,7 +6,7 @@
 -- PRAGMA mmap_size = 268435456;
 -- PRAGMA busy_timeout = 5000;
 
--- 1. Agent (Feno) runtime state
+-- 1. Agent runtime state
 CREATE TABLE IF NOT EXISTS agents (
     id                TEXT PRIMARY KEY,
     name              TEXT NOT NULL UNIQUE,

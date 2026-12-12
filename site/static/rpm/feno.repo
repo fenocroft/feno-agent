@@ -1,5 +1,5 @@
 [feno]
-name=Feno Agent Stable Repository (fenocroft.dev)
+name=FenoCroft Stable Repository (fenocroft.dev)
 baseurl=https://fenocroft.dev/rpm/
 enabled=1
 gpgcheck=1

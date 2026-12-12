@@ -28,7 +28,7 @@ Set policy using names such as `mcp.tracker.get_issue` and `mcp.tracker.create_i
 
 ## ChatOps
 
-A compatible adapter declares `chat_platform` and implements Feno's chat tools and inbound notifications. Assign immutable IDs such as `slack:U049…` to `chat.rbac.approvers`, `steerers`, or `viewers`. Add `announce_channels` under `[agents.chat]` to post updates. The daemon persists delivery and approval state and keeps its reserved chat tools out of the model context.
+A compatible adapter declares `chat_platform` and implements FenoCroft's chat tools and inbound notifications. Assign immutable IDs such as `slack:U049…` to `chat.rbac.approvers`, `steerers`, or `viewers`. Add `announce_channels` under `[agents.chat]` to post updates. The daemon persists delivery and approval state and keeps its reserved chat tools out of the model context.
 
 ## External events
 

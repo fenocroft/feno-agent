@@ -45,7 +45,7 @@ max_output_tokens = 8192
 temperature = 0.0
 compaction_trigger_ratio = 0.75
 
-# --- Agent (Feno) Definitions ---
+# --- Agent Definitions ---
 [[agents]]
 id = "core-maintainer"
 system_prompt_file = "~/.config/feno/prompts/core-maintainer.md"

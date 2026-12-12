@@ -2,10 +2,10 @@
 
 ## 1. Objective & Architectural Context
 
-Build a unified, reproducible packaging and distribution pipeline for `feno` across Linux (**`.rpm`**, **`.deb`**, **Arch `.pkg.tar.zst`**, **static `.tar.zst`**, **Fedora COPR**, **AUR**, and **Nix Flake / Home Manager**), while embedding clean cross-platform abstractions (`PlatformPaths`, `notify` file watching, and cross-ABI guest binary bundling) so future **macOS (`aarch64-apple-darwin`)** support via Homebrew and `launchd` requires zero architectural refactoring.
+Build a unified, reproducible packaging and distribution pipeline for FenoCroft across Linux (**`.rpm`**, **`.deb`**, **Arch `.pkg.tar.zst`**, **static `.tar.zst`**, **Fedora COPR**, **AUR**, and **Nix Flake / Home Manager**), while embedding clean cross-platform abstractions (`PlatformPaths`, `notify` file watching, and cross-ABI guest binary bundling) so future **macOS (`aarch64-apple-darwin`)** support via Homebrew and `launchd` requires zero architectural refactoring.
 
 ### The Core Packaging Twist: Host-Injected Static `feno-croft`
-Unlike single-binary Rust tools, `feno` ships two **host** binaries (`feno` CLI and `fenod` daemon) alongside one **in-sandbox Linux guest** binary (`feno-croft`).
+Unlike single-binary Rust tools, FenoCroft ships two **host** binaries (`feno` CLI and `fenod` daemon) alongside one **in-sandbox Linux guest** binary (`feno-croft`).
 1. `feno-croft` MUST always be compiled as a **100% static `*-unknown-linux-musl` binary** and installed on the host at `/usr/libexec/feno/feno-croft` (or `<brew_prefix>/libexec/feno-croft` on macOS later).
 2. When `fenod` launches any Podman container (`localhost/feno-croft:latest`, `rust:1.94`, `fedora:43`, etc.), it bind-mounts the host's `/usr/libexec/feno/feno-croft` read-only to `/run/feno/bin/feno-croft:ro` and invokes it directly.
 3. **Payoff:** System `.rpm`/`.deb` upgrades (`dnf upgrade feno` / `apt upgrade feno`) immediately upgrade `feno-croft` across every sandbox with **zero `podman pull` calls inside root `%post`/`postinst` scripts**, full offline/air-gapped compatibility, and guaranteed MCP wire-version lockstep between `fenod` and `feno-croft`.
@@ -119,11 +119,11 @@ version: "${FENO_VERSION}"
 release: "1"
 section: "devel"
 priority: "optional"
-maintainer: "Feno Maintainers <maintainers@feno.dev>"
+maintainer: "FenoCroft contributors <fenocroft@users.noreply.github.com>"
 description: |
   Self-hosted always-on coding and automation agent daemon with isolated rootless sandboxes.
 homepage: "https://github.com/${GITHUB_REPOSITORY}"
-license: "Apache-2.0 OR MIT"
+license: "Apache-2.0"
 
 depends:
   - ca-certificates

@@ -6,7 +6,7 @@ weight = 20
 topics = ["internals"]
 +++
 
-Feno separates persistent control and credentials from workspace execution:
+FenoCroft separates persistent control and credentials from workspace execution:
 
 | Component | Responsibility |
 | --- | --- |

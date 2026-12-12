@@ -5,10 +5,10 @@ version: "${FENO_VERSION}"
 release: "1"
 section: devel
 priority: optional
-maintainer: "feno contributors <fenocroft@users.noreply.github.com>"
+maintainer: "FenoCroft contributors <fenocroft@users.noreply.github.com>"
 description: Self-hosted background agent daemon and CLI with rootless sandboxes.
 homepage: https://fenocroft.dev
-license: MIT OR Apache-2.0
+license: Apache-2.0
 # The release build appends the commit timestamp as mtime.
 
 depends:
@@ -39,7 +39,7 @@ rpm:
 deb:
   compression: xz
 archlinux:
-  packager: "feno contributors <fenocroft@users.noreply.github.com>"
+  packager: "FenoCroft contributors <fenocroft@users.noreply.github.com>"
 
 contents:
   - src: "${FENO_ROOTFS}/usr/bin/*"

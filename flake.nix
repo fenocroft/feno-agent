@@ -17,6 +17,10 @@
             inherit version src cargoLock;
             cargoBuildFlags = [ "-p" "feno-croft" ];
             doCheck = false;
+            meta.license = pkgs.lib.licenses.asl20;
+            postInstall = ''
+              install -Dm644 LICENSE "$out/share/doc/feno-croft/LICENSE"
+            '';
           };
           host = pkgs.rustPlatform.buildRustPackage {
             pname = "feno";
@@ -24,6 +28,7 @@
             nativeBuildInputs = [ pkgs.makeWrapper ];
             cargoBuildFlags = [ "-p" "feno" "-p" "fenod" "-p" "xtask" ];
             doCheck = false;
+            meta.license = pkgs.lib.licenses.asl20;
             preBuild = ''
               unset AWS_LC_SYS_USE_SYSTEM LIBSQLITE3_SYS_USE_PKG_CONFIG
             '';
@@ -31,8 +36,7 @@
               install -Dm755 ${guest}/bin/feno-croft "$out/libexec/feno/feno-croft"
               install -Dm644 config/fenod.example.toml "$out/share/feno/fenod.example.toml"
               install -Dm644 Containerfile.croft "$out/share/feno/Containerfile.croft"
-              install -Dm644 LICENSE-MIT "$out/share/doc/feno/LICENSE-MIT"
-              install -Dm644 LICENSE-APACHE "$out/share/doc/feno/LICENSE-APACHE"
+              install -Dm644 LICENSE "$out/share/doc/feno/LICENSE"
               "$out/bin/xtask" dist-assets --out-dir assets
               rm "$out/bin/xtask"
               install -Dm644 assets/feno.bash "$out/share/bash-completion/completions/feno"

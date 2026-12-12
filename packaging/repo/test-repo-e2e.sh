@@ -10,7 +10,7 @@ prepare_fixtures() {
     export GNUPGHOME="$work/primary"
     export FENO_GPG_PASSPHRASE=$passphrase
     gpg --batch --pinentry-mode loopback --passphrase "$passphrase" \
-        --quick-generate-key 'Feno Pages fixture <pages@example.invalid>' rsa2048 cert 0
+        --quick-generate-key 'FenoCroft Pages fixture <pages@example.invalid>' rsa2048 cert 0
     primary=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" {print $10; exit}')
     gpg --batch --pinentry-mode loopback --passphrase "$passphrase" \
         --quick-add-key "$primary" rsa2048 sign 0
@@ -33,8 +33,8 @@ prepare_fixtures() {
 Package: feno
 Version: 0.1.0
 Architecture: $arch
-Maintainer: Feno Pages fixture <pages@example.invalid>
-Description: Feno package repository test fixture
+Maintainer: FenoCroft Pages fixture <pages@example.invalid>
+Description: FenoCroft package repository test fixture
 EOF
         dpkg-deb --root-owner-group --build "$work/pkg" "$work/assets/feno_0.1.0_$arch.deb"
     done
@@ -42,7 +42,7 @@ EOF
 Name: feno
 Version: 0.1.0
 Release: 1
-Summary: Feno package repository test fixture
+Summary: FenoCroft package repository test fixture
 License: MIT
 AutoReqProv: no
 
@@ -81,7 +81,7 @@ EOF
     test -s "$work/http/empty/apt/dists/stable/InRelease"
 
     cp -a -- "$work/http/full/apt" "$work/http/apt-tampered"
-    sed -i 's/^Label: Feno$/Label: Changed after signing/' "$work/http/apt-tampered/dists/stable/InRelease"
+    sed -i 's/^Label: .*$/Label: Changed after signing/' "$work/http/apt-tampered/dists/stable/InRelease"
     cp -a -- "$work/http/full/rpm" "$work/http/rpm-tampered"
     printf '\n<!-- changed after signing -->\n' >> "$work/http/rpm-tampered/repodata/repomd.xml"
     mkdir -p "$work/http/rpm-unsigned/Packages"
@@ -241,7 +241,7 @@ for image in registry.fedoraproject.org/fedora:43 docker.io/rockylinux/rockylinu
             select_repo() {
                 cat > /tmp/feno-repos/feno.repo <<EOF
 [$2]
-name=Feno test repo
+name=FenoCroft test repo
 baseurl=$base/$1/
 enabled=1
 gpgcheck=1

@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-11T23:11:05-05:00",
+  "generated_at": "2026-12-12T04:27:11Z",
   "plugins": [
     {
       "capabilities": {
@@ -85,6 +85,7 @@
     },
     {
       "capabilities": {
+        "estimated_schema_tokens": 313,
         "events": [
           "container.died",
           "container.unhealthy"
@@ -94,7 +95,8 @@
           "tools",
           "mcp_events"
         ],
-        "supports_live_edits": false
+        "supports_live_edits": false,
+        "tool_count": 4
       },
       "categories": [
         "monitoring",
@@ -181,13 +183,15 @@
     {
       "capabilities": {
         "chat_platform": "discord",
+        "estimated_schema_tokens": 98,
         "events": [],
         "mcp_protocol": "2026-07-28",
         "roles": [
           "feno_chat",
           "tools"
         ],
-        "supports_live_edits": true
+        "supports_live_edits": true,
+        "tool_count": 1
       },
       "categories": [
         "chatops"
@@ -228,6 +232,7 @@
     },
     {
       "capabilities": {
+        "estimated_schema_tokens": 760,
         "events": [
           "issue.updated",
           "pull_request.updated",
@@ -239,7 +244,8 @@
           "tools",
           "mcp_events"
         ],
-        "supports_live_edits": false
+        "supports_live_edits": false,
+        "tool_count": 8
       },
       "categories": [
         "git-forge",
@@ -295,6 +301,7 @@
     },
     {
       "capabilities": {
+        "estimated_schema_tokens": 760,
         "events": [
           "issue.labeled",
           "issue.assigned",
@@ -307,7 +314,8 @@
           "tools",
           "mcp_events"
         ],
-        "supports_live_edits": false
+        "supports_live_edits": false,
+        "tool_count": 8
       },
       "categories": [
         "git-forge",
@@ -362,6 +370,7 @@
     },
     {
       "capabilities": {
+        "estimated_schema_tokens": 760,
         "events": [
           "issue.updated",
           "merge_request.updated",
@@ -372,7 +381,8 @@
           "tools",
           "mcp_events"
         ],
-        "supports_live_edits": false
+        "supports_live_edits": false,
+        "tool_count": 8
       },
       "categories": [
         "git-forge",
@@ -470,6 +480,7 @@
     },
     {
       "capabilities": {
+        "estimated_schema_tokens": 378,
         "events": [
           "issue.assigned",
           "issue.state_changed",
@@ -480,7 +491,8 @@
           "tools",
           "mcp_events"
         ],
-        "supports_live_edits": false
+        "supports_live_edits": false,
+        "tool_count": 6
       },
       "categories": [
         "issue-tracker"
@@ -530,12 +542,14 @@
     {
       "capabilities": {
         "chat_platform": "matrix",
+        "estimated_schema_tokens": 1,
         "events": [],
         "mcp_protocol": "2026-07-28",
         "roles": [
           "feno_chat"
         ],
-        "supports_live_edits": true
+        "supports_live_edits": true,
+        "tool_count": 0
       },
       "categories": [
         "chatops"
@@ -575,12 +589,14 @@
     {
       "capabilities": {
         "chat_platform": "ntfy",
+        "estimated_schema_tokens": 1,
         "events": [],
         "mcp_protocol": "2026-07-28",
         "roles": [
           "feno_chat"
         ],
-        "supports_live_edits": false
+        "supports_live_edits": false,
+        "tool_count": 0
       },
       "categories": [
         "chatops"
@@ -744,6 +760,7 @@
     },
     {
       "capabilities": {
+        "estimated_schema_tokens": 364,
         "events": [
           "issue.new",
           "issue.regression"
@@ -753,7 +770,8 @@
           "tools",
           "mcp_events"
         ],
-        "supports_live_edits": false
+        "supports_live_edits": false,
+        "tool_count": 5
       },
       "categories": [
         "monitoring",
@@ -804,13 +822,15 @@
     {
       "capabilities": {
         "chat_platform": "slack",
+        "estimated_schema_tokens": 77,
         "events": [],
         "mcp_protocol": "2026-07-28",
         "roles": [
           "feno_chat",
           "tools"
         ],
-        "supports_live_edits": true
+        "supports_live_edits": true,
+        "tool_count": 1
       },
       "categories": [
         "chatops"
@@ -852,6 +872,7 @@
     },
     {
       "capabilities": {
+        "estimated_schema_tokens": 333,
         "events": [
           "unit.failed",
           "kernel.oom_kill",
@@ -862,7 +883,8 @@
           "tools",
           "mcp_events"
         ],
-        "supports_live_edits": false
+        "supports_live_edits": false,
+        "tool_count": 5
       },
       "categories": [
         "monitoring",
@@ -915,12 +937,14 @@
     {
       "capabilities": {
         "chat_platform": "telegram",
+        "estimated_schema_tokens": 1,
         "events": [],
         "mcp_protocol": "2026-07-28",
         "roles": [
           "feno_chat"
         ],
-        "supports_live_edits": true
+        "supports_live_edits": true,
+        "tool_count": 0
       },
       "categories": [
         "chatops"
@@ -958,12 +982,14 @@
     {
       "capabilities": {
         "chat_platform": "whatsapp",
+        "estimated_schema_tokens": 1,
         "events": [],
         "mcp_protocol": "2026-07-28",
         "roles": [
           "feno_chat"
         ],
-        "supports_live_edits": false
+        "supports_live_edits": false,
+        "tool_count": 0
       },
       "categories": [
         "chatops"

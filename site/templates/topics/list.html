@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block title %}Topics · {{ config.title }}{% endblock title %}
+{% block content %}
+<section class="wrap prose">
+  <h1>Topics</h1>
+  <ul>{% for term in terms %}<li><a href="{{ term.permalink }}">{{ term.name }}</a></li>{% endfor %}</ul>
+</section>
+{% endblock content %}

@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="{% block description %}{{ config.description }}{% endblock description %}">
+  <meta name="color-scheme" content="dark light">
+  <title>{% block title %}{{ config.title }} · Self-hosted agent runtime{% endblock title %}</title>
+  <link rel="stylesheet" href="{{ get_url(path='css/feno.css') }}">
+  <script defer src="{{ get_url(path='js/install.js') }}"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="topbar wrap">
+    <a class="wordmark" href="{{ config.base_url }}/"><span class="mark" aria-hidden="true">F</span> Feno</a>
+    <nav aria-label="Main">
+      <a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a>
+      <a href="{{ get_url(path='@/skills/_index.md') }}">Skills</a>
+      <a href="https://github.com/fenocroft/feno-agent">GitHub ↗</a>
+    </nav>
+  </header>
+  <main id="main">{% block content %}{% endblock content %}</main>
+  <footer class="wrap footer">
+    <p>Feno is open source under Apache-2.0 or MIT.</p>
+    <a href="https://github.com/fenocroft/feno-agent/releases">Releases ↗</a>
+  </footer>
+</body>
+</html>

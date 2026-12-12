@@ -114,4 +114,4 @@ Refer to [`docs/PLAN.md`](./PLAN.md) and [`docs/SPEC.md`](./SPEC.md) for archite
 - [x] [`WP-10`: Routine Playbooks & Event Dispatch](work-packages/WP-10-routine-playbooks.md)
 - [x] [`WP-11`: Packaging, Release Distribution & macOS Readiness](work-packages/WP-11-packaging-and-distribution.md)
 - [x] [`WP-12`: Progressive Skills & Three-Tier Taint-Safe Memory](work-packages/WP-12-skills-and-memory.md)
-- [ ] [`WP-13`: Project Website & Signed Package Repositories](work-packages/WP-13-website-and-package-repositories.md) — follows WP-12; uses WP-11 release artifacts.
+- [~] [`WP-13`: Project Website & Signed Package Repositories](work-packages/WP-13-website-and-package-repositories.md)

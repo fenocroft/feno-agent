@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}{{ section.title }} · {{ config.title }}{% endblock title %}
+{% block content %}
+<section class="wrap prose">
+  <p class="eyebrow">Feno</p>
+  <h1>{{ section.title }}</h1>
+  {{ section.content | safe }}
+  {% if section.pages %}
+  <ul class="doc-list">
+    {% for page in section.pages %}
+    <li><a href="{{ page.permalink }}">{{ page.title }}</a><p>{{ page.description }}</p></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+{% endblock content %}

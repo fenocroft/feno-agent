@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod client;
+mod commands;
 pub mod format;
 mod knowledge;
 pub mod onboarding;

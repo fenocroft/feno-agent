@@ -1,0 +1,1042 @@
+{
+  "generated_at": "2026-12-11T23:58:28-05:00",
+  "plugins": [
+    {
+      "capabilities": {
+        "events": [],
+        "roles": [
+          "tools"
+        ],
+        "supports_live_edits": false
+      },
+      "categories": [
+        "issue-tracker",
+        "documentation"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "JIRA_API_TOKEN": "JIRA_API_TOKEN",
+          "JIRA_URL": "JIRA_URL",
+          "JIRA_USERNAME": "JIRA_USERNAME"
+        },
+        "transport": "stdio"
+      },
+      "description": "Access Jira issues and Confluence pages; includes write operations.",
+      "distribution": {
+        "container_args": [],
+        "kind": "container_stdio",
+        "pending_first_release": true
+      },
+      "homepage": "https://github.com/sooperset/mcp-atlassian",
+      "id": "atlassian",
+      "license": "MIT",
+      "name": "MCP Atlassian",
+      "policy_preset": {
+        "autonomous": [],
+        "deny": [],
+        "readonly_tools": [],
+        "require_approval": [
+          "mcp.atlassian.*"
+        ]
+      },
+      "tier": "verified"
+    },
+    {
+      "capabilities": {
+        "events": [],
+        "roles": [
+          "tools"
+        ],
+        "supports_live_edits": false
+      },
+      "categories": [
+        "search",
+        "web"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "BRAVE_API_KEY": "BRAVE_API_KEY"
+        },
+        "transport": "stdio"
+      },
+      "description": "Search the web and retrieve results through the Brave Search API.",
+      "distribution": {
+        "container_args": [],
+        "kind": "container_stdio",
+        "pending_first_release": true
+      },
+      "homepage": "https://github.com/brave/brave-search-mcp-server",
+      "id": "brave-search",
+      "license": "MIT",
+      "name": "Brave Search MCP",
+      "policy_preset": {
+        "autonomous": [],
+        "deny": [],
+        "readonly_tools": [],
+        "require_approval": [
+          "mcp.brave-search.*"
+        ]
+      },
+      "tier": "verified"
+    },
+    {
+      "capabilities": {
+        "estimated_schema_tokens": 313,
+        "events": [
+          "container.died",
+          "container.unhealthy"
+        ],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "tools",
+          "mcp_events"
+        ],
+        "supports_live_edits": false,
+        "tool_count": 4
+      },
+      "categories": [
+        "monitoring",
+        "operations"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [
+          "XDG_RUNTIME_DIR"
+        ],
+        "required_host_env": {},
+        "transport": "stdio"
+      },
+      "description": "Scoped Podman and Docker container health monitoring and logs.",
+      "distribution": {
+        "apt_package": "feno-mcp-containers",
+        "binary_name": "feno-mcp-containers",
+        "kind": "native_binary",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-containers"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-containers",
+      "id": "containers",
+      "license": "Apache-2.0",
+      "name": "Podman & Docker",
+      "policy_preset": {
+        "autonomous": [
+          "mcp.containers.list_containers",
+          "mcp.containers.inspect_container",
+          "mcp.containers.container_logs"
+        ],
+        "deny": [],
+        "readonly_tools": [
+          "list_containers",
+          "inspect_container",
+          "container_logs"
+        ],
+        "require_approval": [
+          "mcp.containers.restart_container"
+        ]
+      },
+      "repo_slug": "fenocroft/feno-mcp-containers",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "events": [],
+        "roles": [
+          "tools"
+        ],
+        "supports_live_edits": false
+      },
+      "categories": [
+        "documentation",
+        "development"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {},
+        "transport": "stdio"
+      },
+      "description": "Fetch version-specific library documentation and code examples.",
+      "distribution": {
+        "container_args": [],
+        "kind": "container_stdio",
+        "pending_first_release": true
+      },
+      "homepage": "https://github.com/upstash/context7",
+      "id": "context7",
+      "license": "MIT",
+      "name": "Context7",
+      "policy_preset": {
+        "autonomous": [],
+        "deny": [],
+        "readonly_tools": [],
+        "require_approval": [
+          "mcp.context7.*"
+        ]
+      },
+      "tier": "verified"
+    },
+    {
+      "capabilities": {
+        "chat_platform": "discord",
+        "estimated_schema_tokens": 98,
+        "events": [],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "feno_chat",
+          "tools"
+        ],
+        "supports_live_edits": true,
+        "tool_count": 1
+      },
+      "categories": [
+        "chatops"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "DISCORD_BOT_TOKEN": "FENO_DISCORD_BOT_TOKEN"
+        },
+        "transport": "stdio"
+      },
+      "description": "Discord Gateway ChatOps with threaded run status and approvals.",
+      "distribution": {
+        "apt_package": "feno-mcp-discord",
+        "binary_name": "feno-mcp-discord",
+        "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-discord",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-discord"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-discord",
+      "id": "discord",
+      "license": "Apache-2.0",
+      "name": "Discord",
+      "policy_preset": {
+        "autonomous": [
+          "mcp.discord.read_thread_messages"
+        ],
+        "deny": [],
+        "readonly_tools": [
+          "read_thread_messages"
+        ],
+        "require_approval": []
+      },
+      "repo_slug": "fenocroft/feno-mcp-discord",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "estimated_schema_tokens": 760,
+        "events": [
+          "issue.updated",
+          "pull_request.updated",
+          "pull_request.review_submitted",
+          "action_run.completed"
+        ],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "tools",
+          "mcp_events"
+        ],
+        "supports_live_edits": false,
+        "tool_count": 8
+      },
+      "categories": [
+        "git-forge",
+        "issue-tracker",
+        "ci"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "FORGEJO_TOKEN": "FENO_FORGEJO_TOKEN",
+          "FORGEJO_URL": "FENO_FORGEJO_URL"
+        },
+        "transport": "stdio"
+      },
+      "description": "Forgejo and Gitea issues, pull requests, reviews, CI logs and events.",
+      "distribution": {
+        "apt_package": "feno-mcp-forgejo",
+        "binary_name": "feno-mcp-forgejo",
+        "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-forgejo",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-forgejo"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-forgejo",
+      "id": "forgejo",
+      "license": "Apache-2.0",
+      "name": "Forgejo & Gitea",
+      "policy_preset": {
+        "autonomous": [
+          "mcp.forgejo.get_issue",
+          "mcp.forgejo.search_issues",
+          "mcp.forgejo.get_pr",
+          "mcp.forgejo.get_pr_diff",
+          "mcp.forgejo.get_ci_logs"
+        ],
+        "deny": [],
+        "readonly_tools": [
+          "get_issue",
+          "search_issues",
+          "get_pr",
+          "get_pr_diff",
+          "get_ci_logs"
+        ],
+        "require_approval": [
+          "mcp.forgejo.post_comment",
+          "mcp.forgejo.create_or_update_pr",
+          "mcp.forgejo.submit_pr_review"
+        ]
+      },
+      "repo_slug": "fenocroft/feno-mcp-forgejo",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "estimated_schema_tokens": 760,
+        "events": [
+          "issue.labeled",
+          "issue.assigned",
+          "pull_request.updated",
+          "pull_request.review_submitted",
+          "workflow_run.completed"
+        ],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "tools",
+          "mcp_events"
+        ],
+        "supports_live_edits": false,
+        "tool_count": 8
+      },
+      "categories": [
+        "git-forge",
+        "issue-tracker",
+        "ci"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "GITHUB_TOKEN": "FENO_GITHUB_TOKEN"
+        },
+        "transport": "stdio"
+      },
+      "description": "GitHub issues, pull requests, reviews, Actions logs and events.",
+      "distribution": {
+        "apt_package": "feno-mcp-github",
+        "binary_name": "feno-mcp-github",
+        "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-github",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-github"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-github",
+      "id": "github",
+      "license": "Apache-2.0",
+      "name": "GitHub",
+      "policy_preset": {
+        "autonomous": [
+          "mcp.github.get_issue",
+          "mcp.github.search_issues",
+          "mcp.github.get_pr",
+          "mcp.github.get_pr_diff",
+          "mcp.github.get_ci_logs"
+        ],
+        "deny": [],
+        "readonly_tools": [
+          "get_issue",
+          "search_issues",
+          "get_pr",
+          "get_pr_diff",
+          "get_ci_logs"
+        ],
+        "require_approval": [
+          "mcp.github.post_comment",
+          "mcp.github.create_or_update_pr",
+          "mcp.github.submit_pr_review"
+        ]
+      },
+      "repo_slug": "fenocroft/feno-mcp-github",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "estimated_schema_tokens": 760,
+        "events": [
+          "issue.updated",
+          "merge_request.updated",
+          "pipeline.completed"
+        ],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "tools",
+          "mcp_events"
+        ],
+        "supports_live_edits": false,
+        "tool_count": 8
+      },
+      "categories": [
+        "git-forge",
+        "issue-tracker",
+        "ci"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "GITLAB_TOKEN": "FENO_GITLAB_TOKEN"
+        },
+        "transport": "stdio"
+      },
+      "description": "GitLab issues, merge requests, reviews, pipeline logs and events.",
+      "distribution": {
+        "apt_package": "feno-mcp-gitlab",
+        "binary_name": "feno-mcp-gitlab",
+        "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-gitlab",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-gitlab"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-gitlab",
+      "id": "gitlab",
+      "license": "Apache-2.0",
+      "name": "GitLab",
+      "policy_preset": {
+        "autonomous": [
+          "mcp.gitlab.get_issue",
+          "mcp.gitlab.search_issues",
+          "mcp.gitlab.get_pr",
+          "mcp.gitlab.get_pr_diff",
+          "mcp.gitlab.get_ci_logs"
+        ],
+        "deny": [],
+        "readonly_tools": [
+          "get_issue",
+          "search_issues",
+          "get_pr",
+          "get_pr_diff",
+          "get_ci_logs"
+        ],
+        "require_approval": [
+          "mcp.gitlab.post_comment",
+          "mcp.gitlab.create_or_update_pr",
+          "mcp.gitlab.submit_pr_review"
+        ]
+      },
+      "repo_slug": "fenocroft/feno-mcp-gitlab",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "events": [],
+        "roles": [
+          "tools"
+        ],
+        "supports_live_edits": false
+      },
+      "categories": [
+        "observability",
+        "monitoring"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "GRAFANA_SERVICE_ACCOUNT_TOKEN": "GRAFANA_SERVICE_ACCOUNT_TOKEN",
+          "GRAFANA_URL": "GRAFANA_URL"
+        },
+        "transport": "stdio"
+      },
+      "description": "Inspect Grafana dashboards and data sources; upstream also exposes write operations.",
+      "distribution": {
+        "container_args": [
+          "--disable-write"
+        ],
+        "kind": "container_stdio",
+        "pending_first_release": true
+      },
+      "homepage": "https://github.com/grafana/mcp-grafana",
+      "id": "grafana",
+      "license": "Apache-2.0",
+      "name": "Grafana MCP",
+      "policy_preset": {
+        "autonomous": [],
+        "deny": [],
+        "readonly_tools": [],
+        "require_approval": [
+          "mcp.grafana.*"
+        ]
+      },
+      "tier": "verified"
+    },
+    {
+      "capabilities": {
+        "estimated_schema_tokens": 378,
+        "events": [
+          "issue.assigned",
+          "issue.state_changed",
+          "issue.comment_mention"
+        ],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "tools",
+          "mcp_events"
+        ],
+        "supports_live_edits": false,
+        "tool_count": 6
+      },
+      "categories": [
+        "issue-tracker"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "LINEAR_API_KEY": "FENO_LINEAR_API_KEY"
+        },
+        "transport": "stdio"
+      },
+      "description": "Linear issue tracking, workflow updates and events.",
+      "distribution": {
+        "apt_package": "feno-mcp-linear",
+        "binary_name": "feno-mcp-linear",
+        "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-linear",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-linear"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-linear",
+      "id": "linear",
+      "license": "Apache-2.0",
+      "name": "Linear",
+      "policy_preset": {
+        "autonomous": [
+          "mcp.linear.get_issue",
+          "mcp.linear.search_issues",
+          "mcp.linear.list_workflow_states"
+        ],
+        "deny": [],
+        "readonly_tools": [
+          "get_issue",
+          "search_issues",
+          "list_workflow_states"
+        ],
+        "require_approval": [
+          "mcp.linear.post_comment",
+          "mcp.linear.update_issue_state",
+          "mcp.linear.attach_pr_link"
+        ]
+      },
+      "repo_slug": "fenocroft/feno-mcp-linear",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "chat_platform": "matrix",
+        "estimated_schema_tokens": 1,
+        "events": [],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "feno_chat"
+        ],
+        "supports_live_edits": true,
+        "tool_count": 0
+      },
+      "categories": [
+        "chatops"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "MATRIX_ACCESS_TOKEN": "FENO_MATRIX_ACCESS_TOKEN",
+          "MATRIX_HOMESERVER_URL": "FENO_MATRIX_HOMESERVER_URL",
+          "MATRIX_USER_ID": "FENO_MATRIX_USER_ID"
+        },
+        "transport": "stdio"
+      },
+      "description": "Matrix ChatOps with threaded messages and reactions.",
+      "distribution": {
+        "apt_package": "feno-mcp-matrix",
+        "binary_name": "feno-mcp-matrix",
+        "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-matrix",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-matrix"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-matrix",
+      "id": "matrix",
+      "license": "Apache-2.0",
+      "name": "Matrix",
+      "policy_preset": {
+        "autonomous": [],
+        "deny": [],
+        "readonly_tools": [],
+        "require_approval": []
+      },
+      "repo_slug": "fenocroft/feno-mcp-matrix",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "chat_platform": "ntfy",
+        "estimated_schema_tokens": 1,
+        "events": [],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "feno_chat"
+        ],
+        "supports_live_edits": false,
+        "tool_count": 0
+      },
+      "categories": [
+        "chatops"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "NTFY_ACTOR_ID": "FENO_NTFY_ACTOR_ID",
+          "NTFY_INBOUND_TOPIC": "FENO_NTFY_INBOUND_TOPIC",
+          "NTFY_OUTBOUND_TOPIC": "FENO_NTFY_OUTBOUND_TOPIC",
+          "NTFY_TOKEN": "FENO_NTFY_TOKEN",
+          "NTFY_URL": "FENO_NTFY_URL"
+        },
+        "transport": "stdio"
+      },
+      "description": "Bidirectional ntfy notifications and approval actions.",
+      "distribution": {
+        "apt_package": "feno-mcp-ntfy",
+        "binary_name": "feno-mcp-ntfy",
+        "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-ntfy",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-ntfy"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-ntfy",
+      "id": "ntfy",
+      "license": "Apache-2.0",
+      "name": "ntfy",
+      "policy_preset": {
+        "autonomous": [],
+        "deny": [],
+        "readonly_tools": [],
+        "require_approval": []
+      },
+      "repo_slug": "fenocroft/feno-mcp-ntfy",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "events": [],
+        "roles": [
+          "tools"
+        ],
+        "supports_live_edits": false
+      },
+      "categories": [
+        "browser",
+        "automation"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {},
+        "transport": "stdio"
+      },
+      "description": "Browser automation using Playwright; browser actions can modify remote sites.",
+      "distribution": {
+        "container_args": [
+          "--headless",
+          "--isolated"
+        ],
+        "kind": "container_stdio",
+        "pending_first_release": true
+      },
+      "homepage": "https://github.com/microsoft/playwright-mcp",
+      "id": "playwright",
+      "license": "Apache-2.0",
+      "name": "Playwright MCP",
+      "policy_preset": {
+        "autonomous": [],
+        "deny": [],
+        "readonly_tools": [],
+        "require_approval": [
+          "mcp.playwright.*"
+        ]
+      },
+      "tier": "verified"
+    },
+    {
+      "capabilities": {
+        "events": [],
+        "roles": [
+          "tools"
+        ],
+        "supports_live_edits": false
+      },
+      "categories": [
+        "database",
+        "postgres"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "DATABASE_URI": "DATABASE_URI"
+        },
+        "transport": "stdio"
+      },
+      "description": "Inspect PostgreSQL health and run queries in restricted mode; use a least-privilege database role.",
+      "distribution": {
+        "container_args": [
+          "--access-mode=restricted"
+        ],
+        "kind": "container_stdio",
+        "pending_first_release": true
+      },
+      "homepage": "https://github.com/crystaldba/postgres-mcp",
+      "id": "postgres-readonly",
+      "license": "MIT",
+      "name": "Postgres MCP (restricted)",
+      "policy_preset": {
+        "autonomous": [],
+        "deny": [],
+        "readonly_tools": [],
+        "require_approval": [
+          "mcp.postgres-readonly.*"
+        ]
+      },
+      "tier": "verified"
+    },
+    {
+      "capabilities": {
+        "events": [],
+        "roles": [
+          "tools"
+        ],
+        "supports_live_edits": false
+      },
+      "categories": [
+        "search",
+        "web"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "SEARXNG_URL": "SEARXNG_URL"
+        },
+        "transport": "stdio"
+      },
+      "description": "Search and retrieve web content through a trusted SearXNG instance.",
+      "distribution": {
+        "container_args": [],
+        "kind": "container_stdio",
+        "pending_first_release": true
+      },
+      "homepage": "https://github.com/ihor-sokoliuk/mcp-searxng",
+      "id": "searxng",
+      "license": "MIT",
+      "name": "SearXNG MCP",
+      "policy_preset": {
+        "autonomous": [],
+        "deny": [],
+        "readonly_tools": [],
+        "require_approval": [
+          "mcp.searxng.*"
+        ]
+      },
+      "tier": "verified"
+    },
+    {
+      "capabilities": {
+        "estimated_schema_tokens": 364,
+        "events": [
+          "issue.new",
+          "issue.regression"
+        ],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "tools",
+          "mcp_events"
+        ],
+        "supports_live_edits": false,
+        "tool_count": 5
+      },
+      "categories": [
+        "monitoring",
+        "operations"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "SENTRY_AUTH_TOKEN": "FENO_SENTRY_AUTH_TOKEN",
+          "SENTRY_ORG": "FENO_SENTRY_ORG"
+        },
+        "transport": "stdio"
+      },
+      "description": "Sentry and GlitchTip issue triage, exception summaries and events.",
+      "distribution": {
+        "apt_package": "feno-mcp-sentry",
+        "binary_name": "feno-mcp-sentry",
+        "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-sentry",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-sentry"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-sentry",
+      "id": "sentry",
+      "license": "Apache-2.0",
+      "name": "Sentry & GlitchTip",
+      "policy_preset": {
+        "autonomous": [
+          "mcp.sentry.list_issues",
+          "mcp.sentry.get_latest_event",
+          "mcp.sentry.list_issue_hashes_or_events"
+        ],
+        "deny": [],
+        "readonly_tools": [
+          "list_issues",
+          "get_latest_event",
+          "list_issue_hashes_or_events"
+        ],
+        "require_approval": [
+          "mcp.sentry.update_issue_status",
+          "mcp.sentry.post_issue_note"
+        ]
+      },
+      "repo_slug": "fenocroft/feno-mcp-sentry",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "chat_platform": "slack",
+        "estimated_schema_tokens": 77,
+        "events": [],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "feno_chat",
+          "tools"
+        ],
+        "supports_live_edits": true,
+        "tool_count": 1
+      },
+      "categories": [
+        "chatops"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "SLACK_APP_TOKEN": "FENO_SLACK_APP_TOKEN",
+          "SLACK_BOT_TOKEN": "FENO_SLACK_BOT_TOKEN"
+        },
+        "transport": "stdio"
+      },
+      "description": "Slack Socket Mode ChatOps with threaded run status and approvals.",
+      "distribution": {
+        "apt_package": "feno-mcp-slack",
+        "binary_name": "feno-mcp-slack",
+        "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-slack",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-slack"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-slack",
+      "id": "slack",
+      "license": "Apache-2.0",
+      "name": "Slack",
+      "policy_preset": {
+        "autonomous": [
+          "mcp.slack.read_thread"
+        ],
+        "deny": [],
+        "readonly_tools": [
+          "read_thread"
+        ],
+        "require_approval": []
+      },
+      "repo_slug": "fenocroft/feno-mcp-slack",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "estimated_schema_tokens": 333,
+        "events": [
+          "unit.failed",
+          "kernel.oom_kill",
+          "disk.low_space"
+        ],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "tools",
+          "mcp_events"
+        ],
+        "supports_live_edits": false,
+        "tool_count": 5
+      },
+      "categories": [
+        "monitoring",
+        "operations"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [
+          "XDG_RUNTIME_DIR",
+          "PATH",
+          "DBUS_SESSION_BUS_ADDRESS"
+        ],
+        "required_host_env": {},
+        "transport": "stdio"
+      },
+      "description": "Scoped systemd service monitoring, journal queries and host pressure.",
+      "distribution": {
+        "apt_package": "feno-mcp-systemd",
+        "binary_name": "feno-mcp-systemd",
+        "kind": "native_binary",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-systemd"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-systemd",
+      "id": "systemd",
+      "license": "Apache-2.0",
+      "name": "systemd",
+      "policy_preset": {
+        "autonomous": [
+          "mcp.systemd.list_units",
+          "mcp.systemd.unit_status",
+          "mcp.systemd.query_journal",
+          "mcp.systemd.host_pressure"
+        ],
+        "deny": [],
+        "readonly_tools": [
+          "list_units",
+          "unit_status",
+          "query_journal",
+          "host_pressure"
+        ],
+        "require_approval": [
+          "mcp.systemd.restart_unit"
+        ]
+      },
+      "repo_slug": "fenocroft/feno-mcp-systemd",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "chat_platform": "telegram",
+        "estimated_schema_tokens": 1,
+        "events": [],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "feno_chat"
+        ],
+        "supports_live_edits": true,
+        "tool_count": 0
+      },
+      "categories": [
+        "chatops"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "TELEGRAM_BOT_TOKEN": "FENO_TELEGRAM_BOT_TOKEN"
+        },
+        "transport": "stdio"
+      },
+      "description": "Telegram ChatOps over outbound long polling.",
+      "distribution": {
+        "apt_package": "feno-mcp-telegram",
+        "binary_name": "feno-mcp-telegram",
+        "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-telegram",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-telegram"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-telegram",
+      "id": "telegram",
+      "license": "Apache-2.0",
+      "name": "Telegram",
+      "policy_preset": {
+        "autonomous": [],
+        "deny": [],
+        "readonly_tools": [],
+        "require_approval": []
+      },
+      "repo_slug": "fenocroft/feno-mcp-telegram",
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "capabilities": {
+        "chat_platform": "whatsapp",
+        "estimated_schema_tokens": 1,
+        "events": [],
+        "mcp_protocol": "2026-07-28",
+        "roles": [
+          "feno_chat"
+        ],
+        "supports_live_edits": false,
+        "tool_count": 0
+      },
+      "categories": [
+        "chatops"
+      ],
+      "config_template": {
+        "args": [],
+        "env_passthrough": [],
+        "required_host_env": {
+          "WAHA_API_KEY": "FENO_WAHA_API_KEY",
+          "WAHA_SESSION": "FENO_WAHA_SESSION",
+          "WAHA_URL": "FENO_WAHA_URL"
+        },
+        "transport": "stdio"
+      },
+      "description": "WhatsApp ChatOps through WAHA or the Meta Cloud API.",
+      "distribution": {
+        "apt_package": "feno-mcp-whatsapp",
+        "binary_name": "feno-mcp-whatsapp",
+        "kind": "native_binary",
+        "oci_repository": "ghcr.io/fenocroft/feno-mcp-whatsapp",
+        "pending_first_release": true,
+        "rpm_package": "feno-mcp-whatsapp"
+      },
+      "homepage": "https://github.com/fenocroft/feno-mcp-whatsapp",
+      "id": "whatsapp",
+      "license": "Apache-2.0",
+      "name": "WhatsApp",
+      "policy_preset": {
+        "autonomous": [],
+        "deny": [],
+        "readonly_tools": [],
+        "require_approval": []
+      },
+      "repo_slug": "fenocroft/feno-mcp-whatsapp",
+      "tier": "official",
+      "version": "0.1.0"
+    }
+  ],
+  "schema_version": 1
+}

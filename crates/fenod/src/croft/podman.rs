@@ -360,6 +360,7 @@ struct PrimaryCroftInstance {
     netns_bridge: Option<Child>,
     native_child: Option<Child>,
     spawned_container: bool,
+    skill_mounts: Vec<(PathBuf, String)>,
 }
 
 struct EphemeralWorkerInstance {
@@ -375,6 +376,7 @@ struct EphemeralWorkerInstance {
 struct AgentCroftSlot {
     agent_id: String,
     config: CroftConfig,
+    agent: AgentConfig,
     /// Serializes all `Mutating` runs and lazy primary container lifecycle for this agent.
     primary_mutex: Mutex<()>,
     primary_instance: Mutex<Option<PrimaryCroftInstance>>,
@@ -391,6 +393,18 @@ struct AgentCroftSlot {
     local_endpoint: StdRwLock<Option<CroftEndpoint>>,
 }
 
+fn append_skill_mounts(argv: &mut Vec<String>, skills: &[(PathBuf, String)]) -> Result<()> {
+    for (source, target) in skills {
+        let source = source.to_str().context("skill mount path must be UTF-8")?;
+        if source.contains(':') {
+            bail!("skill mount path contains ':': {source}");
+        }
+        argv.push("--volume".into());
+        argv.push(format!("{source}:{target}:ro,nosuid,nodev"));
+    }
+    Ok(())
+}
+
 /// Manages persistent primary crofts (`Mutating`) and ephemeral read-only worker crofts (`Readonly`)
 /// across zero-image OS-native sandboxes (`bwrap` / Seatbelt), rootless Podman (`crun`) containers,
 /// and `libkrun` (`krun`) KVM MicroVMs.
@@ -398,6 +412,7 @@ pub struct PodmanCroftManager {
     workspace_root: PathBuf,
     socket_dir: PathBuf,
     guest_binary_path: Option<PathBuf>,
+    platform_paths: feno_protocol::paths::PlatformPaths,
     agents: HashMap<String, Arc<AgentCroftSlot>>,
     runner: Arc<dyn CommandRunner>,
     dns_resolver: Arc<dyn DnsResolver>,
@@ -444,7 +459,8 @@ impl PodmanCroftManager {
             let max_workers = agent.croft.max_ephemeral_workers.max(1);
             let slot = Arc::new(AgentCroftSlot {
                 agent_id: agent.id.clone(),
-                config: agent.croft,
+                config: agent.croft.clone(),
+                agent: agent.clone(),
                 primary_mutex: Mutex::new(()),
                 primary_instance: Mutex::new(None),
                 ephemeral_semaphore: Arc::new(Semaphore::new(max_workers)),
@@ -468,6 +484,7 @@ impl PodmanCroftManager {
             workspace_root,
             socket_dir,
             guest_binary_path: None,
+            platform_paths: feno_protocol::paths::PlatformPaths::discover(),
             agents,
             runner: Arc::new(SystemCommandRunner),
             dns_resolver: Arc::new(SystemDnsResolver),
@@ -482,6 +499,11 @@ impl PodmanCroftManager {
             active_primary: AtomicUsize::new(0),
             active_ephemeral: AtomicUsize::new(0),
         })
+    }
+
+    pub fn with_platform_paths(mut self, paths: feno_protocol::paths::PlatformPaths) -> Self {
+        self.platform_paths = paths;
+        self
     }
 
     pub fn with_guest_binary_path(mut self, binary: &Path) -> Result<Self> {
@@ -651,7 +673,7 @@ impl PodmanCroftManager {
         let cache_dir = self.agent_cache_dir(&slot.agent_id);
         let ipc_dir = self.primary_ipc_dir(&slot.agent_id);
 
-        build_native_run_spec(
+        let mut spec = build_native_run_spec(
             platform,
             instance_name,
             &slot.config,
@@ -661,7 +683,9 @@ impl PodmanCroftManager {
             &cache_dir,
             &ipc_dir,
             proxy_endpoint,
-        )
+        )?;
+        spec.add_skill_mounts(&self.skill_mounts(slot, RunMode::Mutating)?);
+        Ok(spec)
     }
 
     fn build_ephemeral_native_run_spec_with_proxy(
@@ -679,7 +703,7 @@ impl PodmanCroftManager {
         let cache_dir = self.agent_cache_dir(&slot.agent_id);
         let ipc_dir = self.ephemeral_ipc_dir(&slot.agent_id, run_id);
 
-        build_native_run_spec(
+        let mut spec = build_native_run_spec(
             platform,
             instance_name,
             &slot.config,
@@ -689,7 +713,9 @@ impl PodmanCroftManager {
             &cache_dir,
             &ipc_dir,
             proxy_endpoint,
-        )
+        )?;
+        spec.add_skill_mounts(&self.skill_mounts(slot, RunMode::Readonly)?);
+        Ok(spec)
     }
 
     fn default_proxy_spec_for(&self, slot: &AgentCroftSlot) -> Option<ProxyEndpointSpec> {
@@ -859,6 +885,7 @@ impl PodmanCroftManager {
             argv.push("--volume".to_string());
             argv.push(format!("{}:/run/feno:rw", ipc.display()));
         }
+        append_skill_mounts(&mut argv, &self.skill_mounts(slot, RunMode::Mutating)?)?;
 
         append_guest_entrypoint_args(
             &mut argv,
@@ -919,6 +946,7 @@ impl PodmanCroftManager {
             argv.push("--volume".to_string());
             argv.push(format!("{}:/run/feno:rw", ipc.display()));
         }
+        append_skill_mounts(&mut argv, &self.skill_mounts(slot, RunMode::Readonly)?)?;
 
         append_guest_entrypoint_args(
             &mut argv,
@@ -1321,10 +1349,8 @@ impl PodmanCroftManager {
 
     /// Ensures the agent's persistent primary croft is running and healthy.
     /// Caller MUST hold `slot.primary_mutex`.
-    async fn ensure_primary_transport(
-        &self,
-        slot: &AgentCroftSlot,
-    ) -> Result<Arc<CroftTransport>> {
+    async fn ensure_primary_transport(&self, slot: &AgentCroftSlot) -> Result<Arc<CroftTransport>> {
+        let skill_mounts = self.skill_mounts(slot, RunMode::Mutating)?;
         let mut inst_guard = slot.primary_instance.lock().await;
         if let Some(mut existing) = inst_guard.take() {
             let bridge_alive = existing
@@ -1337,6 +1363,7 @@ impl PodmanCroftManager {
                 .is_none_or(|c| matches!(c.try_wait(), Ok(None)));
             if bridge_alive
                 && native_alive
+                && existing.skill_mounts == skill_mounts
                 && existing
                     .transport
                     .ping(Duration::from_secs(2).min(self.startup_timeout))
@@ -1377,6 +1404,7 @@ impl PodmanCroftManager {
                 netns_bridge: None,
                 native_child: None,
                 spawned_container: false,
+                skill_mounts,
             });
             self.active_primary.fetch_add(1, Ordering::AcqRel);
             return Ok(transport);
@@ -1414,6 +1442,7 @@ impl PodmanCroftManager {
                 netns_bridge: None,
                 native_child: Some(native_child),
                 spawned_container: false,
+                skill_mounts,
             });
             self.active_primary.fetch_add(1, Ordering::AcqRel);
             return Ok(transport);
@@ -1432,9 +1461,14 @@ impl PodmanCroftManager {
             netns_bridge,
             native_child: None,
             spawned_container: true,
+            skill_mounts,
         });
         self.active_primary.fetch_add(1, Ordering::AcqRel);
         Ok(transport)
+    }
+
+    fn skill_mounts(&self, slot: &AgentCroftSlot, mode: RunMode) -> Result<Vec<(PathBuf, String)>> {
+        crate::skills::trusted_mounts(&self.platform_paths, &slot.agent, mode)
     }
 
     /// Looks up or spawns the ephemeral read-only worker sandbox/container for `(slot, run_id)`.
@@ -2056,6 +2090,9 @@ mod tests {
             mcp: vec![],
             mcp_events: vec![],
             routines: vec![],
+            skills: feno_protocol::skills::default_skills(),
+            allow_repo_skills: true,
+            memory: Default::default(),
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into(), "search.*".into(), "shell.*".into()],

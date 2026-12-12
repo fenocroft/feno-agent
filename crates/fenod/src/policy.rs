@@ -115,7 +115,7 @@ impl PolicyEvaluator for GlobPolicyEvaluator {
 
         // WP-10 Hard Invariant #3: `routines.propose` MUST ALWAYS require human approval
         // even if `autonomous = ["*"]` or `autonomous = ["routines.*"]`.
-        if tool_name == HOST_TOOL_ROUTINES_PROPOSE {
+        if matches!(tool_name, HOST_TOOL_ROUTINES_PROPOSE | "skills.propose") {
             return (
                 PolicyDecision::RequireApproval,
                 summarize_tool_risk(tool_name, args),
@@ -145,11 +145,17 @@ impl PolicyEvaluator for GlobPolicyEvaluator {
 
         if matches!(
             tool_name,
-            HOST_TOOL_ROUTINES_LIST | HOST_TOOL_ROUTINES_SET_CURSOR
+            HOST_TOOL_ROUTINES_LIST
+                | HOST_TOOL_ROUTINES_SET_CURSOR
+                | "skills.list"
+                | "skills.activate"
+                | "skills.read_reference"
+                | "memory.search"
+                | "memory.search_episodes"
         ) {
             return (
                 PolicyDecision::Autonomous,
-                format!("built-in routine tool '{tool_name}' allowed autonomously"),
+                format!("built-in host tool '{tool_name}' allowed autonomously"),
             );
         }
 
@@ -886,6 +892,14 @@ pub fn is_host_tool(tool_name: &str) -> bool {
         "git.history"
             | "memory.search_docs"
             | "memory.upsert_note"
+            | "memory.search"
+            | "memory.search_episodes"
+            | "memory.upsert"
+            | "memory.archive"
+            | "skills.list"
+            | "skills.activate"
+            | "skills.read_reference"
+            | "skills.propose"
             | "git.remote.push_branch"
             | "scm.open_pull_request"
             | HOST_TOOL_WATCH_AND_SLEEP
@@ -983,6 +997,8 @@ pub fn host_tool_specs(mode: RunMode) -> Vec<ToolSpec> {
         },
     ];
 
+    specs.extend(crate::memory::tool_specs());
+    specs.extend(crate::skills::tool_specs());
     if mode == RunMode::Mutating {
         specs.push(ToolSpec {
             name: "memory.upsert_note".to_string(),
@@ -1090,6 +1106,7 @@ pub struct HostAndCroftToolRouter {
     scm: Arc<dyn ScmProvider>,
     workspace_root: PathBuf,
     agent_repos: HashMap<String, Vec<RepoConfig>>,
+    agents: Vec<AgentConfig>,
     agent_mcp: HashMap<String, Vec<AgentMcpAttachment>>,
     agent_event_plugins: HashMap<String, Vec<String>>,
     mcp_plugins: Option<Arc<McpPluginManager>>,
@@ -1124,6 +1141,7 @@ impl HostAndCroftToolRouter {
             scm,
             workspace_root,
             agent_repos,
+            agents: agents.to_vec(),
             agent_mcp,
             agent_event_plugins,
             mcp_plugins: None,
@@ -1357,38 +1375,6 @@ impl HostAndCroftToolRouter {
             .collect();
 
         Ok(serde_json::to_string_pretty(&items)?)
-    }
-
-    async fn exec_memory_upsert_note(&self, ctx: &ToolCallContext, args: &Value) -> Result<String> {
-        let topic = args
-            .get("topic")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("memory.upsert_note requires a non-empty 'topic' string"))?;
-        let body = args
-            .get("body")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("memory.upsert_note requires a 'body' string"))?;
-        let pinned = args
-            .get("pinned")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-        let note_id = self
-            .store
-            .upsert_agent_note(&ctx.agent_id, topic, body, pinned)
-            .await?;
-
-        let out = serde_json::to_string(&json!({
-            "note_id": note_id,
-            "topic": topic,
-            "pinned": pinned,
-        }))?;
-        self.store
-            .record_tool_receipt(&ctx.run_id, &ctx.call_id, "memory.upsert_note", &out, false)
-            .await?;
-        Ok(out)
     }
 
     async fn exec_git_push_branch(&self, ctx: &ToolCallContext, args: &Value) -> Result<String> {
@@ -1674,7 +1660,29 @@ impl ToolRouter for HostAndCroftToolRouter {
         match tool_name {
             "git.history" => self.exec_git_history(ctx, args).await,
             "memory.search_docs" => self.exec_memory_search_docs(ctx, args).await,
-            "memory.upsert_note" => self.exec_memory_upsert_note(ctx, args).await,
+            "memory.upsert_note"
+            | "memory.search"
+            | "memory.search_episodes"
+            | "memory.upsert"
+            | "memory.archive" => {
+                let budgets: Vec<_> = self
+                    .agents
+                    .iter()
+                    .map(crate::memory::CoreBudget::from_agent)
+                    .collect();
+                crate::memory::dispatch(&self.store, ctx, tool_name, args, &budgets).await
+            }
+            "skills.list" | "skills.activate" | "skills.read_reference" | "skills.propose" => {
+                let primary = primary_workspace_dir(&self.workspace_root, &ctx.agent_id);
+                let workspace = ctx.readonly_worktree.as_deref().unwrap_or(&primary);
+                let native_macos = cfg!(target_os = "macos")
+                    && self.agents.iter().any(|agent| {
+                        agent.id == ctx.agent_id
+                            && agent.croft.kind == feno_protocol::CroftKind::Native
+                    });
+                crate::skills::dispatch(&self.store, ctx, tool_name, args, workspace, native_macos)
+                    .await
+            }
             "git.remote.push_branch" => self.exec_git_push_branch(ctx, args).await,
             "scm.open_pull_request" => self.exec_scm_open_pr(ctx, args).await,
             HOST_TOOL_ROUTINES_LIST => exec_routines_list(&self.store, ctx, args).await,
@@ -1987,6 +1995,9 @@ mod tests {
             mcp: vec![],
             mcp_events: vec![],
             routines: vec![],
+            skills: feno_protocol::skills::default_skills(),
+            allow_repo_skills: true,
+            memory: Default::default(),
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["*".into()],
@@ -2062,10 +2073,18 @@ mod tests {
             vec![
                 "fs.read_range",
                 "git.history",
+                "memory.archive",
+                "memory.search",
                 "memory.search_docs",
+                "memory.search_episodes",
+                "memory.upsert",
                 "routines.list",
                 "routines.propose",
                 "routines.set_cursor",
+                "skills.activate",
+                "skills.list",
+                "skills.propose",
+                "skills.read_reference",
             ]
         );
 
@@ -2078,12 +2097,20 @@ mod tests {
                 "fs.read_range",
                 "git.history",
                 "git.remote.push_branch",
+                "memory.archive",
+                "memory.search",
                 "memory.search_docs",
+                "memory.search_episodes",
+                "memory.upsert",
                 "memory.upsert_note",
                 "routines.list",
                 "routines.propose",
                 "routines.set_cursor",
                 "scm.open_pull_request",
+                "skills.activate",
+                "skills.list",
+                "skills.propose",
+                "skills.read_reference",
             ]
         );
 

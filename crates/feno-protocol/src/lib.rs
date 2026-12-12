@@ -4,8 +4,10 @@ pub mod chat;
 pub mod config;
 pub mod mcp;
 pub mod mcp_events;
+pub mod memory;
 pub mod paths;
 pub mod routines;
+pub mod skills;
 
 pub use api::*;
 pub use canonical::*;

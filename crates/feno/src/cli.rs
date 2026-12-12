@@ -6,6 +6,7 @@ use crate::{
         format_post_event, format_routine_detail, format_routine_mutation, format_routine_summary,
         format_routines_list, format_run_detail, format_runs_list, format_steer,
     },
+    knowledge::{MemoryCommands, SkillCommands},
     onboarding::{run_doctor, run_init},
     service::{self, ServiceAction},
 };
@@ -206,6 +207,16 @@ pub enum Commands {
     Routine {
         #[command(subcommand)]
         action: RoutineCommands,
+    },
+    /// Discover, inspect, and install skill packs.
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommands,
+    },
+    /// Search, pin, and review durable memory.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCommands,
     },
 }
 
@@ -483,6 +494,14 @@ where
         }
         Commands::Routine { action } => {
             execute_routine_command(client, action, json_mode, out).await?;
+        }
+        Commands::Skill { action } => {
+            let value = action.execute(client).await?;
+            write_output(out, json_mode, &value, crate::knowledge::format_skills)?;
+        }
+        Commands::Memory { action } => {
+            let value = action.execute(client).await?;
+            write_output(out, json_mode, &value, crate::knowledge::format_memory)?;
         }
     }
 

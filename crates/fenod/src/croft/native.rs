@@ -89,6 +89,47 @@ pub struct NativeRunSpec {
     pub proxy_endpoint: Option<ProxyEndpointSpec>,
 }
 
+impl NativeRunSpec {
+    pub(crate) fn add_skill_mounts(&mut self, skills: &[(PathBuf, String)]) {
+        match self.platform {
+            NativePlatformKind::LinuxBubblewrap => {
+                let mount_at = self
+                    .bwrap_argv
+                    .iter()
+                    .position(|arg| arg == "--chdir")
+                    .expect("native croft specifies a working directory");
+                let outer_at = self.argv.len() - self.bwrap_argv.len() + mount_at;
+                let args: Vec<_> = skills
+                    .iter()
+                    .flat_map(|(host, guest)| {
+                        [
+                            "--ro-bind".to_owned(),
+                            host.display().to_string(),
+                            guest.clone(),
+                        ]
+                    })
+                    .collect();
+                self.bwrap_argv
+                    .splice(mount_at..mount_at, args.iter().cloned());
+                self.argv.splice(outer_at..outer_at, args);
+            }
+            NativePlatformKind::MacosSeatbelt => {
+                if let Some(profile) = &mut self.seatbelt_profile {
+                    use std::fmt::Write;
+                    for (host, _) in skills {
+                        let _ = writeln!(
+                            profile,
+                            "(deny file-write* (subpath \"{}\"))",
+                            escape_sbpl_path(host)
+                        );
+                    }
+                    self.argv[1] = profile.clone();
+                }
+            }
+        }
+    }
+}
+
 /// Returns `true` if `path` exists on disk as a regular file with executable permissions.
 pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {

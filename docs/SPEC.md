@@ -343,8 +343,8 @@ CREATE INDEX IF NOT EXISTS idx_steering_pending
 * **Prefix Determinism:**
   1. Sort `Vec<ToolSpec>` alphabetically by `ToolSpec.name` and recursively canonicalize `json_schema` keys via `BTreeMap`.
   2. Assemble prompt prefix strictly as:
-     * Block A (Static): `system_instructions` + `\n\n# Repository Map\n` + `repomap_text`.
-     * Block B (Semi-Static): Pinned `agent_notes` + `runs.goal_summary`.
+      * Block A (Static): `system_instructions` + `\n\n# Repository Map\n` + `repomap_text` + the frozen, sorted skill catalog.
+      * Block B (Semi-Static): Frozen trusted and pinned core memory + `runs.goal_summary`.
      * Block C (Dynamic): Uncompacted `run_steps` ordered by `seq ASC`.
   3. On **Anthropic**, emit `cache_control: {"type": "ephemeral"}` on the final tool in `tools`, on Block A, and on Block B.
   4. On **OpenAI / vLLM / llama.cpp**, emit Block A + Block B as the leading `system` message and pass `prompt_cache_key = format!("feno:{}:{}", agent_id, static_prefix_sha)`.
@@ -385,7 +385,7 @@ Implement behind `#[async_trait] pub trait ContextProvider: Send + Sync` so `sql
    * Parse `.rs`, `.go`, `.ts`/`.tsx`, `.py` blobs using compiled-in `tree-sitter` grammars to extract `(definitions: Vec<Symbol>, identifiers_referenced: HashSet<String>)`.
    * Score files/symbols by incoming cross-file identifier reference count.
    * Format top-ranked file paths and exported signatures (structs, traits, functions, methods—no bodies) up to `repomap_token_budget` (~4 chars/token heuristic), sorted deterministically by `(file_path, line_number)` after top-K selection so prefix bytes stay stable.
-3. **FTS5 Docs & Notes (`fts.rs`):** Index files matching `docs_globs` from the mirror `HEAD` plus `agent_notes` into `fts_documents`. Expose host tool `memory.search_docs` running `SELECT path_or_topic, snippet(fts_documents, 3, '»', '«', '…', 32) FROM fts_documents WHERE fts_documents MATCH ?1 AND owner_id IN (?2, ?3) ORDER BY bm25(fts_documents) LIMIT 10`.
+3. **FTS5 Docs & Memory:** Index files matching `docs_globs` from the mirror `HEAD` into `fts_documents`. [WP-12](work-packages/WP-12-skills-and-memory.md) adds active trusted memory facts and episodic run summaries in distinct FTS5 namespaces. Quarantined, rejected, archived, and superseded facts are excluded from the active fact index.
 
 ### 5.5 Execution Loop, Steering & Approval Recovery (`crates/fenod/src/orchestrator.rs`)
 Each step iteration in `execute_run` performs these operations in exact order:
@@ -416,6 +416,13 @@ Bind `axum` router to `control_unix_socket` (`0600`) and optionally `control_tcp
 | `/v1/runs/{id}/cancel` | `POST` | Trips run `CancellationToken`, sends MCP `notifications/cancelled` to `feno-croft`, sets `CANCELLED`. |
 | `/v1/approvals` | `GET` | Lists `PENDING` approvals across all agents (including git diff preview when applicable). |
 | `/v1/approvals/{id}/decide` | `POST` | Body: `{"decision": "APPROVED" \| "DENIED", "decided_by": "cli", "note": "..."}`. Updates `approvals`, flips `runs.state` from `WAITING_APPROVAL` -> `QUEUED`, and signals `Orchestrator` `Notify`. |
+| `/v1/skills` | `GET` | List skill manifests and sandbox paths; optional `?agent=<id>`. |
+| `/v1/skills/{name}` | `GET` | Inspect a manifest, instructions, scripts, and references. |
+| `/v1/skills/install` | `POST` | Body: `{"source": "https://… or /absolute/daemon/local/path"}`. Install a validated user skill pack. |
+| `/v1/memory` | `GET` | List memory; optional `scope`, `pinned`, and `quarantined` filters. |
+| `/v1/memory/search` | `GET` | Search trusted active facts by `query`, with optional `limit`. |
+| `/v1/memory/history` | `GET` | List versions and supersession links for a `scope` and `topic`. |
+| `/v1/memory/{id}/{action}` | `POST` | Review an entry with `approve`, `reject`, `pin`, or `unpin`. |
 
 **`feno` CLI v1 Subcommands:**
 * `feno status`

@@ -395,6 +395,9 @@ fn sample_agent_config(id: &str, announce_channels: Vec<String>) -> AgentConfig 
         mcp: vec![],
         mcp_events: vec![],
         routines: vec![],
+        skills: feno_protocol::skills::default_skills(),
+        allow_repo_skills: true,
+        memory: Default::default(),
         chat: AgentChatRouteConfig {
             announce_channels,
             mention_approvers_on_gate: true,

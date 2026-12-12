@@ -190,6 +190,14 @@ The **Routine Engine** (`WP-10`) binds scheduled timers and inbound events (`git
 * **Zero-Token Predicate Filters & Partitioned Debounce Coalescing:** JSON dot-path predicates (`eq`, `ne`, `in` with glob matching, `contains`, 64 KiB bounded-DFA `matches`, `exists`) evaluate in Rust at 0 token cost before consulting `gate_model` or spawning a `feno-croft` sandbox. Matching bursts coalesce per templated `partition_key` inside `routine_batches` up to `debounce_ms` / `max_batch_wait_ms` and arbitrate active runs via `queue`, `forbid`, `steer_active`, `cancel_previous`, or `parallel` (`readonly` routines only).
 * **Untrusted Event Isolation, Monotonic `allow_only` Narrowing & Circuit Breaking:** Scalar template variables (`{{ event.data.* }}`) strip control bytes, newlines, and XML/HTML tags while raw payloads render exclusively inside `<untrusted_event_batch>` blocks. `[policy_override] allow_only` globs monotonically narrow (never escalate) the parent agent's `[agents.policy]`, agent-created proposals via `routines.propose` enter `PENDING_APPROVAL` behind human approval gates, and `routines.set_cursor` watermarks promote transactionally only on `COMPLETED` runs while `max_consecutive_failures` trips an automatic `ERROR` circuit breaker.
 
+### Skills and Memory
+
+Put a `SKILL.md` with `name` and `description` frontmatter in a directory under the feno config directory's `skills/` folder. YAML (`---`) and TOML (`+++`) are supported, along with optional `scripts/` and `references/` containing regular files. `feno skill install` copies a local skill pack or clones an HTTPS Git repository. When using a remote daemon, pass an absolute path on the daemon host or an HTTPS URL.
+
+The agent gets a compact catalog and loads instructions with `skills.activate`. Installed skill scripts run in the croft from read-only mounts on Linux. Repo skills under `.feno/skills/` use the existing worktree sandbox, are labeled untrusted, and cannot shadow installed packs. `agents.skills` filters skill slugs; `allow_repo_skills = false` disables repo discovery. Agent-proposed packs show their full diff in the approval queue.
+
+Trusted pinned facts enter the next run's core memory. Archival facts are searchable and versioned; past compaction checkpoints and completed-run outcomes are searchable through `memory.search_episodes`. Writes from untrusted runs enter quarantine until an operator approves them. After upgrading from `agent_notes`, use `feno memory ls --quarantined` to review migrated notes, then pin any approved facts that belong in core memory.
+
 ### Signed Forge Webhooks & Multi-Forge PR/MR Creation
 
 `fenod` natively integrates with **GitHub**, **Forgejo** / **Gitea**, and **GitLab** without ever exposing credentials or webhook secrets inside `feno-croft`:
@@ -251,6 +259,15 @@ feno routine fire weekday-audit --dry-run --event-json '{"data":{"draft":false,"
 feno routine pause weekday-audit
 feno routine resume weekday-audit
 feno routine rm weekday-audit
+
+# Install or inspect a skill pack and review quarantined memory
+feno skill install ./skills/build-check
+feno skill ls --agent core-maintainer
+feno skill inspect build-check
+feno memory search "build command"
+feno memory ls --quarantined
+feno memory approve <MEMORY_ID>
+feno memory pin <MEMORY_ID>
 
 # Launch the interactive full-screen terminal dashboard
 feno tui

@@ -49,6 +49,28 @@ async fn run_git_string(cwd: Option<&Path>, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&bytes).trim().to_string())
 }
 
+pub(crate) async fn matches_watched_branch(mirror: &Path, branches: &[String], head: &str) -> bool {
+    for branch in branches {
+        let branch = branch.trim();
+        if !branch.is_empty()
+            && run_git_string(
+                Some(mirror),
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}^{{commit}}"),
+                ],
+            )
+            .await
+            .is_ok_and(|sha| sha == head)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn mirror_dir_for_repo(mirror_root: &Path, repo_id: &str) -> PathBuf {
     mirror_root.join(format!("{repo_id}.git"))
 }

@@ -23,8 +23,9 @@ use crate::{
 use anyhow::{Context, Result, anyhow};
 use feno_protocol::{
     AgentConfig, CanonicalTurn, ConcurrencyMode, ContentBlock, ContextPayload, FenoConfig,
-    FireRoutineRequest, FireRoutineResponse, MisfirePolicy, RoutineStatus, RunMode, RunStreamEvent,
-    TriageBehavior, TriggerSpec, clamp_run_mode, compute_next_cron_fire_ms, expand_path,
+    FireRoutineRequest, FireRoutineResponse, MisfirePolicy, RoutineOrigin, RoutineStatus, RunMode,
+    RunStreamEvent, TriageBehavior, TriggerSpec, clamp_run_mode, compute_next_cron_fire_ms,
+    expand_path,
 };
 use serde_json::Value;
 use std::{
@@ -554,6 +555,13 @@ impl RoutineEngine {
         }
 
         let mut batch = batch;
+        let scheduled_only = batch.event_count == batch.events.len() as i64
+            && !batch.events.is_empty()
+            && batch.events.iter().all(|event| {
+                event.event_id.starts_with("sched-")
+                    && (event.source_label.starts_with("cron:")
+                        || event.source_label.starts_with("interval:"))
+            });
         let schedule = batch
             .events
             .iter()
@@ -599,6 +607,7 @@ impl RoutineEngine {
             now_ms,
             outcome,
             true,
+            scheduled_only,
         )
         .await?;
         Ok(())
@@ -616,6 +625,7 @@ impl RoutineEngine {
         now_ms: i64,
         outcome: &mut RoutineTickOutcome,
         consume_batch: bool,
+        trusted_trigger: bool,
     ) -> Result<Option<String>> {
         let effective_mode = events
             .iter()
@@ -697,6 +707,7 @@ impl RoutineEngine {
                             &author,
                             &steer_text,
                             consume_batch.then_some((&routine.id, partition_key)),
+                            !trusted_trigger,
                         )
                         .await?;
 
@@ -762,6 +773,8 @@ impl RoutineEngine {
             .policy_override
             .as_ref()
             .and_then(|ov| ov.notify_channels.as_deref());
+        let trusted_origin =
+            trusted_trigger && matches!(routine.origin, RoutineOrigin::File | RoutineOrigin::Toml);
 
         let run_id = self
             .store
@@ -781,6 +794,7 @@ impl RoutineEngine {
                 notify_channels,
                 fired_at_ms: now_ms,
                 consume_batch,
+                trusted_origin,
             })
             .await?;
 
@@ -910,6 +924,7 @@ impl RoutineEngine {
                 now_ms,
                 &mut outcome,
                 false,
+                events.is_empty(),
             )
             .await?;
 

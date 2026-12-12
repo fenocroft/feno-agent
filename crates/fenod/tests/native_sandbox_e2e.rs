@@ -126,6 +126,9 @@ fn native_agent_config(id: &str, network_mode: NetworkMode, image: &str) -> Agen
         mcp: vec![],
         mcp_events: vec![],
         routines: vec![],
+        skills: feno_protocol::skills::default_skills(),
+        allow_repo_skills: true,
+        memory: Default::default(),
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["fs.*".into(), "search.*".into(), "shell.*".into()],

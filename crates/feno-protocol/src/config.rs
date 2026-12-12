@@ -175,6 +175,12 @@ pub struct AgentConfig {
     pub mcp_events: Vec<AgentMcpEventSourceConfig>,
     #[serde(default)]
     pub routines: Vec<RoutineSpec>,
+    #[serde(default = "crate::skills::default_skills")]
+    pub skills: Vec<String>,
+    #[serde(default = "crate::memory::default_true")]
+    pub allow_repo_skills: bool,
+    #[serde(default)]
+    pub memory: crate::memory::MemoryConfig,
     #[serde(default)]
     pub chat: AgentChatRouteConfig,
     pub policy: PolicyConfig,

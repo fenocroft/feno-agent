@@ -30,8 +30,10 @@ const V1_SCHEMA_SQL: &str = include_str!("../../../migrations/0001_v1_schema.sql
 const V2_CHAT_SCHEMA_SQL: &str = include_str!("../../../migrations/0002_chat_channels.sql");
 const V3_MCP_EVENTS_SCHEMA_SQL: &str = include_str!("../../../migrations/0003_mcp_events.sql");
 const V4_ROUTINES_SCHEMA_SQL: &str = include_str!("../../../migrations/0004_routines.sql");
+const V5_SKILLS_MEMORY_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0005_skills_and_memory.sql");
 
-fn next_monotonic_ulid() -> String {
+pub(crate) fn next_monotonic_ulid() -> String {
     static GEN: OnceLock<Mutex<UlidGenerator>> = OnceLock::new();
     let mutex = GEN.get_or_init(|| Mutex::new(UlidGenerator::new()));
     let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
@@ -43,8 +45,9 @@ fn next_monotonic_ulid() -> String {
 
 #[derive(Clone)]
 pub struct StateStore {
-    writer: SqlitePool,
-    reader: SqlitePool,
+    pub(crate) writer: SqlitePool,
+    pub(crate) reader: SqlitePool,
+    paths: feno_protocol::paths::PlatformPaths,
     _temp_cleanup: Option<Arc<TempDbCleanup>>,
 }
 
@@ -364,6 +367,7 @@ pub struct CreateRoutineRunSpec<'a> {
     pub notify_channels: Option<&'a [String]>,
     pub fired_at_ms: i64,
     pub consume_batch: bool,
+    pub trusted_origin: bool,
 }
 
 /// Parses and validates a `routines.propose` JSON argument object, pinning `agent_id` to
@@ -415,7 +419,7 @@ pub fn compute_safe_compaction_split(steps: &[ActiveStep], keep_tail: usize) -> 
     Some(split_idx)
 }
 
-fn sanitize_fts5_query(raw: &str) -> Option<String> {
+pub(crate) fn sanitize_fts5_query(raw: &str) -> Option<String> {
     let terms: Vec<String> = raw
         .split_whitespace()
         .map(|tok| {
@@ -548,6 +552,18 @@ impl StateStore {
             .await
             .context("failed to apply v4 routines SQLite schema")?;
 
+        let mut tx = writer.begin().await?;
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut *tx)
+            .await?;
+        if version < 5 {
+            sqlx::raw_sql(V5_SKILLS_MEMORY_SCHEMA_SQL)
+                .execute(&mut *tx)
+                .await
+                .context("failed to apply v5 skills and memory SQLite schema")?;
+        }
+        tx.commit().await?;
+
         // Automatically upgrade pre-existing state.db files created before `diff_preview` existed.
         let _ = sqlx::query("ALTER TABLE approvals ADD COLUMN diff_preview TEXT")
             .execute(&writer)
@@ -562,8 +578,18 @@ impl StateStore {
         Ok(Self {
             writer,
             reader,
+            paths: feno_protocol::paths::PlatformPaths::discover(),
             _temp_cleanup: None,
         })
+    }
+
+    pub fn with_platform_paths(mut self, paths: feno_protocol::paths::PlatformPaths) -> Self {
+        self.paths = paths;
+        self
+    }
+
+    pub fn platform_paths(&self) -> &feno_protocol::paths::PlatformPaths {
+        &self.paths
     }
 
     /// Opens an isolated temporary file-backed SQLite WAL store (suitable for tests so both the
@@ -726,14 +752,26 @@ impl StateStore {
         dedupe_key: &str,
         payload_json: &str,
     ) -> Result<(String, bool)> {
+        self.insert_event_with_origin(agent_id, source, dedupe_key, payload_json, false)
+            .await
+    }
+
+    pub(crate) async fn insert_event_with_origin(
+        &self,
+        agent_id: &str,
+        source: &str,
+        dedupe_key: &str,
+        payload_json: &str,
+        trusted_origin: bool,
+    ) -> Result<(String, bool)> {
         let now = Self::now_ms();
         let candidate_id = next_monotonic_ulid();
         let mut tx = self.writer.begin().await?;
 
         let res = sqlx::query(
             "INSERT OR IGNORE INTO events
-                (id, agent_id, source, dedupe_key, payload_json, triage_status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'PENDING', ?6)",
+                (id, agent_id, source, dedupe_key, payload_json, triage_status, created_at, trusted_origin)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'PENDING', ?6, ?7)",
         )
         .bind(&candidate_id)
         .bind(agent_id)
@@ -741,6 +779,7 @@ impl StateStore {
         .bind(dedupe_key)
         .bind(payload_json)
         .bind(now)
+        .bind(trusted_origin)
         .execute(&mut *tx)
         .await?;
 
@@ -876,8 +915,13 @@ impl StateStore {
 
         sqlx::query(
             "INSERT INTO runs
-                (id, agent_id, trigger_event_id, mode, state, goal_summary, repo_id, step_count, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'QUEUED', ?5, ?6, 1, ?7)",
+                (id, agent_id, trigger_event_id, mode, state, goal_summary, repo_id, step_count,
+                 updated_at, provenance_trust)
+             VALUES (?1, ?2, ?3, ?4, 'QUEUED', ?5, ?6, 1, ?7,
+                CASE WHEN EXISTS (
+                    SELECT 1 FROM events WHERE id = ?3 AND agent_id = ?2 AND trusted_origin = 1
+                    AND (source NOT IN ('git_poll', 'webhook') OR ?4 = 'mutating')
+                ) THEN 'trusted' ELSE 'untrusted' END)",
         )
         .bind(&run_id)
         .bind(agent_id)
@@ -1589,7 +1633,7 @@ impl StateStore {
         author: &str,
         message: &str,
     ) -> Result<(String, String)> {
-        self.queue_steering_with_batch(run_id, author, message, None)
+        self.queue_steering_with_batch(run_id, author, message, None, false)
             .await
     }
 
@@ -1599,6 +1643,7 @@ impl StateStore {
         author: &str,
         message: &str,
         batch: Option<(&str, &str)>,
+        untrusted: bool,
     ) -> Result<(String, String)> {
         let now = Self::now_ms();
         let steering_id = next_monotonic_ulid();
@@ -1620,6 +1665,12 @@ impl StateStore {
                 bail!("run '{run_id}' finished before routine steering");
             }
             Self::consume_routine_batch(&mut tx, routine_id, partition).await?;
+        }
+        if untrusted {
+            sqlx::query("UPDATE runs SET provenance_trust = 'untrusted' WHERE id = ?1")
+                .bind(run_id)
+                .execute(&mut *tx)
+                .await?;
         }
 
         sqlx::query(
@@ -2002,6 +2053,16 @@ impl StateStore {
         // validated routine into `routines` with `origin = 'agent'` and `status = 'PENDING_APPROVAL'`
         // (`next_fire_at = NULL`) inside the exact same transaction so it cannot self-activate.
         let approval_id = next_monotonic_ulid();
+        let staged_skill = if tool_name == "skills.propose" {
+            let pack = crate::skills::SkillPack::proposal(tool_args)?;
+            let stage =
+                pack.stage(&self.paths.data_dir.join("staged-skills").join(&approval_id))?;
+            Some((pack, stage))
+        } else {
+            None
+        };
+        let skill_diff = staged_skill.as_ref().map(|(pack, _)| pack.diff());
+        let diff_preview = skill_diff.as_deref().or(diff_preview);
         if tool_name == "routines.propose" {
             let spec = parse_and_validate_proposed_routine(resolved_agent_str, tool_args)?;
             let existing_routine: Option<String> =
@@ -2064,6 +2125,22 @@ impl StateStore {
         .bind(expires_at)
         .execute(&mut *tx)
         .await?;
+
+        if let Some((pack, stage)) = staged_skill {
+            sqlx::query(
+                "INSERT INTO staged_skill_proposals
+                    (id, agent_id, run_id, approval_id, skill_slug, staging_dir, status, created_at)
+                 VALUES (?1, ?2, ?3, ?1, ?4, ?5, 'PENDING', ?6)",
+            )
+            .bind(&approval_id)
+            .bind(resolved_agent_str)
+            .bind(run_id)
+            .bind(pack.slug)
+            .bind(stage.to_string_lossy().as_ref())
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         sqlx::query(
             "UPDATE runs
@@ -2185,7 +2262,7 @@ impl StateStore {
         let mut tx = self.writer.begin().await?;
 
         let row = sqlx::query(
-            "SELECT run_id, decision, tool_name, tool_args_json FROM approvals WHERE id = ?1",
+            "SELECT run_id, decision, tool_name, tool_args_json, expires_at FROM approvals WHERE id = ?1",
         )
         .bind(approval_id)
         .fetch_optional(&mut *tx)
@@ -2199,6 +2276,9 @@ impl StateStore {
         let tool_name: String = row.get("tool_name");
         if current_decision != "PENDING" {
             bail!("approval '{approval_id}' is already decided ({current_decision})");
+        }
+        if tool_name == "skills.propose" && row.get::<i64, _>("expires_at") <= now {
+            bail!("approval '{approval_id}' has expired");
         }
 
         sqlx::query(
@@ -2233,6 +2313,14 @@ impl StateStore {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
+        }
+        if tool_name == "skills.propose" && decision != ApprovalDecisionValue::Approved {
+            sqlx::query(
+                "UPDATE staged_skill_proposals SET status = 'DENIED' WHERE approval_id = ?1",
+            )
+            .bind(approval_id)
+            .execute(&mut *tx)
+            .await?;
         }
 
         sqlx::query(
@@ -2280,6 +2368,14 @@ impl StateStore {
             let run_id: String = row.get("run_id");
             let tool_name: String = row.get("tool_name");
             let tool_args_json: String = row.get("tool_args_json");
+            if tool_name == "skills.propose" {
+                sqlx::query(
+                    "UPDATE staged_skill_proposals SET status = 'DENIED' WHERE approval_id = ?1",
+                )
+                .bind(&approval_id)
+                .execute(&mut *tx)
+                .await?;
+            }
 
             sqlx::query(
                 "UPDATE approvals
@@ -2481,63 +2577,35 @@ impl StateStore {
         body: &str,
         pinned: bool,
     ) -> Result<String> {
-        let now = Self::now_ms();
-        let candidate_id = next_monotonic_ulid();
-        let mut tx = self.writer.begin().await?;
-
-        sqlx::query(
-            "INSERT INTO agent_notes (id, agent_id, topic, body, pinned, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(agent_id, topic) DO UPDATE SET
-                body = excluded.body,
-                pinned = excluded.pinned,
-                updated_at = excluded.updated_at",
-        )
-        .bind(&candidate_id)
-        .bind(agent_id)
-        .bind(topic)
-        .bind(body)
-        .bind(i64::from(pinned))
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-
-        let note_id: String = sqlx::query_scalar(
-            "SELECT id FROM agent_notes WHERE agent_id = ?1 AND topic = ?2",
-        )
-        .bind(agent_id)
-        .bind(topic)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "DELETE FROM fts_documents
-             WHERE owner_kind = 'agent_note' AND owner_id = ?1 AND path_or_topic = ?2",
-        )
-        .bind(agent_id)
-        .bind(topic)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "INSERT INTO fts_documents (owner_kind, owner_id, path_or_topic, body)
-             VALUES ('agent_note', ?1, ?2, ?3)",
-        )
-        .bind(agent_id)
-        .bind(topic)
-        .bind(body)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        Ok(note_id)
+        use feno_protocol::memory::{
+            MemoryCategory, MemoryScope, MemoryWrite, default_core_memory_bytes,
+        };
+        let entry = self
+            .write_memory(
+                None,
+                MemoryWrite {
+                    scope: MemoryScope::Agent(agent_id.into()),
+                    category: MemoryCategory::Decision,
+                    topic: topic.into(),
+                    body: body.into(),
+                    pinned,
+                },
+                &[crate::memory::CoreBudget {
+                    agent: agent_id,
+                    repos: Vec::new(),
+                    bytes: default_core_memory_bytes(),
+                }],
+            )
+            .await?;
+        Ok(entry.id)
     }
 
     pub async fn list_pinned_notes(&self, agent_id: &str) -> Result<Vec<(String, String)>> {
         let rows = sqlx::query(
             "SELECT topic, body
-             FROM agent_notes
-             WHERE agent_id = ?1 AND pinned = 1
+             FROM memory_entries
+             WHERE scope_kind = 'agent' AND scope_id = ?1 AND pinned = 1
+                AND trust_level = 'trusted' AND archived = 0 AND superseded_by_id IS NULL
              ORDER BY topic ASC",
         )
         .bind(agent_id)
@@ -2593,15 +2661,16 @@ impl StateStore {
         let cap = limit.clamp(1, 50) as i64;
 
         let rows = sqlx::query(
-            "SELECT owner_kind,
-                    owner_id,
+            "SELECT CASE WHEN fts_documents.owner_kind = 'memory' THEN 'agent_note' ELSE fts_documents.owner_kind END AS owner_kind,
+                    CASE WHEN fts_documents.owner_kind = 'memory' THEN m.scope_id ELSE fts_documents.owner_id END AS owner_id,
                     path_or_topic,
                     snippet(fts_documents, 3, '»', '«', '…', 32) AS snippet
              FROM fts_documents
+             LEFT JOIN memory_entries m ON fts_documents.owner_kind = 'memory' AND m.id = fts_documents.owner_id
              WHERE fts_documents MATCH ?1
                AND (
-                   (owner_kind = 'agent_note' AND owner_id = ?2)
-                   OR (owner_kind = 'repo_doc' AND (?3 IS NULL OR owner_id = ?3))
+                   (fts_documents.owner_kind = 'memory' AND m.scope_kind = 'agent' AND m.scope_id = ?2)
+                   OR (fts_documents.owner_kind = 'repo_doc' AND (?3 IS NULL OR fts_documents.owner_id = ?3))
                )
              ORDER BY bm25(fts_documents) ASC
              LIMIT ?4",
@@ -2673,6 +2742,11 @@ impl StateStore {
         .bind(source_msg_id)
         .execute(&mut *tx)
         .await?;
+
+        sqlx::query("UPDATE runs SET provenance_trust = 'untrusted' WHERE id = ?1")
+            .bind(run_id)
+            .execute(&mut *tx)
+            .await?;
 
         let updated_state = if current_state == "SLEEPING" {
             Self::interrupt_active_watches_on_steering_in_tx(&mut tx, run_id, now).await?;
@@ -3626,6 +3700,12 @@ impl StateStore {
                 now,
             )
             .await?;
+            if step.is_some() {
+                sqlx::query("UPDATE runs SET provenance_trust = 'untrusted' WHERE id = ?1")
+                    .bind(wake_run_id)
+                    .execute(&mut **tx)
+                    .await?;
+            }
 
             if sub.one_shot {
                 sqlx::query(
@@ -5596,8 +5676,8 @@ impl StateStore {
         sqlx::query(
             "INSERT INTO runs
                 (id, agent_id, trigger_event_id, mode, state, goal_summary, repo_id,
-                 worktree_head_sha, step_count, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'QUEUED', ?5, ?6, ?7, 1, ?8)",
+                 worktree_head_sha, step_count, updated_at, provenance_trust)
+             VALUES (?1, ?2, ?3, ?4, 'QUEUED', ?5, ?6, ?7, 1, ?8, ?9)",
         )
         .bind(&run_id)
         .bind(spec.agent_id)
@@ -5607,6 +5687,11 @@ impl StateStore {
         .bind(spec.repo_id)
         .bind(worktree_ref)
         .bind(spec.fired_at_ms)
+        .bind(if spec.trusted_origin {
+            "trusted"
+        } else {
+            "untrusted"
+        })
         .execute(&mut *tx)
         .await?;
 

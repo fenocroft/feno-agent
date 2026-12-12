@@ -372,6 +372,9 @@ fn build_agent_config(agent_id: &str, policy: PolicyConfig) -> AgentConfig {
         mcp: vec![],
         mcp_events: vec![],
         routines: vec![],
+        skills: feno_protocol::skills::default_skills(),
+        allow_repo_skills: true,
+        memory: Default::default(),
         chat: Default::default(),
         policy,
     }

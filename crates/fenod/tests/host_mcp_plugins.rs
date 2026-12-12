@@ -309,10 +309,10 @@ async fn sqlite_native_croft_kind_schema_and_migration_test() {
     assert_eq!(legacy.croft_kind, "podman");
 
     let pinned = store.list_pinned_notes("legacy-podman").await.unwrap();
-    assert_eq!(
-        pinned,
-        vec![("arch".to_string(), "preserve fk rows".to_string())]
-    );
+    assert!(pinned.is_empty());
+    let archived_notes = store.list_memory(None, false, true).await.unwrap();
+    assert_eq!(archived_notes.len(), 1);
+    assert_eq!(archived_notes[0].body, "preserve fk rows");
 
     store
         .upsert_agent(
@@ -833,6 +833,9 @@ async fn mcp_approval_park_and_resume_test() {
         }],
         mcp_events: vec![],
         routines: vec![],
+        skills: feno_protocol::skills::default_skills(),
+        allow_repo_skills: true,
+        memory: Default::default(),
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["fs.*".into(), "mcp.mock.get_*".into()],
@@ -1821,6 +1824,9 @@ for raw in sys.stdin:
         mcp: attachments,
         mcp_events: vec![],
         routines: vec![],
+        skills: feno_protocol::skills::default_skills(),
+        allow_repo_skills: true,
+        memory: Default::default(),
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["*".into()],

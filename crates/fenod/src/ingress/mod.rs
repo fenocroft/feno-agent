@@ -166,6 +166,14 @@ impl IngressEngine {
         &self,
         req: PostEventRequest,
     ) -> std::result::Result<PostEventResponse, IngressError> {
+        self.ingest_event_with_origin(req, false).await
+    }
+
+    pub(crate) async fn ingest_event_with_origin(
+        &self,
+        req: PostEventRequest,
+        trusted_origin: bool,
+    ) -> std::result::Result<PostEventResponse, IngressError> {
         let slot = self
             .agents
             .get(&req.agent_id)
@@ -190,7 +198,13 @@ impl IngressEngine {
 
         let (event_id, deduplicated) = self
             .store
-            .insert_event(&req.agent_id, &source, &dedupe_key, &payload_json)
+            .insert_event_with_origin(
+                &req.agent_id,
+                &source,
+                &dedupe_key,
+                &payload_json,
+                trusted_origin,
+            )
             .await?;
 
         if deduplicated {
@@ -641,6 +655,9 @@ mod tests {
             mcp: vec![],
             mcp_events: vec![],
             routines: vec![],
+            skills: feno_protocol::skills::default_skills(),
+            allow_repo_skills: true,
+            memory: Default::default(),
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into()],

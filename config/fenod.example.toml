@@ -106,6 +106,8 @@ escalation_failure_threshold = 3
 heartbeat_interval = "20m"                   # Built-in heartbeat scheduler (runs natively alongside any [[agents.mcp_events]])
 max_steps_per_wake = 25
 lease_ms = 180000
+skills = ["*"]                               # Skill slug globs; [] disables the catalog
+allow_repo_skills = true                     # Repo skills cannot shadow installed skill packs
 
 [agents.croft]
 kind = "podman"                              # "native" | "podman" | "microvm"
@@ -172,6 +174,10 @@ allowed_domains = [
 # execution = { partition_key = "team:{{ event.data.team }}", debounce_ms = 30000, max_batch_wait_ms = 180000, concurrency = "queue", max_steps = 12 }
 # policy_override = { allow_only = ["fs.read_range", "fs.list_dir", "search.*", "git.history", "mcp.linear.get_*", "mcp.linear.list_*"], notify_channels = ["slack_chat:C06ABC123"] }
 # prompt_template = "Summarize newly labeled CORE issues since cursor `{{ routine.cursor }}`.\n\n{{ untrusted_events_xml }}"
+
+[agents.memory]
+max_core_memory_bytes = 8192
+consolidate_after_mutating_runs = true
 
 [agents.policy]
 # Host MCP plugin tools use `mcp.<plugin_id>.<tool>` globs (e.g. "mcp.linear.*", "mcp.linear.get_*",

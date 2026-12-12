@@ -195,7 +195,178 @@ fn build_cli_control_routes(state: Arc<ControlState>) -> Router {
         .route("/v1/routines/{id}/pause", post(handle_pause_routine))
         .route("/v1/routines/{id}/resume", post(handle_resume_routine))
         .route("/v1/routines/{id}/fire", post(handle_fire_routine))
+        .route("/v1/skills", get(handle_list_skills))
+        .route("/v1/skills/{name}", get(handle_inspect_skill))
+        .route("/v1/skills/install", post(handle_install_skill))
+        .route("/v1/memory", get(handle_list_memory))
+        .route("/v1/memory/search", get(handle_search_memory))
+        .route("/v1/memory/history", get(handle_memory_history))
+        .route("/v1/memory/{id}/{action}", post(handle_review_memory))
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct SkillQuery {
+    agent: Option<String>,
+}
+
+struct SkillView {
+    skills: std::collections::BTreeMap<String, crate::skills::Skill>,
+    paths: feno_protocol::paths::PlatformPaths,
+    workspace: Option<PathBuf>,
+    native_macos: bool,
+}
+
+fn skill_view(state: &ControlState, query: &SkillQuery) -> Result<SkillView, ApiError> {
+    let agent = if let Some(id) = &query.agent {
+        Some(
+            state
+                .ingress
+                .agent_config(id)
+                .ok_or_else(|| ApiError::NotFound(format!("agent '{id}' not found")))?,
+        )
+    } else {
+        state.ingress.agent_configs().next()
+    };
+    let workspace = agent
+        .filter(|agent| agent.allow_repo_skills)
+        .map(|agent| state.orchestrator.primary_workspace(&agent.id));
+    let paths = state.store.platform_paths().clone();
+    let mut skills = crate::skills::discover(&paths, workspace.as_deref());
+    if let Some(agent) = agent.filter(|_| query.agent.is_some()) {
+        crate::skills::filter_skills(&mut skills, agent, None, None)?;
+    }
+    let native_macos = cfg!(target_os = "macos")
+        && agent.is_some_and(|agent| agent.croft.kind == feno_protocol::CroftKind::Native);
+    Ok(SkillView {
+        skills,
+        paths,
+        workspace,
+        native_macos,
+    })
+}
+
+async fn handle_list_skills(
+    State(state): State<Arc<ControlState>>,
+    Query(query): Query<SkillQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let view = skill_view(&state, &query)?;
+    Ok(Json(json!(view.skills.values().map(|skill| json!({
+        "manifest": skill.manifest, "origin": skill.origin,
+        "sandbox_path": skill.sandbox_path(&view.paths, view.native_macos, view.workspace.as_deref()),
+    })).collect::<Vec<_>>())))
+}
+
+async fn handle_inspect_skill(
+    State(state): State<Arc<ControlState>>,
+    Path(name): Path<String>,
+    Query(query): Query<SkillQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let view = skill_view(&state, &query)?;
+    let skill = view
+        .skills
+        .get(&name)
+        .ok_or_else(|| ApiError::NotFound(format!("skill '{name}' not found")))?;
+    Ok(Json(crate::skills::read_skill(
+        &view.paths,
+        skill,
+        view.workspace.as_deref(),
+        view.native_macos,
+        None,
+    )?))
+}
+
+#[derive(Deserialize)]
+struct InstallSkill {
+    source: String,
+}
+
+async fn handle_install_skill(
+    State(state): State<Arc<ControlState>>,
+    Json(req): Json<InstallSkill>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let path = crate::skills::install_source(state.store.platform_paths(), &req.source)
+        .await
+        .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
+    Ok((StatusCode::CREATED, Json(json!({"path": path}))))
+}
+
+#[derive(Deserialize)]
+struct MemoryListQuery {
+    scope: Option<String>,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    quarantined: bool,
+}
+
+fn parse_memory_scope(raw: &str) -> Result<feno_protocol::memory::MemoryScope, ApiError> {
+    raw.parse()
+        .map_err(|err: &str| ApiError::BadRequest(err.into()))
+}
+
+async fn handle_list_memory(
+    State(state): State<Arc<ControlState>>,
+    Query(query): Query<MemoryListQuery>,
+) -> Result<Json<Vec<feno_protocol::memory::MemoryEntry>>, ApiError> {
+    let scope = query.scope.as_deref().map(parse_memory_scope).transpose()?;
+    Ok(Json(
+        state
+            .store
+            .list_memory(scope.as_ref(), query.pinned, query.quarantined)
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct MemorySearchQuery {
+    query: String,
+    limit: Option<usize>,
+}
+
+async fn handle_search_memory(
+    State(state): State<Arc<ControlState>>,
+    Query(query): Query<MemorySearchQuery>,
+) -> Result<Json<Vec<feno_protocol::memory::MemoryEntry>>, ApiError> {
+    Ok(Json(
+        crate::memory::SqliteFtsMemoryIndex(&state.store)
+            .search(None, &query.query, None, query.limit.unwrap_or(20))
+            .await?,
+    ))
+}
+
+#[derive(Deserialize)]
+struct MemoryHistoryQuery {
+    scope: String,
+    topic: String,
+}
+
+async fn handle_memory_history(
+    State(state): State<Arc<ControlState>>,
+    Query(query): Query<MemoryHistoryQuery>,
+) -> Result<Json<Vec<feno_protocol::memory::MemoryEntry>>, ApiError> {
+    let scope = parse_memory_scope(&query.scope)?;
+    Ok(Json(
+        state.store.memory_history(&scope, &query.topic).await?,
+    ))
+}
+
+async fn handle_review_memory(
+    State(state): State<Arc<ControlState>>,
+    Path((id, action)): Path<(String, String)>,
+) -> Result<Json<feno_protocol::memory::MemoryEntry>, ApiError> {
+    let budgets: Vec<_> = state
+        .ingress
+        .agent_configs()
+        .map(crate::memory::CoreBudget::from_agent)
+        .collect();
+    Ok(Json(
+        state
+            .store
+            .review_memory(&id, &action, &budgets)
+            .await
+            .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?,
+    ))
 }
 
 fn build_control_router_with_webhook_env(
@@ -472,9 +643,10 @@ async fn handle_post_event(
     State(state): State<Arc<ControlState>>,
     Json(req): Json<PostEventRequest>,
 ) -> Result<(StatusCode, Json<PostEventResponse>), ApiError> {
+    let trusted_origin = req.source.trim() == "cli";
     let resp = state
         .ingress
-        .ingest_event(req)
+        .ingest_event_with_origin(req, trusted_origin)
         .await
         .map_err(|err| match err {
             IngressError::UnknownAgent(agent_id) => {
@@ -1038,6 +1210,8 @@ async fn handle_fire_routine(
             notify_channels,
             fired_at_ms: now_ms,
             consume_batch: false,
+            trusted_origin: events.is_empty()
+                && matches!(routine.origin, RoutineOrigin::File | RoutineOrigin::Toml),
         })
         .await
         .map_err(|err| match err.downcast::<RoutineStoreError>() {

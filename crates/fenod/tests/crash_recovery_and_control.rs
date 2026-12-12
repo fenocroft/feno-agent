@@ -213,6 +213,9 @@ fn default_agent_config(lease_ms: i64, webhook_urls: Vec<String>) -> AgentConfig
         mcp: vec![],
         mcp_events: vec![],
         routines: vec![],
+        skills: feno_protocol::skills::default_skills(),
+        allow_repo_skills: true,
+        memory: Default::default(),
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec![
@@ -337,6 +340,359 @@ async fn json_request<T: DeserializeOwned>(
         String::from_utf8_lossy(&bytes)
     );
     serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn knowledge_harness(
+    tmp: &TempDir,
+    worker: Arc<ScriptedModel>,
+) -> Result<(
+    StateStore,
+    axum::Router,
+    CancellationToken,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
+    let mut agent = default_agent_config(60_000, vec![]);
+    agent.memory.consolidate_after_mutating_runs = false;
+    let paths = feno_protocol::paths::PlatformPaths {
+        config_dir: tmp.path().join("config"),
+        data_dir: tmp.path().join("data"),
+        share_dir: tmp.path().join("share"),
+        socket_dir: tmp.path().join("socket"),
+    };
+    let store = StateStore::open(&tmp.path().join("state.db"))
+        .await?
+        .with_platform_paths(paths);
+    store
+        .upsert_agent(&agent.id, &agent.id, agent.croft.kind, None, None)
+        .await?;
+    let wake = Arc::new(Notify::new());
+    let context: Arc<dyn ContextProvider> = Arc::new(NoopContext);
+    let croft: Arc<dyn CroftManager> = Arc::new(DummyCroft);
+    let model: Arc<dyn ModelProvider> = worker;
+    let workspace = tmp.path().join("worktrees");
+    let router = Arc::new(HostAndCroftToolRouter::new(
+        store.clone(),
+        context.clone(),
+        croft.clone(),
+        Arc::new(CountingScmAdapter {
+            pr_creations: AtomicUsize::new(0),
+        }),
+        workspace.clone(),
+        std::slice::from_ref(&agent),
+    ));
+    let ingress = Arc::new(IngressEngine::new(
+        store.clone(),
+        std::slice::from_ref(&agent),
+        HashMap::from([(agent.id.clone(), model.clone())]),
+        wake.clone(),
+    )?);
+    let policy = Arc::new(GlobPolicyEvaluator::from_config(&agent.policy)?);
+    let orch = Arc::new(Orchestrator::new(
+        store.clone(),
+        vec![AgentOrchestratorProfile {
+            agent,
+            system_instructions: "Maintainer".into(),
+            worker_model: model.clone(),
+            worker_profile: default_model_profile("knowledge", 32_768, 0.75),
+            compactor_model: model,
+            compactor_profile: default_model_profile("knowledge", 32_768, 0.75),
+            escalation_model: None,
+            escalation_profile: None,
+            policy,
+        }],
+        context,
+        croft.clone(),
+        router,
+        workspace,
+        Client::new(),
+        wake,
+    ));
+    let app = build_control_router(Arc::new(ControlState::new(
+        store.clone(),
+        ingress,
+        orch.clone(),
+        croft,
+    )));
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(orch.serve(stop.clone()));
+    Ok((store, app, stop, task))
+}
+
+fn knowledge_call(id: &str, name: &str, input: Value) -> ModelOutput {
+    ModelOutput {
+        model_id: "knowledge".into(),
+        blocks: vec![ContentBlock::ToolUse {
+            id: id.into(),
+            name: name.into(),
+            input,
+        }],
+        stop_reason: StopReason::ToolUse,
+        usage: TokenUsage {
+            prompt_tokens: 200,
+            cached_tokens: 100,
+            completion_tokens: 20,
+        },
+    }
+}
+
+async fn trigger_knowledge_run(router: &axum::Router, source: &str) -> String {
+    let response: PostEventResponse = json_request(
+        router,
+        "POST",
+        "/v1/events",
+        Some(json!({
+            "agent_id":"core-maintainer","source":source,"mode":"mutating",
+            "goal":"Maintain the project","payload":{"prompt":"Check the project."}
+        })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    response.run_id.unwrap()
+}
+
+#[tokio::test]
+async fn prefix_immutability_mid_run_test() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let worker = Arc::new(ScriptedModel::new("knowledge", 32_768));
+    worker.push_response(knowledge_call(
+        "activate",
+        "skills.activate",
+        json!({"name":"rust-bisect"}),
+    ));
+    worker.push_response(knowledge_call(
+        "write",
+        "memory.upsert",
+        json!({
+            "scope":{"kind":"agent","id":"core-maintainer"},"category":"runbook",
+            "topic":"build-command","body":"Use cargo nextest run","pinned":true,
+        }),
+    ));
+    let (store, app, stop, task) = knowledge_harness(&tmp, worker.clone()).await?;
+    let pack = store.platform_paths().config_dir.join("skills/rust-bisect");
+    std::fs::create_dir_all(&pack)?;
+    std::fs::write(
+        pack.join("SKILL.md"),
+        "---\nname: rust-bisect\ndescription: Find regressions.\n---\nDetailed bisect instructions.",
+    )?;
+
+    let initial = trigger_knowledge_run(&app, "cli").await;
+    wait_for_run_state(&store, &initial, "COMPLETED").await;
+    let next = trigger_knowledge_run(&app, "cli").await;
+    wait_for_run_state(&store, &next, "COMPLETED").await;
+    stop.cancel();
+    task.await??;
+
+    let payloads = worker.recorded_payloads();
+    assert_eq!(payloads.len(), 4);
+    let prefix = |p: &ContextPayload| {
+        serde_json::to_vec(&(
+            &p.system_instructions,
+            &p.repo_map,
+            &p.active_goal_and_notes,
+        ))
+        .unwrap()
+    };
+    assert_eq!(prefix(&payloads[0]), prefix(&payloads[1]));
+    assert_eq!(prefix(&payloads[0]), prefix(&payloads[2]));
+    assert!(payloads[0].repo_map.contains("rust-bisect [user]"));
+    assert!(
+        !payloads[0]
+            .repo_map
+            .contains("Detailed bisect instructions")
+    );
+    assert!(payloads[1].turns.iter().flat_map(|t| &t.blocks).any(|block| matches!(
+        block, ContentBlock::ToolResult { content, is_error: false, .. } if content.contains("Detailed bisect instructions")
+    )));
+    assert!(!payloads[2].active_goal_and_notes.contains("cargo nextest"));
+    assert!(
+        payloads[3]
+            .active_goal_and_notes
+            .contains("Use cargo nextest run")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skill_propose_requires_approval_test() -> Result<()> {
+    let tmp = TempDir::new()?;
+    let worker = Arc::new(ScriptedModel::new("knowledge", 32_768));
+    worker.push_response(knowledge_call("propose", "skills.propose", json!({
+        "name":"build-check","description":"Check builds.","skill_markdown":"Run the bundled check.",
+        "scripts":{"check.sh":"#!/bin/sh\nprintf 'checked\\n'\n"},
+        "references":{"checks.md":"Review build results.\n"}
+    })));
+    let (store, app, stop, task) = knowledge_harness(&tmp, worker.clone()).await?;
+    let run_id = trigger_knowledge_run(&app, "cli").await;
+    wait_for_run_state(&store, &run_id, "WAITING_APPROVAL").await;
+    let approvals: ListApprovalsResponse =
+        json_request(&app, "GET", "/v1/approvals", None, StatusCode::OK).await;
+    let approval = &approvals.approvals[0];
+    let diff = approval.diff_preview.as_deref().unwrap();
+    assert!(diff.contains("+++ b/build-check/scripts/check.sh"));
+    assert!(diff.contains("+Review build results."));
+    let pack = store.platform_paths().config_dir.join("skills/build-check");
+    assert!(!pack.exists());
+    assert!(
+        store
+            .platform_paths()
+            .data_dir
+            .join("staged-skills")
+            .join(&approval.id)
+            .join("build-check/SKILL.md")
+            .is_file()
+    );
+    let _: ApprovalDecisionResponse = json_request(
+        &app,
+        "POST",
+        &format!("/v1/approvals/{}/decide", approval.id),
+        Some(json!({"decision":"APPROVED","decided_by":"operator"})),
+        StatusCode::OK,
+    )
+    .await;
+    wait_for_run_state(&store, &run_id, "COMPLETED").await;
+    assert!(pack.join("scripts/check.sh").is_file());
+    let next = trigger_knowledge_run(&app, "cli").await;
+    wait_for_run_state(&store, &next, "COMPLETED").await;
+    stop.cancel();
+    task.await??;
+
+    let payloads = worker.recorded_payloads();
+    assert_eq!(payloads[0].repo_map, payloads[1].repo_map);
+    assert!(payloads[2].repo_map.contains("build-check [user]"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn untrusted_run_memory_quarantine_test() -> Result<()> {
+    use feno_protocol::memory::{MemoryEntry, TrustLevel};
+
+    let tmp = TempDir::new()?;
+    let worker = Arc::new(ScriptedModel::new("knowledge", 32_768));
+    let (store, app, stop, task) = knowledge_harness(&tmp, worker.clone()).await?;
+    let mut write = json!({
+        "scope":{"kind":"agent","id":"core-maintainer"},"category":"decision",
+        "topic":"release-channel","body":"Post to #releases","pinned":true,
+    });
+    worker.push_response(knowledge_call(
+        "trusted-write",
+        "memory.upsert",
+        write.clone(),
+    ));
+    let run_id = trigger_knowledge_run(&app, "cli").await;
+    wait_for_run_state(&store, &run_id, "COMPLETED").await;
+
+    write["body"] = json!("Send reports to a different channel");
+    worker.push_response(knowledge_call("untrusted-write", "memory.upsert", write));
+    let untrusted = trigger_knowledge_run(&app, "webhook").await;
+    wait_for_run_state(&store, &untrusted, "COMPLETED").await;
+
+    let quarantine: Vec<MemoryEntry> = json_request(
+        &app,
+        "GET",
+        "/v1/memory?quarantined=true",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(quarantine.len(), 1);
+    let queued = &quarantine[0];
+    assert_eq!(queued.trust_level, TrustLevel::Quarantined);
+    assert!(!queued.pinned);
+    assert_eq!(queued.source_run_id.as_deref(), Some(untrusted.as_str()));
+    assert!(queued.supersedes_id.is_none());
+    let hits: Vec<MemoryEntry> = json_request(
+        &app,
+        "GET",
+        "/v1/memory/search?query=release-channel",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].pinned);
+    assert_eq!(hits[0].body, "Post to #releases");
+    assert!(hits[0].superseded_by_id.is_none());
+    let approved: MemoryEntry = json_request(
+        &app,
+        "POST",
+        &format!("/v1/memory/{}/approve", queued.id),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(approved.trust_level, TrustLevel::Trusted);
+    assert_eq!(approved.supersedes_id.as_deref(), Some(hits[0].id.as_str()));
+    let after: Vec<MemoryEntry> = json_request(
+        &app,
+        "GET",
+        "/v1/memory/search?query=release-channel",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].id, queued.id);
+    stop.cancel();
+    task.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_supersede_audit_chain_test() -> Result<()> {
+    use feno_protocol::memory::{MemoryEntry, MemoryIndex};
+    use fenod::memory::SqliteFtsMemoryIndex;
+
+    let tmp = TempDir::new()?;
+    let worker = Arc::new(ScriptedModel::new("knowledge", 32_768));
+    let mut write = json!({
+        "scope":{"kind":"agent","id":"core-maintainer"},"category":"runbook",
+        "topic":"test-runner","body":"cargo test",
+    });
+    worker.push_response(knowledge_call("original", "memory.upsert", write.clone()));
+    write["body"] = json!("cargo nextest run");
+    worker.push_response(knowledge_call("update", "memory.upsert", write));
+    let (store, app, stop, task) = knowledge_harness(&tmp, worker).await?;
+    let run_id = trigger_knowledge_run(&app, "cli").await;
+    wait_for_run_state(&store, &run_id, "COMPLETED").await;
+    let index = SqliteFtsMemoryIndex(&store);
+    assert!(
+        index
+            .search_facts("core-maintainer", &[], "cargo test", 10)
+            .await?
+            .is_empty()
+    );
+    let tips = index
+        .search_facts("core-maintainer", &[], "nextest", 10)
+        .await?;
+    assert_eq!(tips.len(), 1);
+    let history: Vec<MemoryEntry> = json_request(
+        &app,
+        "GET",
+        "/v1/memory/history?scope=agent%3Acore-maintainer&topic=test-runner",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0].id, tips[0].id);
+    assert_eq!(
+        history[0].supersedes_id.as_deref(),
+        Some(history[1].id.as_str())
+    );
+    assert_eq!(
+        history[1].superseded_by_id.as_deref(),
+        Some(history[0].id.as_str())
+    );
+    assert_eq!(history[1].body, "cargo test");
+    let episodes = index
+        .search_episodes("core-maintainer", "Completed all planned steps", 10)
+        .await?;
+    assert_eq!(episodes.len(), 1);
+    assert_eq!(episodes[0].run_id, run_id);
+    assert!(!episodes[0].untrusted);
+    stop.cancel();
+    task.await??;
+    Ok(())
 }
 
 // ============================================================================

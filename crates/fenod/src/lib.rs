@@ -5,10 +5,12 @@ pub mod control;
 pub mod croft;
 pub mod ingress;
 pub mod mcp_host;
+pub mod memory;
 pub mod orchestrator;
 pub mod policy;
 pub mod providers;
 pub mod routines;
+pub mod skills;
 pub mod store;
 
 use anyhow::Result;

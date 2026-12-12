@@ -749,6 +749,9 @@ async fn live_kvm_microvm_krun_public_only_passt_rpc_and_private_egress_block() 
         mcp: vec![],
         mcp_events: vec![],
         routines: vec![],
+        skills: feno_protocol::skills::default_skills(),
+        allow_repo_skills: true,
+        memory: Default::default(),
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["shell.*".into(), "fs.*".into()],

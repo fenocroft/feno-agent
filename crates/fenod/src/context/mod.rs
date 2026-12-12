@@ -479,6 +479,9 @@ def summarize_all(collector: MetricsCollector) -> dict:
             mcp: Vec::new(),
             mcp_events: Vec::new(),
             routines: Vec::new(),
+            skills: feno_protocol::skills::default_skills(),
+            allow_repo_skills: true,
+            memory: Default::default(),
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["fs.*".into()],

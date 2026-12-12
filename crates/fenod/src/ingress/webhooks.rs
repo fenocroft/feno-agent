@@ -412,7 +412,7 @@ fn verify_request_signature(
     headers: &HeaderMap,
     raw_body: &[u8],
     matched_repo: Option<&RepoConfig>,
-) -> Result<(), WebhookHttpError> {
+) -> Result<bool, WebhookHttpError> {
     let secret_env = matched_repo
         .and_then(|r| r.webhook_secret_env.as_deref())
         .map(str::trim)
@@ -425,7 +425,7 @@ fn verify_request_signature(
                 "webhook signature verification is required on authenticated TCP listener; configure webhook_secret_env".to_string(),
             ));
         }
-        return Ok(());
+        return Ok(false);
     };
 
     let secret = std::env::var(env_name)
@@ -451,7 +451,29 @@ fn verify_request_signature(
         )));
     }
 
-    Ok(())
+    Ok(true)
+}
+
+fn is_watched_branch_push(event_type: &str, payload: &Value, repo: &RepoConfig) -> bool {
+    if !event_type.eq_ignore_ascii_case("push") && !event_type.eq_ignore_ascii_case("push hook") {
+        return false;
+    }
+    let Some(branch) = payload["ref"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("refs/heads/"))
+    else {
+        return false;
+    };
+    let live_commit = payload["after"].as_str().is_some_and(|sha| {
+        matches!(sha.len(), 40 | 64)
+            && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && sha.bytes().any(|byte| byte != b'0')
+    });
+    live_commit
+        && repo
+            .watch_branches
+            .iter()
+            .any(|watched| watched.trim() == branch)
 }
 
 fn extract_event_type(headers: &HeaderMap, forge: WebhookForge, payload: &Value) -> String {
@@ -843,7 +865,8 @@ async fn handle_forge_webhook(
 
     match target {
         Some((agent, matched_repo)) => {
-            verify_request_signature(&state, forge, &headers, &raw_body, matched_repo)?;
+            let verified =
+                verify_request_signature(&state, forge, &headers, &raw_body, matched_repo)?;
             if is_ping {
                 return Ok((StatusCode::OK, Json(json!({ "pong": true }))).into_response());
             }
@@ -857,17 +880,28 @@ async fn handle_forge_webhook(
                 matched_repo.map(|r| r.id.as_str()),
                 &payload,
             );
+            let trusted_origin = verified
+                && matched_repo.is_some_and(|repo| {
+                    is_watched_branch_push(&event_type, &payload, repo)
+                        && repo_matches_exact_host_and_path(
+                            repo,
+                            &extract_payload_repo_identities(&payload),
+                        )
+                });
 
             let resp = state
                 .ingress
-                .ingest_event(PostEventRequest {
-                    agent_id: agent.id.clone(),
-                    source: "webhook".to_string(),
-                    dedupe_key: Some(dedupe_key),
-                    mode: None,
-                    goal: None,
-                    payload: normalized_payload,
-                })
+                .ingest_event_with_origin(
+                    PostEventRequest {
+                        agent_id: agent.id.clone(),
+                        source: "webhook".to_string(),
+                        dedupe_key: Some(dedupe_key),
+                        mode: None,
+                        goal: None,
+                        payload: normalized_payload,
+                    },
+                    trusted_origin,
+                )
                 .await
                 .map_err(|err| match err {
                     IngressError::UnknownAgent(id) => {

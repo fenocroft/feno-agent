@@ -59,6 +59,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y podman
           podman pull docker.io/library/alpine:latest
+          podman pull docker.io/library/debian:12
           FENO_TEST_STATIC_CROFT="$PWD/target/$ARCH-unknown-linux-musl/release/feno-croft" \
             cargo test --locked -p fenod --test podman_guest_injection -- --ignored
       - uses: actions/upload-artifact@v4

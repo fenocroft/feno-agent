@@ -226,6 +226,12 @@ pub async fn poll_repo_tick(
     };
 
     let dedupe_key = format!("git:{agent_id}:{}:{}", repo.id, snap.indexed_head_sha);
+    let trusted = crate::context::git_mirror::matches_watched_branch(
+        &snap.mirror_path,
+        &repo.watch_branches,
+        &snap.indexed_head_sha,
+    )
+    .await;
     info!(
         agent_id = %agent_id,
         repo_id = %repo.id,
@@ -234,18 +240,21 @@ pub async fn poll_repo_tick(
     );
 
     let resp = ingress
-        .ingest_event(PostEventRequest {
-            agent_id: agent_id.to_string(),
-            source: "git_poll".to_string(),
-            dedupe_key: Some(dedupe_key),
-            mode: None,
-            goal: None,
-            payload: json!({
-                "repo_id": repo.id,
-                "remote": repo.remote,
-                "head_sha": snap.indexed_head_sha,
-            }),
-        })
+        .ingest_event_with_origin(
+            PostEventRequest {
+                agent_id: agent_id.to_string(),
+                source: "git_poll".to_string(),
+                dedupe_key: Some(dedupe_key),
+                mode: None,
+                goal: None,
+                payload: json!({
+                    "repo_id": repo.id,
+                    "remote": repo.remote,
+                    "head_sha": snap.indexed_head_sha,
+                }),
+            },
+            trusted,
+        )
         .await?;
 
     Ok(Some(resp.event_id))
@@ -582,6 +591,9 @@ mod tests {
             mcp: vec![],
             mcp_events: vec![],
             routines: vec![],
+            skills: feno_protocol::skills::default_skills(),
+            allow_repo_skills: true,
+            memory: Default::default(),
             chat: Default::default(),
             policy: PolicyConfig {
                 autonomous: vec!["*".into()],

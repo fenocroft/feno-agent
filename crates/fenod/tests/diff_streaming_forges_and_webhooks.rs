@@ -364,6 +364,9 @@ async fn pending_approval_populates_real_git_diff_preview_in_rest_and_sse_and_up
         mcp: vec![],
         mcp_events: vec![],
         routines: vec![],
+        skills: feno_protocol::skills::default_skills(),
+        allow_repo_skills: true,
+        memory: Default::default(),
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["fs.*".into()],
@@ -634,6 +637,9 @@ async fn orchestrator_broadcasts_live_model_deltas_over_sse_prior_to_step_commit
         mcp: vec![],
         mcp_events: vec![],
         routines: vec![],
+        skills: feno_protocol::skills::default_skills(),
+        allow_repo_skills: true,
+        memory: Default::default(),
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["*".into()],
@@ -1066,6 +1072,9 @@ async fn signed_webhooks_verify_hmac_and_gitlab_tokens_dedupe_deliveries_and_byp
         mcp: vec![],
         mcp_events: vec![],
         routines: vec![],
+        skills: feno_protocol::skills::default_skills(),
+        allow_repo_skills: true,
+        memory: Default::default(),
         chat: Default::default(),
         policy: PolicyConfig {
             autonomous: vec!["*".into()],

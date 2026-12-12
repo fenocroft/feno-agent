@@ -326,7 +326,10 @@ impl ChatCoordinator {
                     }),
                 };
 
-                let resp = self.ingress.ingest_event(req).await?;
+                let resp = self
+                    .ingress
+                    .ingest_event_with_origin(req, role == ChatRole::Approver)
+                    .await?;
                 if resp.run_id.is_some() {
                     self.send_ack(&ev.plugin_id, &ev.channel_id, &ev.source_msg_id, "eyes")
                         .await;

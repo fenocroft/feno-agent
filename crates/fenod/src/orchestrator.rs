@@ -94,6 +94,10 @@ pub struct Orchestrator {
 }
 
 impl Orchestrator {
+    pub(crate) fn primary_workspace(&self, agent_id: &str) -> PathBuf {
+        primary_workspace_dir(&self.workspace_root, agent_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         store: StateStore,
@@ -610,7 +614,6 @@ impl Orchestrator {
                 .unwrap_or(0);
         let mut last_prompt_tokens = run.last_prompt_tokens;
 
-        let repo_map = self.context.current_repomap(&run.agent_id).await?;
         let mut allowed_tools = self.tool_router.tool_specs(&run.agent_id, run.mode).await?;
         let mut effective_policy: Arc<dyn PolicyEvaluator> = Arc::clone(&profile.policy);
         let mut effective_max_steps = profile.agent.max_steps_per_wake;
@@ -635,8 +638,57 @@ impl Orchestrator {
             false
         };
 
-        let static_prefix_sha =
-            compute_static_prefix_sha(&profile.system_instructions, &repo_map, &allowed_tools);
+        let skill_snapshot = if let Some(snapshot) = self.store.skill_snapshot(&run.id).await? {
+            snapshot
+        } else {
+            let workspace = primary_workspace_dir(&self.workspace_root, &run.agent_id);
+            let workspace = readonly_worktree
+                .or_else(|| (run.mode == RunMode::Mutating).then_some(workspace.as_path()));
+            let mut skills = crate::skills::discover(self.store.platform_paths(), workspace);
+            crate::skills::filter_skills(
+                &mut skills,
+                &profile.agent,
+                Some(run.mode),
+                Some(&allowed_tools),
+            )?;
+            let mut repo_map = self.context.current_repomap(&run.agent_id).await?;
+            repo_map.push_str(&crate::skills::catalog(&skills));
+            self.store
+                .freeze_skills(
+                    &run.id,
+                    crate::skills::SkillSnapshot {
+                        skills,
+                        system_instructions: profile.system_instructions.clone(),
+                        repo_map,
+                    },
+                )
+                .await?
+        };
+        let repos: Vec<_> = profile
+            .agent
+            .repos
+            .iter()
+            .map(|repo| repo.id.clone())
+            .collect();
+        let core = self
+            .store
+            .freeze_core_memory(
+                &run.id,
+                &run.agent_id,
+                &repos,
+                profile.agent.memory.max_core_memory_bytes,
+            )
+            .await?;
+        let active_goal_and_notes = if core.is_empty() {
+            run.goal_summary.clone()
+        } else {
+            format!("## Core Memory\n{core}## Active Goal\n{}", run.goal_summary)
+        };
+        let static_prefix_sha = compute_static_prefix_sha(
+            &skill_snapshot.system_instructions,
+            &skill_snapshot.repo_map,
+            &allowed_tools,
+        );
         if !has_narrowed_tools {
             let _ = self
                 .store
@@ -731,17 +783,15 @@ impl Orchestrator {
                     active_steps = self.store.load_active_steps(&run.id).await?;
                 }
 
-                let active_goal_and_notes =
-                    self.assemble_goal_and_pinned_notes(&run.agent_id, &run.goal_summary).await?;
                 let turns: Vec<CanonicalTurn> =
                     active_steps.iter().map(|s| s.turn.clone()).collect();
                 let max_seq = active_steps.iter().map(|s| s.seq).max().unwrap_or(0);
                 let expected_seq = max_seq + 1;
 
                 let payload = ContextPayload {
-                    system_instructions: profile.system_instructions.clone(),
-                    repo_map: repo_map.clone(),
-                    active_goal_and_notes,
+                    system_instructions: skill_snapshot.system_instructions.clone(),
+                    repo_map: skill_snapshot.repo_map.clone(),
+                    active_goal_and_notes: active_goal_and_notes.clone(),
                     tools: allowed_tools.clone(),
                     turns,
                     max_output_tokens: active_model_cfg.max_output_tokens,
@@ -806,6 +856,26 @@ impl Orchestrator {
                 if output.stop_reason != StopReason::ToolUse || extracted_calls.is_empty() {
                     self.store.transition_run_state(&run.id, "COMPLETED").await?;
                     self.publish_state_changed(&run.id, "COMPLETED");
+                    if run.mode == RunMode::Mutating
+                        && profile.agent.memory.consolidate_after_mutating_runs
+                    {
+                        let (store, run_id, worker, shutdown) = (
+                            self.store.clone(),
+                            run.id.clone(),
+                            Arc::clone(&profile.worker_model),
+                            daemon_shutdown.clone(),
+                        );
+                        tokio::spawn(async move {
+                            tokio::select! {
+                                () = shutdown.cancelled() => {}
+                                result = crate::memory::consolidate(&store, &run_id, worker.as_ref()) => {
+                                    if let Err(error) = result {
+                                        warn!(%run_id, %error, "Post-run memory consolidation skipped");
+                                    }
+                                }
+                            }
+                        });
+                    }
                     return Ok(());
                 }
 
@@ -825,6 +895,11 @@ impl Orchestrator {
                         .await?
                     {
                         None => {
+                            if tool_name == "skills.propose"
+                                && crate::skills::SkillPack::proposal(args).is_err()
+                            {
+                                continue;
+                            }
                             if tool_name == HOST_TOOL_ROUTINES_PROPOSE {
                                 match parse_and_validate_proposed_routine(&run.agent_id, args) {
                                     Ok(ref spec) => {
@@ -974,6 +1049,25 @@ impl Orchestrator {
                             continue;
                         }
                         None => {
+                            if tool_name == "skills.propose"
+                                && let Err(err) = crate::skills::SkillPack::proposal(&args)
+                            {
+                                turn_had_error = true;
+                                let msg = format!("TOOL_EXEC_ERROR: {err:#}");
+                                if turn_has_watch {
+                                    self.store
+                                        .record_tool_receipt(
+                                            &run.id, &call_id, &tool_name, &msg, true,
+                                        )
+                                        .await?;
+                                }
+                                result_blocks.push(ContentBlock::ToolResult {
+                                    tool_use_id: call_id,
+                                    content: msg,
+                                    is_error: true,
+                                });
+                                continue;
+                            }
                             if tool_name == HOST_TOOL_ROUTINES_PROPOSE {
                                 let prop_err =
                                     match parse_and_validate_proposed_routine(&run.agent_id, &args)
@@ -1270,29 +1364,6 @@ impl Orchestrator {
 
         let default_branch = repo_cfg.and_then(|r| r.watch_branches.first().map(String::as_str));
         compute_approval_diff_preview(&ws_dir, default_branch, tool_name, args).await
-    }
-
-    async fn assemble_goal_and_pinned_notes(
-        &self,
-        agent_id: &str,
-        goal_summary: &str,
-    ) -> Result<String> {
-        let pinned = self.store.list_pinned_notes(agent_id).await?;
-        if pinned.is_empty() {
-            return Ok(goal_summary.to_string());
-        }
-
-        let mut out = String::from("## Pinned Agent Notes\n");
-        for (topic, body) in pinned {
-            out.push_str("### ");
-            out.push_str(&topic);
-            out.push('\n');
-            out.push_str(body.trim());
-            out.push_str("\n\n");
-        }
-        out.push_str("## Active Goal\n");
-        out.push_str(goal_summary);
-        Ok(out)
     }
 
     async fn compact_older_context(

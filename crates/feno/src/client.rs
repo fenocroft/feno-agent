@@ -362,7 +362,7 @@ impl ControlClient {
         Ok(into_sse_event_stream(byte_stream))
     }
 
-    async fn request_json<Req, Resp>(
+    pub(crate) async fn request_json<Req, Resp>(
         &self,
         method: Method,
         path_and_query: &str,
@@ -698,7 +698,7 @@ fn extract_error_detail(body: &[u8]) -> String {
 }
 
 /// RFC 3986 unreserved percent-encoding for URI path segments and query parameters.
-fn encode_uri_component(input: &str) -> String {
+pub(crate) fn encode_uri_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for &b in input.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {

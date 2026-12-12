@@ -115,3 +115,4 @@ Refer to [`docs/PLAN.md`](./PLAN.md) and [`docs/SPEC.md`](./SPEC.md) for archite
 - [x] [`WP-11`: Packaging, Release Distribution & macOS Readiness](work-packages/WP-11-packaging-and-distribution.md)
 - [x] [`WP-12`: Progressive Skills & Three-Tier Taint-Safe Memory](work-packages/WP-12-skills-and-memory.md)
 - [~] [`WP-13`: Project Website & Signed Package Repositories](work-packages/WP-13-website-and-package-repositories.md) — implemented and verified locally; production Pages deployment and vanity redirects are pending.
+- [~] `WP-14`: Website and signed package repository migration — website and package publishing move to [`fenocroft.github.io`](https://github.com/fenocroft/fenocroft.github.io); custom-domain handoff and live verification are operator steps.

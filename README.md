@@ -84,7 +84,7 @@ Each agent chooses one of three isolation tiers via `[agents.croft] kind = "..."
 ## Build & Install
 
 See the [FenoCroft website](https://fenocroft.dev) for the universal installer and
-signed APT and DNF sources. The [Pages deployment guide](packaging/repo/README.md)
+signed APT and DNF sources. The [Pages deployment guide](https://github.com/fenocroft/fenocroft.github.io#pages-cutover)
 covers repository signing and domain setup.
 
 The [release pipeline](.github/workflows/release.yml) builds DEB, RPM, Arch, and fully static

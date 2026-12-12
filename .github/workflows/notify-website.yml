@@ -1,0 +1,24 @@
+name: Notify website
+on:
+  push:
+    branches: [main]
+    paths: ['docs/**']
+  release:
+    types: [published]
+  workflow_call:
+    secrets:
+      FENOCROFT_PAGES_DISPATCH_TOKEN:
+        required: true
+
+permissions: {}
+
+jobs:
+  notify:
+    if: github.repository == 'fenocroft/feno-agent'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Request a website rebuild
+        env:
+          GH_TOKEN: ${{ secrets.FENOCROFT_PAGES_DISPATCH_TOKEN }}
+          EVENT_TYPE: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'docs-updated' || 'release-published' }}
+        run: gh api repos/fenocroft/fenocroft.github.io/dispatches -f "event_type=$EVENT_TYPE"

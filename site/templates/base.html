@@ -12,7 +12,10 @@
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="topbar wrap">
-    <a class="wordmark" href="{{ config.base_url }}/"><span class="mark" aria-hidden="true">F</span> Feno</a>
+    <a class="wordmark" href="{{ config.base_url }}/">
+      <img src="{{ get_url(path='assets/fenocroft.webp') }}" width="36" height="36" alt="">
+      FenoCroft
+    </a>
     <nav aria-label="Main">
       <a href="{{ get_url(path='@/docs/_index.md') }}">Docs</a>
       <a href="{{ get_url(path='@/skills/_index.md') }}">Skills</a>

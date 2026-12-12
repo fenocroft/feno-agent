@@ -165,7 +165,7 @@ Supports `curl -fsSL https://fenocroft.dev/install.sh | sh` (and `curl -fsSL htt
 
 * **Generator:** Zola (`v0.19+`), zero client-side tracking scripts, zero external Google Fonts CDN calls (self-host `Inter` / `JetBrains Mono` WOFF2 subsets or system monospace stack for privacy and <50 KB page loads).
 * **Landing Page (`site/templates/index.html`):**
-  1. **Header:** `Feno` wordmark, *"The quiet household sprite for your codebase — always-on, sandboxed in `feno-croft`, local-GPU native"*, GitHub link (`github.com/fenocroft/feno-agent`), Docs nav.
+  1. **Header:** FenoCroft logo and wordmark, GitHub link (`github.com/fenocroft/feno-agent`), and Docs nav.
   2. **Interactive Install Switcher:** 5 tabs (*Fedora / RHEL*, *Debian / Ubuntu*, *Universal Script (`fenocroft.sh`)*, *NixOS / Arch*, *Rootless Tarball*) with 1-click copy buttons.
   3. **Architecture Split Diagram (Inline SVG):** Clearly shows Host `fenod` (SQLite WAL, Policy Gate, MCP Trackers/ChatOps/Events, Routines, Taint-Safe Memory) talking over Unix/VSOCK RPC & SNI Egress Proxy to unprivileged `feno-croft` (zero secrets, read-only mounts, `pasta` private-IP blackhole).
   4. **Feature Cards:** *BYOM KV-Cache First* (Strix Halo / vLLM / llama.cpp), *4-Tier Croft Egress*, *ChatOps Approvals in Slack/Discord/WhatsApp*, *Playbook Routines & `SKILL.md`*.

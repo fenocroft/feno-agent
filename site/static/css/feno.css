@@ -48,7 +48,7 @@ p { margin: .65rem 0; }
 .topbar nav { display: flex; gap: clamp(.75rem, 3vw, 2rem); }
 .topbar a { text-decoration: none; color: var(--text); }
 .wordmark { display: inline-flex; gap: .65rem; align-items: center; font-weight: 750; font-size: 1.2rem; }
-.mark { display: grid; place-items: center; width: 2rem; aspect-ratio: 1; border: 1px solid var(--accent); border-radius: .45rem; color: var(--accent); font-family: var(--mono); }
+.wordmark img { border-radius: .45rem; }
 .eyebrow { font-size: .78rem; color: var(--highlight); letter-spacing: .065em; text-transform: uppercase; }
 .hero { display: grid; grid-template-columns: 1.15fr .85fr; align-items: center; gap: clamp(1rem, 5vw, 5rem); padding-block: clamp(2.5rem, 6vw, 6rem); }
 .intro { font-size: 1.15rem; max-width: 50ch; color: var(--muted); }

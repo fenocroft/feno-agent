@@ -6,6 +6,8 @@
   <meta name="description" content="{% block description %}{{ config.description }}{% endblock description %}">
   <meta name="color-scheme" content="dark light">
   <title>{% block title %}{{ config.title }} · Self-hosted agent runtime{% endblock title %}</title>
+  <link rel="icon" href="{{ get_url(path='favicon.ico') }}" sizes="16x16 32x32 48x48">
+  <link rel="apple-touch-icon" href="{{ get_url(path='assets/fenocroft-touch.png') }}" sizes="180x180">
   <link rel="stylesheet" href="{{ get_url(path='css/feno.css') }}">
   <script defer src="{{ get_url(path='js/install.js') }}"></script>
 </head>

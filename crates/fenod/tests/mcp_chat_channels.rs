@@ -522,20 +522,28 @@ async fn stdio_inbound_notification_while_call_inflight_test() {
         "read_channel_history must remain held open while inbound notifications stream"
     );
 
-    // Emit 3 `notifications/feno.chat.inbound` frames on child stdout BEFORE releasing the RPC call!
+    // Use one control connection so the fixture writes all three frames in order:
+    // the fixture handles separate connections on different threads.
+    let mut control = StdUnixStream::connect(&mock.control_sock).unwrap();
     for idx in 1..=3 {
-        mock.emit_inbound_notification(&json!({
-            "actor_id": format!("1849000{idx}"),
-            "channel_id": "chan-99",
-            "thread_id": "thr-active",
-            "source_msg_id": format!("msg-{idx}"),
-            "reply_to_msg_id": null,
-            "action": {
-                "kind": "thread_message",
-                "text": format!("inbound message #{idx}")
+        let frame = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/feno.chat.inbound",
+            "params": {
+                "actor_id": format!("1849000{idx}"),
+                "channel_id": "chan-99",
+                "thread_id": "thr-active",
+                "source_msg_id": format!("msg-{idx}"),
+                "reply_to_msg_id": null,
+                "action": {
+                    "kind": "thread_message",
+                    "text": format!("inbound message #{idx}")
+                }
             }
-        }));
+        });
+        writeln!(control, "EMIT:{frame}").unwrap();
     }
+    drop(control);
 
     // All 3 inbound events must arrive on `inbound_rx` while `rpc_handle` is STILL in flight!
     for idx in 1..=3 {

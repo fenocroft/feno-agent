@@ -19,6 +19,13 @@ jobs:
       - run: cargo run --locked -p xtask -- export-ui-types --check
       - run: bash packaging/test-fetch-ui.sh
       - run: cargo test --locked -p feno-protocol -p fenod -p feno --lib
+      - name: Provision the doctor integration fixture
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y podman ripgrep
+          image=ghcr.io/fenocroft/feno-croft@sha256:b1c3299066e5b47f6726af51d3bf9539d766c474dea9f0981600be4b8bc6edd7
+          id=$(podman pull --quiet "$image")
+          podman tag "$id" localhost/feno-croft:latest
       - run: cargo test --locked -p feno --test onboarding_tests
       - run: cargo test --locked -p fenod --test crash_recovery_and_control
 

@@ -123,11 +123,14 @@ impl FromStr for RoutineStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(tag = "policy", rename_all = "snake_case")]
 pub enum MisfirePolicy {
     Skip,
-    FireOnceWithin { window_ms: u64 },
+    FireOnceWithin {
+        #[ts(type = "number")]
+        window_ms: u64,
+    },
 }
 
 impl Default for MisfirePolicy {
@@ -138,7 +141,7 @@ impl Default for MisfirePolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TriggerSpec {
     Cron {
@@ -149,11 +152,14 @@ pub enum TriggerSpec {
         misfire: MisfirePolicy,
     },
     Interval {
+        #[ts(type = "number")]
         every_ms: u64,
         #[serde(default)]
+        #[ts(type = "number")]
         jitter_ms: u64,
     },
     At {
+        #[ts(type = "number")]
         timestamp_ms: i64,
         #[serde(default)]
         misfire: MisfirePolicy,
@@ -168,7 +174,7 @@ pub enum TriggerSpec {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum PredicateOp {
     Eq,
@@ -179,7 +185,7 @@ pub enum PredicateOp {
     Exists,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct Predicate {
     pub path: String,
     pub op: PredicateOp,
@@ -187,7 +193,7 @@ pub struct Predicate {
     pub value: Value,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TriageBehavior {
     #[default]
@@ -195,17 +201,18 @@ pub enum TriageBehavior {
     Gate,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct FilterSpec {
     #[serde(default)]
     pub predicates: Vec<Predicate>,
     #[serde(default)]
     pub triage: TriageBehavior,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub gate_prompt: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ConcurrencyMode {
     #[default]
@@ -216,21 +223,27 @@ pub enum ConcurrencyMode {
     Parallel,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct ExecutionPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub partition_key: Option<String>,
     #[serde(default)]
+    #[ts(type = "number")]
     pub debounce_ms: u64,
     #[serde(default = "default_max_batch_wait")]
+    #[ts(type = "number")]
     pub max_batch_wait_ms: u64,
     #[serde(default)]
     pub concurrency: ConcurrencyMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub max_steps: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub worktree_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
     pub preload_skills: Vec<String>,
 }
 
@@ -248,37 +261,48 @@ impl Default for ExecutionPolicy {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct RoutinePolicyOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub allow_only: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub notify_channels: Option<Vec<String>>,
 }
 
 /// Complete declarative routine specification (used across TOML config, `+++` Markdown playbooks,
 /// REST creation, and `routines.propose`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct RoutineSpec {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    #[ts(as = "Option<String>", optional)]
     pub agent_id: String,
     #[serde(default = "default_true")]
+    #[ts(as = "Option<bool>", optional)]
     pub enabled: bool,
     #[serde(default = "default_readonly_mode")]
+    #[ts(as = "Option<RunMode>", optional)]
     pub mode: RunMode,
     #[serde(default)]
+    #[ts(as = "Option<Vec<TriggerSpec>>", optional)]
     pub triggers: Vec<TriggerSpec>,
     #[serde(default)]
+    #[ts(as = "Option<FilterSpec>", optional)]
     pub filter: FilterSpec,
     #[serde(default)]
+    #[ts(as = "Option<ExecutionPolicy>", optional)]
     pub execution: ExecutionPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub policy_override: Option<RoutinePolicyOverride>,
     #[serde(default)]
+    #[ts(as = "Option<String>", optional)]
     pub prompt_template: String,
     #[serde(default = "default_max_consecutive_failures")]
+    #[ts(as = "Option<u32>", optional)]
     pub max_consecutive_failures: u32,
 }
 
@@ -567,91 +591,123 @@ pub fn parse_routine_playbook_markdown(raw: &str) -> Result<RoutineSpec> {
 // Control Plane REST & CLI DTOs (`WP-10` Section 6)
 // ============================================================================
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct ListRoutinesQuery {
     #[serde(default)]
+    #[ts(optional)]
     pub agent_id: Option<String>,
     #[serde(default)]
+    #[ts(optional)]
     pub status: Option<String>,
     #[serde(default)]
+    #[ts(optional)]
     pub origin: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct RoutineSummaryDto {
     pub id: String,
     pub agent_id: String,
     pub name: String,
     pub origin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub source_path: Option<String>,
     pub status: String,
     pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(as = "Option<f64>", optional)]
     pub next_fire_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(as = "Option<f64>", optional)]
     pub last_fired_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(as = "Option<f64>", optional)]
     pub last_success_at: Option<i64>,
+    #[ts(type = "number")]
     pub run_count: i64,
     pub consecutive_failures: u32,
     pub max_consecutive_failures: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub last_error: Option<String>,
     pub pending_batch_count: usize,
     pub created_by: String,
+    #[ts(type = "number")]
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct ListRoutinesResponse {
     pub routines: Vec<RoutineSummaryDto>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct RoutineRunHistoryItem {
     pub run_id: String,
     pub routine_id: String,
     pub partition_key: String,
     pub trigger_summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub proposed_cursor: Option<Value>,
+    #[ts(type = "number")]
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct RoutineDetailResponse {
+    /// Pending partitions in next-fire order. Raw event payloads stay in the store.
+    #[serde(default)]
+    pub pending_batches: Vec<PendingRoutineBatch>,
     pub summary: RoutineSummaryDto,
     pub triggers: Vec<TriggerSpec>,
     pub filter: FilterSpec,
     pub execution: ExecutionPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub policy_override: Option<RoutinePolicyOverride>,
     pub prompt_template: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub cursor: Option<Value>,
     pub recent_runs: Vec<RoutineRunHistoryItem>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+pub struct PendingRoutineBatch {
+    pub partition_key: String,
+    #[ts(type = "number")]
+    pub event_count: i64,
+    #[ts(type = "number")]
+    pub first_event_at: i64,
+    #[ts(type = "number")]
+    pub fire_after_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct CreateRoutineRequest {
     #[serde(flatten)]
     pub spec: RoutineSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub created_by: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 pub struct FireRoutineRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub mock_event: Option<Value>,
     #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
     pub dry_run: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct FireRoutineResponse {
     pub routine_id: String,
     pub dry_run: bool,
@@ -659,14 +715,16 @@ pub struct FireRoutineResponse {
     pub partition_key: String,
     pub rendered_prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub run_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 pub struct RoutineMutationResponse {
     pub routine_id: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(as = "Option<f64>", optional)]
     pub next_fire_at: Option<i64>,
 }
 

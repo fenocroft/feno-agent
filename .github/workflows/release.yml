@@ -9,6 +9,17 @@ permissions:
   contents: read
 
 jobs:
+  control-plane:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo run --locked -p xtask -- export-ui-types --check
+      - run: cargo test --locked -p feno-protocol -p fenod -p feno --lib
+      - run: cargo test --locked -p fenod --test crash_recovery_and_control
+
   macos-compile-gate:
     runs-on: macos-15
     steps:
@@ -22,6 +33,7 @@ jobs:
           fi
 
   build-matrix:
+    needs: control-plane
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
@@ -49,6 +61,11 @@ jobs:
             "https://github.com/goreleaser/nfpm/releases/download/v2.45.0/nfpm_2.45.0_Linux_$NFPM_RELEASE_ARCH.tar.gz" |
             tar -xz -C "$RUNNER_TEMP/nfpm" nfpm
           echo "$RUNNER_TEMP/nfpm" >> "$GITHUB_PATH"
+      - name: Embed matching UI release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash packaging/fetch-ui.sh "$GITHUB_REF_NAME"
       - run: bash packaging/build-linux.sh "$ARCH"
       - name: Package install smoke test
         env:

@@ -10,6 +10,7 @@ pub mod paths;
 pub mod playbooks;
 pub mod routines;
 pub mod skills;
+pub mod ui_api;
 
 pub use api::*;
 pub use canonical::*;

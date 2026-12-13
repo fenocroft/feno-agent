@@ -6,6 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod ui_types;
+
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
@@ -14,6 +16,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Task {
+    /// Generate the TypeScript control-plane contract, or check it for drift.
+    ///
+    /// Without --out, use the checked-in snapshot in this repository. To sync
+    /// the frontend, run again with --out pointing to its feno-api-types.ts.
+    ExportUiTypes {
+        /// Output file; defaults to xtask/feno-api-types.ts.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Fail if the file does not match the generated contract; never write files.
+        #[arg(long)]
+        check: bool,
+    },
     /// Generate compressed manuals and Bash, Zsh, and Fish completions.
     DistAssets {
         #[arg(long)]
@@ -41,6 +55,11 @@ fn main() -> Result<()> {
     let target_dir =
         env::var_os("CARGO_TARGET_DIR").map_or_else(|| workspace.join("target"), PathBuf::from);
     match Cli::parse().command {
+        Task::ExportUiTypes { out, check } => {
+            let path = out.unwrap_or_else(|| workspace.join("xtask/feno-api-types.ts"));
+            ui_types::export(&path, check)?;
+            println!("{}", path.display());
+        }
         Task::DistAssets { out_dir } => {
             let path = out_dir.unwrap_or_else(|| target_dir.join("dist/assets"));
             dist_assets(&path)?;

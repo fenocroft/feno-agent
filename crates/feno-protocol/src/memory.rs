@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+use ts_rs::TS;
 
 #[async_trait::async_trait]
 pub trait MemoryIndex: Send + Sync {
@@ -24,7 +25,7 @@ pub trait MemoryIndex: Send + Sync {
     ) -> anyhow::Result<Vec<EpisodeHit>>;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum MemoryScope {
     Global,
@@ -55,7 +56,7 @@ impl FromStr for MemoryScope {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryCategory {
     Preference,
@@ -65,7 +66,7 @@ pub enum MemoryCategory {
     Decision,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustLevel {
     Trusted,
@@ -73,7 +74,7 @@ pub enum TrustLevel {
     Rejected,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct MemoryEntry {
     pub id: String,
     pub scope: MemoryScope,
@@ -86,8 +87,11 @@ pub struct MemoryEntry {
     pub source_run_id: Option<String>,
     pub supersedes_id: Option<String>,
     pub superseded_by_id: Option<String>,
+    #[ts(type = "number")]
     pub hit_count: i64,
+    #[ts(type = "number")]
     pub last_verified_at: i64,
+    #[ts(type = "number")]
     pub created_at: i64,
 }
 

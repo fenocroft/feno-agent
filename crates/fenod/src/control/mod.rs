@@ -16,11 +16,11 @@ use crate::{
     },
     store::{CreateRoutineRunSpec, RoutineStoreError, StagedRoutineEvent, StateStore},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State, connect_info::ConnectInfo},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{
@@ -28,24 +28,26 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
     routing::{get, post},
+    serve::IncomingStream,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use feno_protocol::{
-    ApprovalDecisionRequest, ApprovalDecisionResponse, CancelRunResponse, CreateRoutineRequest,
-    DaemonConfig, EventOccurrence, FireRoutineRequest, FireRoutineResponse,
+    ApprovalDecisionRequest, ApprovalDecisionResponse, ApprovalDecisionValue, CancelRunResponse,
+    CreateRoutineRequest, DaemonConfig, EventOccurrence, FireRoutineRequest, FireRoutineResponse,
     HEADER_MCP_SUBSCRIPTION_ID, HealthResponse, InboundChatNotificationParams,
     ListApprovalsResponse, ListRoutinesQuery, ListRoutinesResponse, ListRunsQuery,
-    ListRunsResponse, McpEventDeliveryMode, PostEventRequest, PostEventResponse,
+    McpEventDeliveryMode, PostEventRequest, PostEventResponse,
     RoutineDetailResponse, RoutineMutationResponse, RoutineOrigin, RoutineSummaryDto,
-    RunDetailResponse, RunEventsQuery, RunStreamEvent, STANDARD_WEBHOOK_TOLERANCE_SECS,
+    RunEventsQuery, RunStreamEvent, STANDARD_WEBHOOK_TOLERANCE_SECS,
     SteerRequest, SteerResponse, VerifiedInboundChatEvent, WebhookOccurrencePayload,
     decode_standard_webhook_secret,
+    ui_api::{AgentTokenBudget, DaemonInfo, UiListRunsResponse, UiRunDetailResponse},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     convert::Infallible,
     net::SocketAddr,
     path::{Path as FsPath, PathBuf},
@@ -55,12 +57,19 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::{
     net::{TcpListener, UnixListener},
-    sync::{broadcast, mpsc},
+    sync::{broadcast, mpsc, watch},
     task::JoinHandle,
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
+
+mod auth;
+mod plugins;
+mod runs;
+mod sse;
+mod static_ui;
+mod studios;
 
 pub struct ControlState {
     pub store: StateStore,
@@ -71,6 +80,8 @@ pub struct ControlState {
     pub mcp_events: Option<Arc<McpEventSupervisor>>,
     pub routines: Option<Arc<RoutineEngine>>,
     pub started_at: Instant,
+    token_budgets_per_agent: BTreeMap<String, AgentTokenBudget>,
+    credential_changes: watch::Sender<()>,
 }
 
 impl ControlState {
@@ -89,6 +100,8 @@ impl ControlState {
             mcp_events: None,
             routines: None,
             started_at: Instant::now(),
+            token_budgets_per_agent: BTreeMap::new(),
+            credential_changes: watch::channel(()).0,
         }
     }
 
@@ -106,16 +119,53 @@ impl ControlState {
         self.routines = Some(routines);
         self
     }
+
+    pub fn with_token_budgets(mut self, config: &feno_protocol::FenoConfig) -> Self {
+        // These are startup estimates; actual prompt contents vary across repositories and runs.
+        let tool_specs = crate::policy::host_tool_specs(feno_protocol::RunMode::Mutating);
+        let schema_tokens =
+            serde_json::to_vec(&tool_specs).map_or(0, |tools| tools.len().div_ceil(4));
+        self.token_budgets_per_agent = config
+            .agents
+            .iter()
+            .filter_map(|agent| {
+                config.models.get(&agent.worker_model).map(|model| {
+                    let skill_tokens = skill_view(
+                        &self,
+                        &SkillQuery {
+                            agent: Some(agent.id.clone()),
+                        },
+                    )
+                    .map_or(0, |view| crate::skills::catalog(&view.skills).len().div_ceil(4));
+                    (
+                        agent.id.clone(),
+                        AgentTokenBudget {
+                            context_window: usize::try_from(model.max_context_tokens).unwrap_or(0),
+                            system_tokens: crate::orchestrator::load_system_instructions(agent)
+                                .len()
+                                .div_ceil(4),
+                            skill_tokens,
+                            schema_tokens,
+                            memory_tokens: agent.memory.max_core_memory_bytes.div_ceil(4),
+                        },
+                    )
+                })
+            })
+            .collect();
+        self
+    }
 }
 
 #[derive(Debug)]
 enum ApiError {
     BadRequest(String),
     Unauthorized(String),
+    Forbidden(String),
     NotFound(String),
     Conflict(String),
     PayloadTooLarge(String),
     Internal(String),
+    Unavailable(String),
 }
 
 impl IntoResponse for ApiError {
@@ -123,10 +173,12 @@ impl IntoResponse for ApiError {
         let (status, message, is_unauth) = match self {
             Self::BadRequest(m) => (StatusCode::BAD_REQUEST, m, false),
             Self::Unauthorized(m) => (StatusCode::UNAUTHORIZED, m, true),
+            Self::Forbidden(m) => (StatusCode::FORBIDDEN, m, false),
             Self::NotFound(m) => (StatusCode::NOT_FOUND, m, false),
             Self::Conflict(m) => (StatusCode::CONFLICT, m, false),
             Self::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m, false),
             Self::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m, false),
+            Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m, false),
         };
 
         let mut resp = (status, Json(json!({ "error": message }))).into_response();
@@ -173,9 +225,10 @@ impl From<RoutineStoreError> for ApiError {
     }
 }
 
-fn build_cli_control_routes(state: Arc<ControlState>) -> Router {
+fn build_cli_control_routes() -> Router<Arc<ControlState>> {
     Router::new()
         .route("/v1/health", get(handle_health))
+        .route("/v1/daemon/info", get(handle_daemon_info))
         .route("/v1/events", post(handle_post_event))
         .route("/v1/runs", get(handle_list_runs))
         .route("/v1/runs/{id}", get(handle_get_run))
@@ -194,15 +247,16 @@ fn build_cli_control_routes(state: Arc<ControlState>) -> Router {
         )
         .route("/v1/routines/{id}/pause", post(handle_pause_routine))
         .route("/v1/routines/{id}/resume", post(handle_resume_routine))
-        .route("/v1/routines/{id}/fire", post(handle_fire_routine))
         .route("/v1/skills", get(handle_list_skills))
-        .route("/v1/skills/{name}", get(handle_inspect_skill))
-        .route("/v1/skills/install", post(handle_install_skill))
         .route("/v1/memory", get(handle_list_memory))
         .route("/v1/memory/search", get(handle_search_memory))
         .route("/v1/memory/history", get(handle_memory_history))
         .route("/v1/memory/{id}/{action}", post(handle_review_memory))
-        .with_state(state)
+        .merge(auth::routes())
+        .merge(sse::routes())
+        .merge(studios::routes())
+        .merge(plugins::routes())
+        .merge(runs::routes())
 }
 
 #[derive(Deserialize)]
@@ -255,40 +309,6 @@ async fn handle_list_skills(
         "manifest": skill.manifest, "origin": skill.origin,
         "sandbox_path": skill.sandbox_path(&view.paths, view.native_macos, view.workspace.as_deref()),
     })).collect::<Vec<_>>())))
-}
-
-async fn handle_inspect_skill(
-    State(state): State<Arc<ControlState>>,
-    Path(name): Path<String>,
-    Query(query): Query<SkillQuery>,
-) -> Result<Json<Value>, ApiError> {
-    let view = skill_view(&state, &query)?;
-    let skill = view
-        .skills
-        .get(&name)
-        .ok_or_else(|| ApiError::NotFound(format!("skill '{name}' not found")))?;
-    Ok(Json(crate::skills::read_skill(
-        &view.paths,
-        skill,
-        view.workspace.as_deref(),
-        view.native_macos,
-        None,
-    )?))
-}
-
-#[derive(Deserialize)]
-struct InstallSkill {
-    source: String,
-}
-
-async fn handle_install_skill(
-    State(state): State<Arc<ControlState>>,
-    Json(req): Json<InstallSkill>,
-) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let path = crate::skills::install_source(state.store.platform_paths(), &req.source)
-        .await
-        .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
-    Ok((StatusCode::CREATED, Json(json!({"path": path}))))
 }
 
 #[derive(Deserialize)]
@@ -369,86 +389,60 @@ async fn handle_review_memory(
     ))
 }
 
-fn build_control_router_with_webhook_env(
-    state: Arc<ControlState>,
-    daemon_webhook_secret_env: Option<String>,
-) -> Router {
-    let webhooks = build_webhook_router(
-        Arc::clone(&state.ingress),
-        daemon_webhook_secret_env,
-        false,
-    );
-    let chat_routes = build_chat_inbound_router(Arc::clone(&state), false);
-    let mcp_webhook_routes = build_mcp_webhooks_router(Arc::clone(&state));
-    build_cli_control_routes(state)
-        .merge(webhooks)
-        .merge(chat_routes)
-        .merge(mcp_webhook_routes)
-}
-
-/// Builds the unauthenticated `axum::Router` (suitable for `0600` Unix domain socket listeners and
-/// in-process tests), including `/v1/webhooks/{forge}`, `/v1/chat/inbound`, and `/v1/mcp-webhooks/{sub_id}`.
+/// Builds an in-process router with local administrator privileges for integration tests.
+/// Network listeners must use [`serve_control_plane`] for transport authentication.
 pub fn build_control_router(state: Arc<ControlState>) -> Router {
-    build_control_router_with_webhook_env(state, None)
+    build_transport_router(state, auth::Transport::Local, None)
 }
 
-fn build_authenticated_control_router_with_webhook_env(
+fn build_transport_router(
     state: Arc<ControlState>,
-    expected_token: String,
+    transport: auth::Transport,
     daemon_webhook_secret_env: Option<String>,
 ) -> Router {
-    let expected_digest: [u8; 32] = Sha256::digest(expected_token.as_bytes()).into();
-    let authed_cli = build_cli_control_routes(Arc::clone(&state)).layer(middleware::from_fn(
-        move |req: Request, next: Next| async move {
-            if !verify_bearer_header(req.headers(), &expected_digest) {
-                return ApiError::Unauthorized(
-                    "missing or invalid Authorization: Bearer token".to_string(),
-                )
-                .into_response();
-            }
-            next.run(req).await
-        },
-    ));
+    let tcp = matches!(transport, auth::Transport::Tcp { .. });
+    let auth_state = Arc::clone(&state);
+    let control = build_cli_control_routes()
+        .route_layer(middleware::from_fn(move |req: Request, next: Next| {
+            auth::authorize(Arc::clone(&auth_state), transport.clone(), req, next)
+        }))
+        .with_state(Arc::clone(&state));
     let webhooks = build_webhook_router(
         Arc::clone(&state.ingress),
         daemon_webhook_secret_env,
-        true,
+        tcp,
     );
-    let chat_routes = build_chat_inbound_router(Arc::clone(&state), true);
+    let chat_routes = build_chat_inbound_router(Arc::clone(&state), tcp);
     let mcp_webhook_routes = build_mcp_webhooks_router(state);
-    authed_cli
+    control
         .merge(webhooks)
         .merge(chat_routes)
         .merge(mcp_webhook_routes)
+        .fallback(static_ui::fallback)
 }
 
-/// Wraps the CLI control endpoints in a constant-time (`subtle::ConstantTimeEq`)
-/// `Authorization: Bearer <token>` authentication middleware layer for TCP listeners, while
-/// mounting `/v1/webhooks/{forge}` outside Bearer auth so forge HMAC / token headers authenticate
-/// webhook deliveries directly.
+/// Builds the TCP router with an existing environment-provided administrator credential.
 pub fn build_authenticated_control_router(
     state: Arc<ControlState>,
     expected_token: String,
 ) -> Router {
-    build_authenticated_control_router_with_webhook_env(state, expected_token, None)
+    build_transport_router(
+        state,
+        auth::Transport::Tcp {
+            legacy_digest: (!expected_token.is_empty()
+                && !expected_token.starts_with(auth::TOKEN_MARKER))
+            .then(|| Sha256::digest(expected_token.as_bytes()).into()),
+        },
+        None,
+    )
 }
 
 /// Constant-time Bearer token check over fixed-size SHA-256 digests so neither token prefix nor
 /// token length leaks through response timing.
 pub fn verify_bearer_header(headers: &HeaderMap, expected_sha256: &[u8; 32]) -> bool {
-    let Some(raw_val) = headers.get(header::AUTHORIZATION) else {
+    let Some(token) = auth::bearer_token(headers) else {
         return false;
     };
-    let Ok(raw_str) = raw_val.to_str() else {
-        return false;
-    };
-    let Some(token) = raw_str.strip_prefix("Bearer ") else {
-        return false;
-    };
-    let token = token.trim();
-    if token.is_empty() {
-        return false;
-    }
     let candidate_digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
     bool::from(candidate_digest.ct_eq(expected_sha256))
 }
@@ -457,6 +451,27 @@ pub struct ControlPlaneHandles {
     pub unix_socket_path: PathBuf,
     pub tcp_addr: Option<SocketAddr>,
     pub tasks: Vec<JoinHandle<Result<()>>>,
+}
+
+#[derive(Clone)]
+struct UnixPeer(Option<u32>);
+
+impl axum::extract::connect_info::Connected<IncomingStream<'_, UnixListener>> for UnixPeer {
+    fn connect_info(stream: IncomingStream<'_, UnixListener>) -> Self {
+        Self(stream.io().peer_cred().ok().map(|cred| cred.uid()))
+    }
+}
+
+async fn require_local_peer(req: Request, next: Next) -> Response {
+    let peer_uid = req
+        .extensions()
+        .get::<ConnectInfo<UnixPeer>>()
+        .and_then(|ConnectInfo(UnixPeer(uid))| *uid);
+    if peer_uid != Some(rustix::process::geteuid().as_raw()) {
+        return ApiError::Unauthorized("Unix peer UID does not match the daemon UID".to_string())
+            .into_response();
+    }
+    next.run(req).await
 }
 
 /// Binds the Unix control socket (`0600`, inside a `0700` parent directory, after removing any
@@ -470,13 +485,21 @@ pub async fn serve_control_plane(
     feno_protocol::paths::PlatformPaths::validate_socket_path(&unix_socket_path)?;
     prepare_unix_socket_path(&unix_socket_path)?;
 
+    let tcp_listener = bind_control_tcp(daemon_cfg, &state.store).await?;
+    let tcp_addr = tcp_listener
+        .as_ref()
+        .map(|(listener, _)| listener.local_addr())
+        .transpose()?;
     let unix_listener = UnixListener::bind(&unix_socket_path).with_context(|| {
         format!(
             "failed binding control Unix socket at {}",
             unix_socket_path.display()
         )
     })?;
-    set_unix_socket_0600(&unix_socket_path)?;
+    if let Err(err) = set_unix_socket_0600(&unix_socket_path) {
+        let _ = std::fs::remove_file(&unix_socket_path);
+        return Err(err);
+    }
 
     info!(
         socket = %unix_socket_path.display(),
@@ -484,77 +507,30 @@ pub async fn serve_control_plane(
     );
 
     let mut tasks = Vec::with_capacity(2);
-    let unix_router = build_control_router_with_webhook_env(
+    let unix_router = build_transport_router(
         Arc::clone(&state),
+        auth::Transport::Local,
         daemon_cfg.webhook_secret_env.clone(),
-    );
+    )
+    .layer(middleware::from_fn(require_local_peer));
     let unix_shutdown = shutdown.clone();
     tasks.push(tokio::spawn(async move {
-        axum::serve(unix_listener, unix_router)
-            .with_graceful_shutdown(unix_shutdown.cancelled_owned())
-            .await
-            .context("Unix control server exited with error")
+        axum::serve(
+            unix_listener,
+            unix_router.into_make_service_with_connect_info::<UnixPeer>(),
+        )
+        .with_graceful_shutdown(unix_shutdown.cancelled_owned())
+        .await
+        .context("Unix control server exited with error")
     }));
 
-    let mut tcp_addr = None;
-    if let Some(raw_bind) = daemon_cfg
-        .control_tcp_bind
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let requested_addr: SocketAddr = raw_bind
-            .parse()
-            .with_context(|| format!("invalid daemon.control_tcp_bind '{raw_bind}'"))?;
-
-        let configured_token_env = daemon_cfg
-            .control_bearer_token_env
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-
-        let resolved_token = configured_token_env.and_then(|env_name| {
-            std::env::var(env_name)
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-        });
-
-        if !requested_addr.ip().is_loopback() && resolved_token.is_none() {
-            let env_hint = configured_token_env.unwrap_or("<unset control_bearer_token_env>");
-            bail!(
-                "refusing to bind non-loopback control_tcp_bind '{requested_addr}' without a non-empty Bearer token in '{env_hint}'"
-            );
-        }
-
-        let tcp_router = match resolved_token {
-            Some(tok) => build_authenticated_control_router_with_webhook_env(
-                state,
-                tok,
-                daemon_cfg.webhook_secret_env.clone(),
-            ),
-            None => {
-                if let Some(env_name) = configured_token_env {
-                    warn!(
-                        bind = %requested_addr,
-                        token_env = %env_name,
-                        "Loopback TCP control listener running without Bearer auth because token env var is unset"
-                    );
-                }
-                build_control_router_with_webhook_env(
-                    state,
-                    daemon_cfg.webhook_secret_env.clone(),
-                )
-            }
-        };
-
-        let tcp_listener = TcpListener::bind(requested_addr)
-            .await
-            .with_context(|| format!("failed binding control TCP listener on {requested_addr}"))?;
-        let bound_addr = tcp_listener.local_addr()?;
-        tcp_addr = Some(bound_addr);
-
-        info!(addr = %bound_addr, "Control plane listening on TCP");
+    if let Some((tcp_listener, legacy_digest)) = tcp_listener {
+        let tcp_router = build_transport_router(
+            state,
+            auth::Transport::Tcp { legacy_digest },
+            daemon_cfg.webhook_secret_env.clone(),
+        );
+        info!(addr = ?tcp_addr, "Control plane listening on TCP");
 
         let tcp_shutdown = shutdown.clone();
         tasks.push(tokio::spawn(async move {
@@ -570,6 +546,45 @@ pub async fn serve_control_plane(
         tcp_addr,
         tasks,
     })
+}
+
+async fn bind_control_tcp(
+    daemon_cfg: &DaemonConfig,
+    store: &StateStore,
+) -> Result<Option<(TcpListener, Option<[u8; 32]>)>> {
+    let Some(raw_bind) = daemon_cfg
+        .control_tcp_bind
+        .as_deref()
+        .map(str::trim)
+        .filter(|bind| !bind.is_empty())
+    else {
+        return Ok(None);
+    };
+    let addr: SocketAddr = raw_bind
+        .parse()
+        .with_context(|| format!("invalid daemon.control_tcp_bind '{raw_bind}'"))?;
+    let legacy_digest = daemon_cfg
+        .control_bearer_token_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .and_then(|name| std::env::var(name).ok())
+        .filter(|token| {
+            let token = token.trim();
+            !token.is_empty() && !token.starts_with(auth::TOKEN_MARKER)
+        })
+        .map(|token| Sha256::digest(token.trim().as_bytes()).into());
+    if legacy_digest.is_none() && !auth::has_active_pat(store).await? {
+        warn!(
+            bind = %addr,
+            "TCP control listener is disabled until a token exists; run `feno token create bootstrap --role admin` over the local socket, then restart fenod"
+        );
+        return Ok(None);
+    }
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed binding control TCP listener on {addr}"))?;
+    Ok(Some((listener, legacy_digest)))
 }
 
 fn prepare_unix_socket_path(sock_path: &FsPath) -> Result<()> {
@@ -639,6 +654,43 @@ async fn handle_health(
     }))
 }
 
+async fn handle_daemon_info(
+    State(state): State<Arc<ControlState>>,
+    Extension(caller): Extension<auth::Caller>,
+) -> Result<Json<DaemonInfo>, ApiError> {
+    let (instance_id, active_runs, pending_approvals): (String, i64, i64) = sqlx::query_as(
+        "SELECT instance_id,
+            (SELECT count(*) FROM runs WHERE state IN ('QUEUED', 'RUNNING', 'WAITING_APPROVAL', 'SLEEPING')),
+            (SELECT count(*) FROM approvals WHERE decision = 'PENDING')
+         FROM daemon_identity WHERE singleton = 1",
+    )
+    .fetch_one(&state.store.reader)
+    .await
+    .context("reading daemon identity and activity counts")?;
+    let mut hostname = [0_u8; 256];
+    let hostname = if unsafe { libc::gethostname(hostname.as_mut_ptr().cast(), hostname.len()) } == 0 {
+        let end = hostname
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(hostname.len());
+        String::from_utf8_lossy(&hostname[..end]).into_owned()
+    } else {
+        "unknown".to_string()
+    };
+    Ok(Json(DaemonInfo {
+        instance_id,
+        hostname,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        uptime_ms: state.started_at.elapsed().as_millis() as u64,
+        caller_role: caller.role,
+        active_runs_count: active_runs as usize,
+        pending_approvals_count: pending_approvals as usize,
+        token_budgets_per_agent: state.token_budgets_per_agent.clone(),
+    }))
+}
+
 async fn handle_post_event(
     State(state): State<Arc<ControlState>>,
     Json(req): Json<PostEventRequest>,
@@ -661,30 +713,33 @@ async fn handle_post_event(
 async fn handle_list_runs(
     State(state): State<Arc<ControlState>>,
     Query(query): Query<ListRunsQuery>,
-) -> Result<Json<ListRunsResponse>, ApiError> {
-    let resp = state.store.list_runs(&query).await?;
+) -> Result<Json<UiListRunsResponse>, ApiError> {
+    let resp = state.store.list_control_runs(&query).await?;
     Ok(Json(resp))
 }
 
 async fn handle_get_run(
     State(state): State<Arc<ControlState>>,
     Path(id): Path<String>,
-) -> Result<Json<RunDetailResponse>, ApiError> {
-    let run = state
+) -> Result<Json<UiRunDetailResponse>, ApiError> {
+    let detail = state
         .store
-        .get_run_summary(&id)
+        .get_control_run(&id)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("run '{id}' not found")))?;
 
-    let cache_hit_ratio = if run.prompt_tokens > 0 {
-        (run.cached_tokens as f64 / run.prompt_tokens as f64).clamp(0.0, 1.0)
+    let usage = &detail.run.summary;
+    let cache_hit_ratio = if usage.prompt_tokens > 0 {
+        (usage.cached_tokens as f64 / usage.prompt_tokens as f64).clamp(0.0, 1.0)
     } else {
         0.0
     };
     let pending_approvals = state.store.list_pending_approvals(Some(&id)).await?;
 
-    Ok(Json(RunDetailResponse {
-        run,
+    Ok(Json(UiRunDetailResponse {
+        run: detail.run,
+        goal: Some(detail.goal),
+        parent_thread_run_id: detail.parent_thread_run_id,
         cache_hit_ratio,
         pending_approvals,
     }))
@@ -1000,19 +1055,34 @@ async fn handle_list_approvals(
     Ok(Json(ListApprovalsResponse { approvals }))
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ApprovalDecisionInput {
+    Browser { approved: bool, note: Option<String> },
+    Legacy(ApprovalDecisionRequest),
+}
+
 async fn handle_decide_approval(
     State(state): State<Arc<ControlState>>,
+    Extension(caller): Extension<auth::Caller>,
     Path(id): Path<String>,
-    Json(req): Json<ApprovalDecisionRequest>,
+    Json(req): Json<ApprovalDecisionInput>,
 ) -> Result<Json<ApprovalDecisionResponse>, ApiError> {
-    let decided_by = if req.decided_by.trim().is_empty() {
-        "cli"
-    } else {
-        req.decided_by.trim()
+    let (decision, note, legacy_label) = match req {
+        ApprovalDecisionInput::Browser { approved, note } => {
+            let decision = if approved {
+                ApprovalDecisionValue::Approved
+            } else {
+                ApprovalDecisionValue::Denied
+            };
+            (decision, note, None)
+        }
+        ApprovalDecisionInput::Legacy(req) => (req.decision, req.note, Some(req.decided_by)),
     };
+    let decided_by = caller.approval_actor(legacy_label.as_deref());
     let resp = state
         .store
-        .record_approval_decision(&id, req.decision, decided_by, req.note.as_deref())
+        .record_approval_decision(&id, decision, &decided_by, note.as_deref())
         .await?;
 
     if let Some(re) = state

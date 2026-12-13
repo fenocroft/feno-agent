@@ -14,8 +14,9 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     str::FromStr,
 };
+use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum PlaybookCategory {
     Review,
@@ -37,7 +38,7 @@ impl PlaybookCategory {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum BlueprintVarType {
     Enum,
@@ -73,11 +74,12 @@ impl BlueprintVarType {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct BlueprintVarSpec {
     #[serde(rename = "type")]
     pub var_type: BlueprintVarType,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
     pub values: Vec<String>,
     #[serde(default)]
     pub required: bool,
@@ -86,12 +88,14 @@ pub struct BlueprintVarSpec {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_opt_scalar_string"
     )]
+    #[ts(optional)]
     pub default: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_opt_scalar_string"
     )]
+    #[ts(optional)]
     pub example: Option<String>,
     #[serde(default)]
     pub description: String,
@@ -143,14 +147,14 @@ pub struct BlueprintHeader {
     pub computed: BTreeMap<String, BlueprintComputedSpec>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct PlaybooksCatalogIndex {
     pub schema_version: u32,
     pub generated_at: String,
     pub playbooks: Vec<CatalogPlaybook>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct CatalogPlaybook {
     pub slug: String,
     pub name: String,
@@ -163,6 +167,7 @@ pub struct CatalogPlaybook {
     pub triggers_summary: Vec<String>,
     pub concurrency: ConcurrencyMode,
     #[serde(default)]
+    #[ts(type = "number")]
     pub debounce_ms: u64,
     #[serde(default)]
     pub required_plugins: Vec<String>,

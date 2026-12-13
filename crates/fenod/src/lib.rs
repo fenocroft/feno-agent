@@ -177,6 +177,15 @@ pub struct ToolCallContext {
 
 #[async_trait]
 pub trait ToolRouter: Send + Sync {
+    /// Bind live host policy before applying any per-routine restrictions.
+    fn bind_agent_policy(
+        &self,
+        _agent_id: &str,
+        policy: Arc<dyn PolicyEvaluator>,
+    ) -> Arc<dyn PolicyEvaluator> {
+        policy
+    }
+
     /// Returns deterministically sorted `ToolSpec`s (guest + host tools) allowed for `(agent_id, mode)`.
     async fn tool_specs(&self, agent_id: &str, mode: RunMode) -> Result<Vec<ToolSpec>>;
 

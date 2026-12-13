@@ -1,6 +1,6 @@
 use crate::{
     CroftError, CroftResult,
-    server::ActiveRequest,
+    server::{ActiveRequest, ToolOutput},
     tools::{CroftContext, RawToolOutcome, fs::resolve_workspace_path},
 };
 use serde::Deserialize;
@@ -15,14 +15,17 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt},
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Mutex, mpsc},
 };
 use ulid::Ulid;
 
 pub const DEFAULT_SHELL_TIMEOUT_MS: u64 = 120_000;
 const KILL_GRACE_DURATION: Duration = Duration::from_secs(2);
+const OUTPUT_READ_BYTES: usize = 4096;
+const OUTPUT_STREAM_BYTES: usize = 256 * 1024;
+const OUTPUT_STREAM_CHUNKS: usize = 256;
 
 #[derive(Debug, Deserialize)]
 struct ShellExecArgs {
@@ -37,6 +40,15 @@ pub async fn exec(
     ctx: &CroftContext,
     args: &Value,
     active: &Arc<ActiveRequest>,
+) -> CroftResult<RawToolOutcome> {
+    exec_with_output(ctx, args, active, None).await
+}
+
+pub(crate) async fn exec_with_output(
+    ctx: &CroftContext,
+    args: &Value,
+    active: &Arc<ActiveRequest>,
+    output: Option<mpsc::Sender<ToolOutput>>,
 ) -> CroftResult<RawToolOutcome> {
     let parsed: ShellExecArgs = serde_json::from_value(args.clone())
         .map_err(|e| CroftError::InvalidArguments(format!("shell.exec: {e}")))?;
@@ -66,22 +78,13 @@ pub async fn exec(
         active.register_pgid(pgid);
     }
 
-    let mut stdout_pipe = child.stdout.take().expect("stdout piped");
-    let mut stderr_pipe = child.stderr.take().expect("stderr piped");
-
-    let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf).await;
-        buf
-    });
-    let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf).await;
-        buf
-    });
+    let stdout_pipe = child.stdout.take().expect("stdout piped");
+    let stderr_pipe = child.stderr.take().expect("stderr piped");
+    let stdout_task = tokio::spawn(capture_pipe(stdout_pipe, output.clone(), "stdout"));
+    let stderr_task = tokio::spawn(capture_pipe(stderr_pipe, output, "stderr"));
 
     enum WaitOutcome {
-        Completed(ExitStatus),
+        Completed(std::io::Result<ExitStatus>),
         TimedOut,
         Cancelled,
     }
@@ -89,7 +92,7 @@ pub async fn exec(
     let wait_outcome = tokio::select! {
         _ = active.cancel.cancelled() => WaitOutcome::Cancelled,
         _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => WaitOutcome::TimedOut,
-        res = child.wait() => WaitOutcome::Completed(res?),
+        res = child.wait() => WaitOutcome::Completed(res),
     };
 
     match wait_outcome {
@@ -118,7 +121,13 @@ pub async fn exec(
             ));
             Ok(RawToolOutcome::err(combined))
         }
-        WaitOutcome::Completed(status) => {
+        WaitOutcome::Completed(Err(err)) => {
+            active.clear_pgid();
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(err.into())
+        }
+        WaitOutcome::Completed(Ok(status)) => {
             active.clear_pgid();
             let stdout_bytes = drain_pipe_task(stdout_task).await;
             let stderr_bytes = drain_pipe_task(stderr_task).await;
@@ -143,10 +152,75 @@ pub async fn exec(
     }
 }
 
-async fn drain_pipe_task(handle: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
-    match tokio::time::timeout(Duration::from_millis(500), handle).await {
+async fn capture_pipe(
+    mut pipe: impl AsyncRead + Unpin,
+    output: Option<mpsc::Sender<ToolOutput>>,
+    stream: &'static str,
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let Some(output) = output else {
+        let _ = pipe.read_to_end(&mut bytes).await;
+        return bytes;
+    };
+
+    let mut buffer = [0; OUTPUT_READ_BYTES];
+    let mut next_byte = 0;
+    let mut bytes_left = OUTPUT_STREAM_BYTES;
+    let mut chunks_left = OUTPUT_STREAM_CHUNKS;
+    loop {
+        let size = pipe.read(&mut buffer).await.unwrap_or(0);
+        bytes.extend_from_slice(&buffer[..size]);
+        let pending = &bytes[next_byte..];
+        // A pipe read may end in the middle of a code point. Keep that suffix until
+        // the next read; genuinely invalid bytes (and incomplete EOF) become U+FFFD.
+        let incomplete = if size == 0 {
+            0
+        } else {
+            pending.utf8_chunks().last().map_or(0, |chunk| {
+                let invalid = chunk.invalid();
+                if std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none()) {
+                    invalid.len()
+                } else {
+                    0
+                }
+            })
+        };
+        let ready = &pending[..pending.len() - incomplete];
+        next_byte += ready.len();
+        // Live output is best effort. Pipe draining and the original artifact/result
+        // continue even when the client cannot keep up or the live budget is spent.
+        if !ready.is_empty()
+            && let Ok(permit) = output.try_reserve()
+        {
+            let text = String::from_utf8_lossy(ready);
+            let end = text.floor_char_boundary(bytes_left.min(text.len()));
+            if end > 0 {
+                permit.send(ToolOutput {
+                    stream,
+                    text: text[..end].to_owned(),
+                });
+                bytes_left -= end;
+                chunks_left -= 1;
+            }
+        }
+        if size == 0 {
+            return bytes;
+        }
+        if bytes_left < 4 || chunks_left == 0 || output.is_closed() {
+            let _ = pipe.read_to_end(&mut bytes).await;
+            return bytes;
+        }
+    }
+}
+
+async fn drain_pipe_task(mut handle: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
+    match tokio::time::timeout(Duration::from_millis(500), &mut handle).await {
         Ok(Ok(bytes)) => bytes,
-        _ => Vec::new(),
+        Ok(Err(_)) => Vec::new(),
+        Err(_) => {
+            handle.abort();
+            Vec::new()
+        }
     }
 }
 
@@ -331,7 +405,10 @@ pub async fn poll_handle(ctx: &CroftContext, args: &Value) -> CroftResult<RawToo
         map.get(&parsed.handle_id).cloned()
     }
     .ok_or_else(|| {
-        CroftError::ToolFailed(format!("unknown background handle_id '{}'", parsed.handle_id))
+        CroftError::ToolFailed(format!(
+            "unknown background handle_id '{}'",
+            parsed.handle_id
+        ))
     })?;
 
     let mut bg = bg_arc.lock().await;
@@ -415,5 +492,28 @@ pub(crate) async fn shutdown_all_bg(ctx: &CroftContext) {
             let pgid = bg.pgid;
             let _ = terminate_pgid_and_reap(&mut bg.child, pgid).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn pipe_stream_preserves_utf8_across_reads_and_raw_bytes() {
+        let (mut writer, reader) = tokio::io::duplex(1);
+        let (output_tx, mut output_rx) = mpsc::channel(16);
+        let task = tokio::spawn(capture_pipe(reader, Some(output_tx), "stdout"));
+        let bytes = b"A\xf0\x9f\xa6\x80B\xffC\xe2\x82";
+        writer.write_all(bytes).await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert_eq!(task.await.unwrap(), bytes);
+        let mut text = String::new();
+        while let Some(chunk) = output_rx.recv().await {
+            assert_eq!(chunk.stream, "stdout");
+            text.push_str(&chunk.text);
+        }
+        assert_eq!(text, String::from_utf8_lossy(bytes));
     }
 }

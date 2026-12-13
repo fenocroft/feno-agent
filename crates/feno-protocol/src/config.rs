@@ -347,7 +347,7 @@ fn default_approval_ttl_ms() -> i64 {
     86_400_000
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 pub enum McpPluginTransportKind {
     Stdio,
@@ -600,21 +600,9 @@ impl FenoConfig {
         if let Some(bind) = &self.daemon.control_tcp_bind {
             let trimmed = bind.trim();
             if !trimmed.is_empty() {
-                let addr: SocketAddr = trimmed
-                    .parse()
+                trimmed
+                    .parse::<SocketAddr>()
                     .with_context(|| format!("invalid daemon.control_tcp_bind '{trimmed}'"))?;
-                if !addr.ip().is_loopback() {
-                    let has_token_env = self
-                        .daemon
-                        .control_bearer_token_env
-                        .as_deref()
-                        .is_some_and(|v| !v.trim().is_empty());
-                    if !has_token_env {
-                        bail!(
-                            "non-loopback daemon.control_tcp_bind '{trimmed}' requires daemon.control_bearer_token_env"
-                        );
-                    }
-                }
             }
         }
 
@@ -1032,11 +1020,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_loopback_tcp_without_bearer_token_env() {
+    fn allows_non_loopback_tcp_with_runtime_token_configuration() {
         let raw = std::fs::read_to_string(example_toml_path()).unwrap();
         let mut cfg = FenoConfig::from_toml_str(&raw).unwrap();
         cfg.daemon.control_tcp_bind = Some("0.0.0.0:8420".into());
         cfg.daemon.control_bearer_token_env = Some(String::new());
+        assert!(cfg.validate().is_ok());
+        cfg.daemon.control_tcp_bind = Some("invalid address".into());
         assert!(cfg.validate().is_err());
     }
 

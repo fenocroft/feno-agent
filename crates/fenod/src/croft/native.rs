@@ -205,6 +205,24 @@ pub fn resolve_feno_croft_binary_with(
     current_exe: Option<&Path>,
     path_var: Option<&OsStr>,
 ) -> Result<PathBuf> {
+    resolve_with_libexec(
+        config,
+        feno_croft_env,
+        cargo_fenod_exe,
+        current_exe,
+        path_var,
+        || feno_protocol::paths::PlatformPaths::native_croft_libexec(current_exe),
+    )
+}
+
+fn resolve_with_libexec(
+    config: &CroftConfig,
+    feno_croft_env: Option<&OsStr>,
+    cargo_fenod_exe: Option<&OsStr>,
+    current_exe: Option<&Path>,
+    path_var: Option<&OsStr>,
+    libexec: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf> {
     let image_trimmed = config.image.trim();
     if !image_trimmed.is_empty() {
         let expanded = expand_path(image_trimmed);
@@ -236,7 +254,7 @@ pub fn resolve_feno_croft_binary_with(
         }
     }
 
-    if let Some(path) = feno_protocol::paths::PlatformPaths::native_croft_libexec(current_exe) {
+    if let Some(path) = libexec() {
         return Ok(path);
     }
 
@@ -950,25 +968,41 @@ mod tests {
         .unwrap();
         assert_eq!(found, env_bin);
 
-        // 3. Adjacent `parent()/../feno-croft` next to `current_exe()` (`target/debug/deps/...`).
-        let found = resolve_feno_croft_binary_with(
+        // A packaged guest takes precedence over the adjacent development binary.
+        let installed = tmp.path().join("libexec/feno/feno-croft");
+        make_executable(&installed);
+        let found = resolve_with_libexec(
             &cfg_tag,
             None,
             None,
             Some(&adj_fenod),
             Some(path_dir.as_os_str()),
+            || Some(installed.clone()),
+        )
+        .unwrap();
+        assert_eq!(found, installed);
+
+        // Simulate an unpackaged build even on a host with feno installed.
+        let found = resolve_with_libexec(
+            &cfg_tag,
+            None,
+            None,
+            Some(&adj_fenod),
+            Some(path_dir.as_os_str()),
+            || None,
         )
         .unwrap();
         assert_eq!(found, adj_croft);
 
         // 4. `$PATH` fallback.
         let cfg_empty = sample_native_config("", NetworkMode::None);
-        let found = resolve_feno_croft_binary_with(
+        let found = resolve_with_libexec(
             &cfg_empty,
             None,
             None,
             None,
             Some(path_dir.as_os_str()),
+            || None,
         )
         .unwrap();
         assert_eq!(found, path_croft);
@@ -976,12 +1010,13 @@ mod tests {
         // 5. Actionable error when binary cannot be located anywhere.
         let empty_dir = tmp.path().join("empty-path");
         std::fs::create_dir_all(&empty_dir).unwrap();
-        let err = resolve_feno_croft_binary_with(
+        let err = resolve_with_libexec(
             &cfg_empty,
             None,
             None,
             None,
             Some(empty_dir.as_os_str()),
+            || None,
         )
         .unwrap_err()
         .to_string();

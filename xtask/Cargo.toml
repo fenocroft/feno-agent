@@ -12,5 +12,10 @@ clap.workspace = true
 clap_complete = "4.5"
 clap_mangen = "0.2"
 feno = { path = "../crates/feno" }
+feno-protocol.workspace = true
 fenod = { path = "../crates/fenod" }
 flate2 = "1"
+ts-rs = { version = "10", features = ["serde-json-impl"] }
+
+[dev-dependencies]
+tempfile.workspace = true

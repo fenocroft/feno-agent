@@ -96,6 +96,18 @@ In **Skill Studio**, choose an **Agent workspace**. Under **Catalog**, search or
 
 ![Skill Studio showing catalog filters and the Install to User and Install to Repo actions](/assets/docs/skills.webp)
 
+### Ask an agent to create a skill, playbook or plugin
+
+Install the relevant authoring skill from **Catalog**, then open **Console** and select it under **Preload skills** for a new session. Try one of these requests:
+
+| Preload | Example request |
+| --- | --- |
+| `fenocroft-skill-author` | Propose a skill that checks a pull request for missing documentation and returns a checklist. |
+| `fenocroft-playbook-author` | Propose a read-only playbook for this agent to summarize documentation changes on Mondays at 09:00 UTC. |
+| `fenocroft-plugin-author` | Draft a stdio MCP plugin that converts Unix timestamps to UTC. Include tests and a sample configuration. |
+
+For skill and routine proposals, open **Approvals** to review the files or schedule before activation. If a proposal tool is unavailable, the agent can return a draft instead. A plugin draft is source code: review and test it before you [attach it to an agent](@/docs/mcp-plugins.md). See the [authoring guide](/authoring/) for CLI installation and more examples.
+
 ### Routines and playbooks
 
 In **Playbook & Routine Studio**, choose a blueprint in **Blueprint Gallery**, select **Configure & Instantiate**, fill its parameters and agent, then instantiate it. In **Active Routines & Editor**, select a routine to inspect the playbook, schedule, predicates, cursor and recent runs. Use the inspector's preview and dry-run tools to check behavior before saving changes. **Pause**, **Resume**, and **Fire Now** operate on the selected routine's row; a pending approval cannot be fired. File- and TOML-defined routines have different mutability restrictions from runtime-created routines.

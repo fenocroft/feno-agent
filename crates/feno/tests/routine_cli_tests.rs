@@ -88,6 +88,7 @@ impl MockRoutineDaemon {
                     concurrency: ConcurrencyMode::CancelPrevious,
                     max_steps: Some(15),
                     worktree_ref: Some("{{ event.data.head_sha }}".to_string()),
+                    preload_skills: Vec::new(),
                 },
                 policy_override: Some(RoutinePolicyOverride {
                     allow_only: Some(vec!["fs.read_range".into(), "search.*".into()]),

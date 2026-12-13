@@ -190,6 +190,42 @@ impl RoutineEngine {
             .and_then(|a| a.repos.first().map(|r| r.id.clone()))
     }
 
+    fn append_preloaded_skills(
+        &self,
+        routine: &RoutineRecord,
+        effective_mode: RunMode,
+        rendered_prompt: &mut String,
+    ) -> bool {
+        if routine.execution.preload_skills.is_empty() {
+            return false;
+        }
+        let Some(agent) = self.agents.get(&routine.agent_id) else {
+            return false;
+        };
+        let workspace = self
+            .orchestrator()
+            .filter(|_| agent.allow_repo_skills)
+            .map(|orch| orch.primary_workspace(&agent.id));
+        let native_macos = cfg!(target_os = "macos")
+            && agent.croft.kind == feno_protocol::CroftKind::Native;
+        let (tail, used_repo_skill) = crate::skills::render_preloaded_skills_tail(
+            self.store.platform_paths(),
+            agent,
+            effective_mode,
+            workspace.as_deref(),
+            native_macos,
+            None,
+            &routine.execution.preload_skills,
+        );
+        if !tail.is_empty() {
+            if !rendered_prompt.is_empty() {
+                rendered_prompt.push_str("\n\n");
+            }
+            rendered_prompt.push_str(&tail);
+        }
+        used_repo_skill
+    }
+
     /// Synchronizes inline `[[agents.routines]]` (`origin = 'toml'`) and `routines_dir` `*.md`
     /// playbooks (`origin = 'file'`) into SQLite.
     pub async fn sync_all_static(&self, now_ms: i64) -> Result<usize> {
@@ -761,7 +797,8 @@ impl RoutineEngine {
             }
         }
 
-        let rendered_prompt = render_routine_prompt(routine, events, total_coalesced, now_ms);
+        let mut rendered_prompt = render_routine_prompt(routine, events, total_coalesced, now_ms);
+        let used_repo_skill = self.append_preloaded_skills(routine, effective_mode, &mut rendered_prompt);
         let worktree_ref = render_worktree_ref(routine, events, now_ms);
         let goal_summary = format!("Routine '{}': {}", routine.id, routine.name);
         let repo_id = self.default_repo_for_agent(&routine.agent_id);
@@ -773,8 +810,9 @@ impl RoutineEngine {
             .policy_override
             .as_ref()
             .and_then(|ov| ov.notify_channels.as_deref());
-        let trusted_origin =
-            trusted_trigger && matches!(routine.origin, RoutineOrigin::File | RoutineOrigin::Toml);
+        let trusted_origin = !used_repo_skill
+            && trusted_trigger
+            && matches!(routine.origin, RoutineOrigin::File | RoutineOrigin::Toml);
 
         let run_id = self
             .store
@@ -899,7 +937,8 @@ impl RoutineEngine {
         };
 
         let partition_key = render_partition_key(&routine, &events, now_ms);
-        let rendered_prompt = render_routine_prompt(&routine, &events, events.len(), now_ms);
+        let mut rendered_prompt = render_routine_prompt(&routine, &events, events.len(), now_ms);
+        self.append_preloaded_skills(&routine, routine.mode, &mut rendered_prompt);
 
         if req.dry_run || !predicates_matched {
             return Ok(FireRoutineResponse {

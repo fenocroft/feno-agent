@@ -1150,6 +1150,7 @@ async fn partition_debounce_and_cap_test() {
             concurrency: ConcurrencyMode::Parallel,
             max_steps: None,
             worktree_ref: None,
+            preload_skills: Vec::new(),
         },
         policy_override: None,
         prompt_template: "Coalesced review for PR #{{ event.data.pr_number }}.".into(),
@@ -1392,6 +1393,7 @@ async fn steer_active_and_cancel_previous_test() {
             concurrency: ConcurrencyMode::SteerActive,
             max_steps: None,
             worktree_ref: None,
+            preload_skills: Vec::new(),
         },
         policy_override: None,
         prompt_template: "Inspect main branch.".into(),
@@ -1507,6 +1509,7 @@ async fn steer_active_and_cancel_previous_test() {
             concurrency: ConcurrencyMode::CancelPrevious,
             max_steps: None,
             worktree_ref: Some("{{ event.data.head_sha }}".into()),
+            preload_skills: Vec::new(),
         },
         policy_override: None,
         prompt_template: "Audit PR at {{ event.data.head_sha }}.".into(),
@@ -2297,6 +2300,236 @@ async fn cursor_commit_and_circuit_breaker_test() {
     assert!(
         detail_after.summary.next_fire_at.unwrap() > resumed_fire_at,
         "completed interval run must schedule next_fire_at = finished_at + every_ms"
+    );
+
+    shutdown.cancel();
+    let _ = orch_handle.await;
+}
+
+// ============================================================================
+// Routine `preload_skills` Prefix-Cache Preservation
+// ============================================================================
+
+#[tokio::test]
+async fn routine_preload_skills_prefix_test() {
+    let tmp = TempDir::new().unwrap();
+    let config_dir = tmp.path().join("config");
+    let data_dir = tmp.path().join("data");
+    let share_dir = tmp.path().join("share");
+    let socket_dir = tmp.path().join("socket");
+
+    // Seed an official skill under System share_dir (`diff-security-audit`).
+    let skill_dir = share_dir.join("skills/diff-security-audit");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\n\
+name: diff-security-audit\n\
+version: 0.1.0\n\
+category: review\n\
+description: Audit git diffs for security sinks and concrete exploit paths.\n\
+allowed_modes: [\"readonly\"]\n\
+required_tools: []\n\
+---\n\n\
+1. Run diff-surface-scan.sh on the target diff.\n\
+2. Verify concrete attacker-controlled data paths.\n",
+    )
+    .unwrap();
+
+    let paths = feno_protocol::paths::PlatformPaths {
+        config_dir,
+        data_dir,
+        share_dir,
+        socket_dir,
+    };
+    let store = StateStore::open(&tmp.path().join("state.db"))
+        .await
+        .unwrap()
+        .with_platform_paths(paths);
+    store
+        .upsert_agent(
+            "core-maintainer",
+            "core-maintainer",
+            CroftKind::Native,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let agent = build_agent_config(
+        "core-maintainer",
+        PolicyConfig {
+            autonomous: vec!["fs.*".into(), "shell.*".into(), "skills.*".into()],
+            require_approval: vec![],
+            deny: vec![],
+            approval_ttl_ms: 60_000,
+            notify_webhooks: vec![],
+        },
+    );
+
+    let gate = Arc::new(CountingGateModel::new(true));
+    let mut gate_map: HashMap<String, Arc<dyn ModelProvider>> = HashMap::new();
+    gate_map.insert(
+        "core-maintainer".into(),
+        Arc::clone(&gate) as Arc<dyn ModelProvider>,
+    );
+
+    let worker = Arc::new(ScriptedWorkerModel::new());
+    worker.push_text("Run 1 completed.");
+    worker.push_text("Run 2 completed.");
+
+    let context: Arc<dyn ContextProvider> = Arc::new(StubContextProvider);
+    let croft: Arc<dyn CroftManager> = Arc::new(ControllableCroft::new());
+    let wake = Arc::new(Notify::new());
+
+    let ingress = Arc::new(
+        IngressEngine::new(
+            store.clone(),
+            std::slice::from_ref(&agent),
+            gate_map.clone(),
+            Arc::clone(&wake),
+        )
+        .unwrap(),
+    );
+    let orchestrator = build_orchestrator(
+        store.clone(),
+        &agent,
+        Arc::clone(&worker) as Arc<dyn ModelProvider>,
+        context,
+        Arc::clone(&croft),
+        tmp.path().join("worktrees"),
+        Arc::clone(&wake),
+    );
+    let routine_engine = RoutineEngine::with_options(
+        store.clone(),
+        std::slice::from_ref(&agent),
+        gate_map,
+        None,
+        Arc::clone(&wake),
+        RoutineEngineOptions {
+            tick_interval: Duration::from_millis(25),
+            queue_poll_interval_ms: 50,
+            misfire_threshold_ms: 60_000,
+        },
+    );
+    routine_engine.attach_orchestrator(&orchestrator);
+
+    let shutdown = CancellationToken::new();
+    let orch_handle = tokio::spawn(Arc::clone(&orchestrator).serve(shutdown.clone()));
+
+    let state = Arc::new(
+        ControlState::new(store.clone(), ingress, orchestrator, croft)
+            .with_routine_engine(Arc::clone(&routine_engine)),
+    );
+    let router = build_control_router(state);
+
+    // Run 1: Ad-hoc run (no preloaded skill) with the same active goal string as Run 2.
+    let shared_goal = "Routine 'sec-audit': Security Audit";
+    let (ev_status, ev_resp): (StatusCode, feno_protocol::PostEventResponse) = send_json_request(
+        &router,
+        Method::POST,
+        "/v1/events",
+        Some(json!({
+            "agent_id": "core-maintainer",
+            "source": "cli",
+            "mode": "readonly",
+            "goal": shared_goal,
+            "payload": { "prompt": "Audit the latest PR." }
+        })),
+    )
+    .await;
+    assert_eq!(ev_status, StatusCode::ACCEPTED);
+    let run1_id = ev_resp.run_id.expect("ad-hoc run spawned");
+
+    wait_until(Duration::from_secs(3), || async {
+        store
+            .get_run_summary(&run1_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            == "COMPLETED"
+    })
+    .await;
+
+    // Run 2: Routine run with `preload_skills = ["diff-security-audit"]`.
+    let routine_spec = RoutineSpec {
+        id: "sec-audit".into(),
+        name: "Security Audit".into(),
+        agent_id: "core-maintainer".into(),
+        enabled: true,
+        mode: RunMode::Readonly,
+        triggers: vec![TriggerSpec::BuiltInEvent {
+            source: "cli".into(),
+        }],
+        filter: FilterSpec::default(),
+        execution: ExecutionPolicy {
+            preload_skills: vec!["diff-security-audit".into()],
+            ..ExecutionPolicy::default()
+        },
+        policy_override: None,
+        prompt_template: "Audit the latest PR.".into(),
+        max_consecutive_failures: 5,
+    };
+    let (create_status, _): (StatusCode, RoutineSummaryDto) = send_json_request(
+        &router,
+        Method::POST,
+        "/v1/routines",
+        Some(serde_json::to_value(CreateRoutineRequest {
+            spec: routine_spec,
+            created_by: Some("test".into()),
+        })
+        .unwrap()),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::CREATED);
+
+    let (fire_status, fire_resp): (StatusCode, FireRoutineResponse) = send_json_request(
+        &router,
+        Method::POST,
+        "/v1/routines/sec-audit/fire",
+        Some(serde_json::to_value(FireRoutineRequest::default()).unwrap()),
+    )
+    .await;
+    assert_eq!(fire_status, StatusCode::OK);
+    let run2_id = fire_resp.run_id.expect("routine run spawned");
+
+    wait_until(Duration::from_secs(3), || async {
+        store
+            .get_run_summary(&run2_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            == "COMPLETED"
+    })
+    .await;
+
+    let payloads = worker.payloads();
+    assert_eq!(payloads.len(), 2);
+    let p1 = &payloads[0];
+    let p2 = &payloads[1];
+
+    let block_a_1 = format!("{}\n\n# Repository Map\n{}", p1.system_instructions, p1.repo_map);
+    let block_a_2 = format!("{}\n\n# Repository Map\n{}", p2.system_instructions, p2.repo_map);
+    let block_b_1 = format!("# Active Goal & Notes\n{}", p1.active_goal_and_notes);
+    let block_b_2 = format!("# Active Goal & Notes\n{}", p2.active_goal_and_notes);
+    assert_eq!(block_a_1.as_bytes(), block_a_2.as_bytes(), "Block A bytes must be 100% identical");
+    assert_eq!(block_b_1.as_bytes(), block_b_2.as_bytes(), "Block B bytes must be 100% identical");
+    assert_eq!(p1.prompt_cache_key, p2.prompt_cache_key, "prompt_cache_key must match");
+
+    let run2_first_user = match &p2.turns[0].blocks[0] {
+        ContentBlock::Text { text } => text.as_str(),
+        other => panic!("expected Text block in initial user turn, got {other:?}"),
+    };
+    assert!(
+        run2_first_user.contains("<preloaded_skill name=\"diff-security-audit\""),
+        "Run 2 initial user turn must contain preloaded_skill tag; got:\n{run2_first_user}"
+    );
+    assert!(
+        run2_first_user.contains("diff-surface-scan.sh"),
+        "Run 2 initial user turn must contain Stage-2 skill instructions"
     );
 
     shutdown.cancel();

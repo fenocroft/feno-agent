@@ -1,6 +1,10 @@
 use crate::{
     client::ControlClient,
-    commands::plugin::{self, PluginCommands},
+    commands::{
+        plugin::{self, PluginCommands},
+        routine as routine_cmd,
+        skills as skills_cmd,
+    },
     format::{
         LogStreamFormatter, format_approval_decision, format_approvals_list, format_cancel_run,
         format_doctor_report, format_fire_routine, format_health, format_init_report,
@@ -213,13 +217,19 @@ pub enum Commands {
         action: PluginCommands,
     },
 
-    /// Manage scheduled & event-driven routine playbooks (`/v1/routines/*`).
+    /// Manage scheduled & event-driven routine playbooks (`/v1/routines/*` and curated blueprints).
     Routine {
+        /// Path to the daemon configuration file.
+        #[arg(long, global = true, env = "FENOD_CONFIG")]
+        config: Option<PathBuf>,
         #[command(subcommand)]
         action: RoutineCommands,
     },
-    /// Discover, inspect, and install skill packs.
+    /// Discover, inspect, search, install, update, and remove skill packs.
     Skill {
+        /// Path to the daemon configuration file.
+        #[arg(long, global = true, env = "FENOD_CONFIG")]
+        config: Option<PathBuf>,
         #[command(subcommand)]
         action: SkillCommands,
     },
@@ -328,6 +338,59 @@ pub enum RoutineCommands {
         /// Routine ID to delete.
         routine_id: String,
     },
+
+    /// Refresh the curated routine playbooks catalog cache.
+    Sync,
+
+    /// Browse or search the curated routine playbooks catalog.
+    Catalog {
+        query: Option<String>,
+        #[arg(long, value_parser = ["review", "triage", "quality", "ops", "release"])]
+        category: Option<String>,
+    },
+
+    /// Show blueprint variables, required plugins, recommended skills, and storm policy.
+    #[command(name = "template-info", visible_alias = "info")]
+    TemplateInfo {
+        /// Playbook blueprint slug.
+        slug: String,
+    },
+
+    /// Instantiate a parameterized playbook blueprint into `~/.config/feno/routines/<id>.md`.
+    Install {
+        /// Blueprint slug from the catalog, `/usr/share/feno/playbooks/`, or local template path.
+        slug_or_path: String,
+        /// Custom routine instance ID (defaults to the blueprint slug).
+        #[arg(long)]
+        id: Option<String>,
+        /// Target agent ID configured in `fenod.toml`.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Bind blueprint variables (`KEY=VALUE`), repeatable.
+        #[arg(long = "set", value_name = "KEY=VAL")]
+        set: Vec<String>,
+        /// Install the routine disabled (`enabled = false`).
+        #[arg(long)]
+        paused: bool,
+        /// Automatically install missing preloaded/recommended skills from the curated catalog.
+        #[arg(long)]
+        install_deps: bool,
+        /// Render the instantiated Markdown playbook to stdout without writing to disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip preflight plugin/agent blocking checks.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Check installed blueprint routines for newer catalog versions and apply updates.
+    Upgrade {
+        /// Optional specific routine instance ID to upgrade.
+        instance_id: Option<String>,
+        /// Apply upgrades without interactive confirmation.
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
 }
 
 pub fn is_terminal_run_state(state: &str) -> bool {
@@ -345,6 +408,23 @@ where
 {
     if let Commands::Plugin { config, action } = &cli.command {
         plugin::run(action, config.as_deref(), cli.json, out).await?;
+        return Ok(());
+    }
+    if let Commands::Skill { config, action } = &cli.command {
+        let client = ControlClient::from_options(
+            cli.socket.clone(),
+            cli.url.clone(),
+            cli.token.clone(),
+        )
+        .ok();
+        skills_cmd::run(action, client.as_ref(), config.as_deref(), cli.json, out).await?;
+        return Ok(());
+    }
+    if let Commands::Routine { config, action } = &cli.command
+        && is_local_routine_command(action)
+    {
+        execute_local_routine_command(action, config.as_deref(), cli.json, out).await?;
+        out.flush().context("failed flushing output")?;
         return Ok(());
     }
     let client =
@@ -509,12 +589,15 @@ where
         Commands::Plugin { config, action } => {
             plugin::run(action, config.as_deref(), json_mode, out).await?;
         }
-        Commands::Routine { action } => {
-            execute_routine_command(client, action, json_mode, out).await?;
+        Commands::Routine { config, action } => {
+            if is_local_routine_command(action) {
+                execute_local_routine_command(action, config.as_deref(), json_mode, out).await?;
+            } else {
+                execute_routine_command(client, action, json_mode, out).await?;
+            }
         }
-        Commands::Skill { action } => {
-            let value = action.execute(client).await?;
-            write_output(out, json_mode, &value, crate::knowledge::format_skills)?;
+        Commands::Skill { config, action } => {
+            skills_cmd::run(action, Some(client), config.as_deref(), json_mode, out).await?;
         }
         Commands::Memory { action } => {
             let value = action.execute(client).await?;
@@ -639,6 +722,75 @@ where
             let resp = client.delete_routine(routine_id).await?;
             write_output(out, json_mode, &resp, format_routine_mutation)?;
         }
+        RoutineCommands::Sync
+        | RoutineCommands::Catalog { .. }
+        | RoutineCommands::TemplateInfo { .. }
+        | RoutineCommands::Install { .. }
+        | RoutineCommands::Upgrade { .. } => {
+            unreachable!("local routine catalog commands handled before daemon dispatch")
+        }
+    }
+    Ok(())
+}
+
+fn is_local_routine_command(action: &RoutineCommands) -> bool {
+    matches!(
+        action,
+        RoutineCommands::Sync
+            | RoutineCommands::Catalog { .. }
+            | RoutineCommands::TemplateInfo { .. }
+            | RoutineCommands::Install { .. }
+            | RoutineCommands::Upgrade { .. }
+    )
+}
+
+async fn execute_local_routine_command<W>(
+    action: &RoutineCommands,
+    config_path: Option<&Path>,
+    json_mode: bool,
+    out: &mut W,
+) -> Result<()>
+where
+    W: Write + Send + ?Sized,
+{
+    match action {
+        RoutineCommands::Sync => routine_cmd::cmd_sync(json_mode, out).await?,
+        RoutineCommands::Catalog { query, category } => {
+            routine_cmd::cmd_catalog(query.as_deref(), category.as_deref(), json_mode, out).await?;
+        }
+        RoutineCommands::TemplateInfo { slug } => {
+            routine_cmd::cmd_template_info(slug, json_mode, out).await?;
+        }
+        RoutineCommands::Install {
+            slug_or_path,
+            id,
+            agent,
+            set,
+            paused,
+            install_deps,
+            dry_run,
+            force,
+        } => {
+            routine_cmd::cmd_install(
+                slug_or_path,
+                id.as_deref(),
+                agent.as_deref(),
+                set,
+                *paused,
+                *install_deps,
+                *dry_run,
+                *force,
+                config_path,
+                json_mode,
+                out,
+            )
+            .await?;
+        }
+        RoutineCommands::Upgrade { instance_id, yes } => {
+            routine_cmd::cmd_upgrade(instance_id.as_deref(), *yes, config_path, json_mode, out)
+                .await?;
+        }
+        _ => unreachable!("non-local routine command"),
     }
     Ok(())
 }

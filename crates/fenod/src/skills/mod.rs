@@ -290,6 +290,67 @@ pub fn trusted_mounts(
         .collect()
 }
 
+/// Resolves `preload_skills` for a routine run and renders synthetic `<preloaded_skill>` XML
+/// blocks for injection into the initial user turn (Dynamic Tail), keeping `Block A` and `Block B`
+/// static KV-cache prefixes untouched. Returns `(rendered_blocks, used_untrusted_repo_skill)`.
+pub fn render_preloaded_skills_tail(
+    paths: &PlatformPaths,
+    agent: &AgentConfig,
+    mode: RunMode,
+    workspace: Option<&Path>,
+    native_macos: bool,
+    allowed_tools: Option<&[ToolSpec]>,
+    preload_slugs: &[String],
+) -> (String, bool) {
+    if preload_slugs.is_empty() {
+        return (String::new(), false);
+    }
+    let mut skills = discover(paths, workspace);
+    if let Err(err) = filter_skills(&mut skills, agent, Some(mode), allowed_tools) {
+        tracing::warn!(agent = %agent.id, %err, "Failed filtering skills for routine preload_skills");
+        return (String::new(), false);
+    }
+
+    let mut out = String::new();
+    let mut used_repo_skill = false;
+    for slug in preload_slugs {
+        let Some(skill) = skills.get(slug) else {
+            tracing::warn!(
+                agent = %agent.id,
+                skill = %slug,
+                mode = %mode,
+                "Requested routine preload_skill is unavailable or disallowed in this mode"
+            );
+            continue;
+        };
+        match read_skill(paths, skill, workspace, native_macos, None) {
+            Ok(data) => {
+                let sandbox_path = data["sandbox_path"].as_str().unwrap_or_default();
+                let instructions = data["instructions"].as_str().unwrap_or_default().trim();
+                if skill.origin == SkillOrigin::Repo {
+                    used_repo_skill = true;
+                }
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                out.push_str(&format!(
+                    "<preloaded_skill name=\"{}\" path=\"{}\">\n{}\n</preloaded_skill>",
+                    skill.manifest.name, sandbox_path, instructions
+                ));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    agent = %agent.id,
+                    skill = %slug,
+                    %err,
+                    "Failed reading routine preload_skill"
+                );
+            }
+        }
+    }
+    (out, used_repo_skill)
+}
+
 pub fn catalog(skills: &BTreeMap<String, Skill>) -> String {
     if skills.is_empty() {
         return String::new();
@@ -536,9 +597,14 @@ impl SkillPack {
         ensure!(valid_slug(&draft.name), "invalid skill slug");
         let header = toml::to_string(&SkillManifest {
             name: draft.name.clone(),
+            version: None,
+            category: None,
             description: sanitize_description(&draft.description),
             allowed_modes: vec![RunMode::Readonly, RunMode::Mutating],
             required_tools: Vec::new(),
+            recommended_plugins: Vec::new(),
+            author: None,
+            license: None,
         })?;
         let mut files = BTreeMap::from([(
             "SKILL.md".to_owned(),

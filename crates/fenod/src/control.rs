@@ -1164,7 +1164,33 @@ async fn handle_fire_routine(
     };
 
     let partition_key = render_partition_key(&routine, &events, now_ms);
-    let rendered_prompt = render_routine_prompt(&routine, &events, events.len(), now_ms);
+    let mut rendered_prompt = render_routine_prompt(&routine, &events, events.len(), now_ms);
+    let mut used_repo_skill = false;
+    if !routine.execution.preload_skills.is_empty()
+        && let Some(agent) = state.ingress.agent_config(&routine.agent_id)
+    {
+        let workspace = agent
+            .allow_repo_skills
+            .then(|| state.orchestrator.primary_workspace(&agent.id));
+        let native_macos = cfg!(target_os = "macos")
+            && agent.croft.kind == feno_protocol::CroftKind::Native;
+        let (tail, untrusted) = crate::skills::render_preloaded_skills_tail(
+            state.store.platform_paths(),
+            agent,
+            routine.mode,
+            workspace.as_deref(),
+            native_macos,
+            None,
+            &routine.execution.preload_skills,
+        );
+        used_repo_skill = untrusted;
+        if !tail.is_empty() {
+            if !rendered_prompt.is_empty() {
+                rendered_prompt.push_str("\n\n");
+            }
+            rendered_prompt.push_str(&tail);
+        }
+    }
 
     if req.dry_run || !predicates_matched {
         return Ok(Json(FireRoutineResponse {
@@ -1210,7 +1236,8 @@ async fn handle_fire_routine(
             notify_channels,
             fired_at_ms: now_ms,
             consume_batch: false,
-            trusted_origin: events.is_empty()
+            trusted_origin: !used_repo_skill
+                && events.is_empty()
                 && matches!(routine.origin, RoutineOrigin::File | RoutineOrigin::Toml),
         })
         .await

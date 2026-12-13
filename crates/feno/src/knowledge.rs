@@ -1,66 +1,11 @@
 use crate::client::{ControlClient, encode_uri_component};
 use anyhow::Result;
 use clap::Subcommand;
-use feno_protocol::{expand_path, memory::MemoryEntry};
+use feno_protocol::memory::MemoryEntry;
 use http::Method;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-#[derive(Debug, Clone, Subcommand)]
-pub enum SkillCommands {
-    /// List discovered skills and their sandbox paths.
-    Ls {
-        #[arg(long)]
-        agent: Option<String>,
-    },
-    /// Show a skill's instructions and bundled files.
-    Inspect {
-        name: String,
-        #[arg(long)]
-        agent: Option<String>,
-    },
-    /// Install a skill directory or HTTPS git repository without running its scripts.
-    Install { path_or_git_url: String },
-}
-
-impl SkillCommands {
-    pub async fn execute(&self, client: &ControlClient) -> Result<Value> {
-        match self {
-            Self::Ls { agent } => get_skills(client, "/v1/skills".into(), agent.as_deref()).await,
-            Self::Inspect { name, agent } => {
-                let path = format!("/v1/skills/{}", encode_uri_component(name));
-                get_skills(client, path, agent.as_deref()).await
-            }
-            Self::Install { path_or_git_url } => {
-                let source = if path_or_git_url.contains("://") {
-                    path_or_git_url.clone()
-                } else {
-                    std::path::absolute(expand_path(path_or_git_url))?
-                        .display()
-                        .to_string()
-                };
-                client
-                    .request_json(
-                        Method::POST,
-                        "/v1/skills/install",
-                        Some(&json!({"source":source})),
-                    )
-                    .await
-            }
-        }
-    }
-}
-
-async fn get_skills(
-    client: &ControlClient,
-    mut path: String,
-    agent: Option<&str>,
-) -> Result<Value> {
-    if let Some(agent) = agent {
-        path.push_str("?agent=");
-        path.push_str(&encode_uri_component(agent));
-    }
-    client.request_json::<(), _>(Method::GET, &path, None).await
-}
+pub use crate::commands::skills::SkillCommands;
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum MemoryCommands {

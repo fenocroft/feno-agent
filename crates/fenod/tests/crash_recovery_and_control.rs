@@ -1093,9 +1093,10 @@ async fn waiting_approval_parks_fires_webhook_survives_restart_and_handles_deny_
 
     // Mock webhook server verifying outbound notify_webhooks on WAITING_APPROVAL
     let webhook_srv = MockServer::start().await;
-    Mock::given(method("POST"))
+    let webhook = Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200))
-        .mount(&webhook_srv)
+        .expect(1..)
+        .mount_as_scoped(&webhook_srv)
         .await;
 
     let agent_cfg = default_agent_config(60_000, vec![format!("{}/hook", webhook_srv.uri())]);
@@ -1199,7 +1200,10 @@ async fn waiting_approval_parks_fires_webhook_survives_restart_and_handles_deny_
     wait_for_run_state(&store, &run_a, "WAITING_APPROVAL").await;
     assert_eq!(tool_router.push_calls.load(Ordering::SeqCst), 0);
 
-    // Verify webhook fired and GET /v1/approvals + GET /v1/runs/{id} expose the pending approval
+    // The transaction commits WAITING_APPROVAL before the webhook HTTP request starts.
+    tokio::time::timeout(Duration::from_secs(5), webhook.wait_until_satisfied())
+        .await
+        .expect("approval webhook was not delivered");
     assert_eq!(webhook_srv.received_requests().await.unwrap().len(), 1);
     let detail_a: RunDetailResponse =
         json_request(&router1, "GET", &format!("/v1/runs/{run_a}"), None, StatusCode::OK).await;

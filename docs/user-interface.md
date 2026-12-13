@@ -1,0 +1,106 @@
++++
+ title = "Web and desktop UI"
+ description = "Connect to FenoCroft and work with runs, approvals, skills, routines, plugins, and credentials."
+ weight = 12
+ [taxonomies]
+ topics = ["getting started"]
++++
+
+The web and desktop interfaces let you operate a running `fenod`; neither replaces the daemon, a configured model, or a sandbox. The browser connects to the daemon that served the page. The desktop hub can connect to several local or remote daemons at once. Start with the [Quickstart](@/docs/quickstart.md), and see the [Configuration reference](@/docs/configuration.md) for daemon configuration.
+
+## On this page
+
+- [Install and connect](#install-and-connect)
+- [Sign in and roles](#sign-in-and-roles)
+- [Desktop connections and multiple daemons](#desktop-connections-and-multiple-daemons)
+- [Daily workflows](#daily-workflows)
+- [Troubleshooting](#troubleshooting)
+
+## Install and connect
+
+### Browser on the daemon host
+
+1. Install FenoCroft on a supported Linux host, configure an agent and model, and start `fenod` as your normal user as described in the [Quickstart](@/docs/quickstart.md).
+2. On that host, create a token over the local socket. Copy the token when shown; listing tokens later shows metadata, not the secret:
+
+   ```sh
+   feno token create laptop --role approver --expires-in 24h
+   ```
+
+3. In `~/.config/feno/fenod.toml`, add `control_tcp_bind = "127.0.0.1:9470"` under `[daemon]` and restart the daemon. Open <http://127.0.0.1:9470/> on that host. Even loopback TCP requires authentication.
+4. Enter the token in **Access token** and select **Sign in**.
+
+Tagged Linux agent releases embed the matching UI. A source build without the UI bundle serves a minimal status page instead. To build the full interface with sibling checkouts, use Node 24+, pnpm 10.32.1 and Rust:
+
+```sh
+cargo run -p xtask -- export-ui-types --out ../feno-ui/packages/ui/src/api/feno-api-types.ts
+(cd ../feno-ui && pnpm install --frozen-lockfile && pnpm --filter @fenocroft/ui build)
+FENO_UI_DIST_DIR="$PWD/../feno-ui/packages/ui/dist" cargo build --release -p fenod
+```
+
+### Remote browser
+
+Place the daemon behind a trusted HTTPS reverse proxy; preserve `Host`, set `X-Forwarded-Proto: https`, and disable buffering for `/v1/events/stream` so live updates work. Open the HTTPS URL served by that proxy and sign in with a token issued by that daemon. Do not expose unauthenticated HTTP to an untrusted network. The browser exchanges the token for an HttpOnly session cookie; mutations also use same-origin and CSRF protections.
+
+### Desktop app
+
+Install a Linux desktop package from the [feno-ui releases](https://github.com/fenocroft/feno-ui/releases), or build it from the [feno-ui repository](https://github.com/fenocroft/feno-ui). Linux amd64 and arm64 packages are built; macOS compilation is checked, but do not assume a published macOS installer. Launch `feno-desktop` and use **Manage connections**. For a local daemon running as your user, choose **Local socket**; automatic discovery uses `$XDG_RUNTIME_DIR/feno/control.sock`. The desktop and daemon are separate processes.
+
+The Flatpak uses the SSH agent and reads the host's `~/.ssh/config` and `~/.ssh/known_hosts`, not arbitrary private keys or SSH Include files. Use a native package if your SSH setup depends on those files.
+
+## Sign in and roles
+
+Tokens have cumulative roles: `viewer` can inspect; `operator` can also launch and steer; `approver` can also decide approval gates; `admin` can also author content, change plugins, write secrets and manage tokens. Choose the least privilege needed. Local socket access is checked against the daemon user's UID; SSH uses the remote user's socket access. HTTPS uses a token.
+
+Browser **Sign out** ends the browser session. If a token expires or is revoked, obtain another from an administrator. Revoke a lost token from a trusted admin connection, for example `feno token revoke <TOKEN_ID>`; `feno token ls` lists token metadata. Treat tokens and pairing URLs as credentials.
+
+## Desktop connections and multiple daemons
+
+Open **Manage connections**, enter a **Label**, choose a **Connection**, fill its fields and select **Connect daemon**:
+
+- **Local socket**: leave **Socket path (optional)** empty for discovery, or enter an absolute socket path.
+- **SSH socket**: first connect from a terminal to verify the host key and load your key into the SSH agent. Enter `user@host` as **SSH destination**. If necessary supply **Remote socket path (optional)**, such as `/run/user/1000/feno/control.sock`. An SSH URI such as `ssh://user@host:22?socket=/run/user/1000/feno/control.sock` is also supported. The remote daemon only needs its Unix listener; SSH forwards it.
+- **HTTPS**: enter an `https://` address, optionally a **Custom CA path (optional)**, and provide a scoped daemon token in the native prompt. Unlock the OS credential store. Connection metadata lives separately in `~/.config/feno/desktop-profiles.toml`.
+
+The daemon rail selects a connection; **Unified inbox** aggregates approvals across connected daemons. Check the selected daemon before performing a mutation: agents, runs, credentials, and configuration belong to that daemon. In **Manage connections**, use **Reauthenticate** for an HTTPS token change, or **Remove** then **Confirm removal** to remove a profile. **Keep running in system tray** controls the desktop's tray behavior.
+
+Use the workspace navigation or **Find a workspace**. Press **Ctrl+K** (or **Command+K**) to open it, type to filter, and use arrow keys and Enter to select a workspace.
+
+## Daily workflows
+
+### Approvals
+
+1. Open **Approval inbox**, select an item in **Queue**, and verify its daemon and details. Inspect exact tool arguments and any patch or version comparison before deciding.
+2. Choose **Approve** or **Deny**; enter a reason and submit where prompted. Approval authorizes the displayed action, so review the actual content rather than only the title. The unified view helps triage multiple daemons, but the decision applies to the item's originating daemon.
+
+### Runs and console
+
+To start a read-only investigation, open **Agent console** and under **Launch a session** select an **Agent**, **Readonly Explore**, repository and optional branch/ref. Optionally select installed skills under **Preload skills**, enter a prompt such as “Summarize the repository layout”, and select **Launch run**. Use **Mutating Worktree** only when changes are intended; repository and branch choices are more restricted in that mode. Follow the conversation and any approval request, send a note to steer an active run, or cancel it when needed. **Recent sessions** reopens a run; **Continue from this run** starts a follow-up.
+
+Open **Run ledger** to browse runs and select one for the inspector. **Timeline** shows steps and live output; **Diff** shows worktree changes when available. Inspect the run before approving changes or sending further instructions.
+
+### Skills and memory
+
+In **Skill Studio**, choose an **Agent workspace**. Under **Catalog**, search or filter by category and tier, review required tools and token estimates, then choose **Install to User** or **Install to Repo**. Repo installation targets the selected agent's primary workspace. Under **Installed & Authoring**, select a skill or enter a slug and choose **New skill**; edit its files, check live validation, save, and test scripts after saving. **Memory Explorer** lets you search memory, inspect history and review entries. Skill installation or authoring does not bypass daemon policy or role checks.
+
+### Routines and playbooks
+
+In **Playbook & Routine Studio**, choose a blueprint in **Blueprint Gallery**, select **Configure & Instantiate**, fill its parameters and agent, then instantiate it. In **Active Routines & Editor**, select a routine to inspect the playbook, schedule, predicates, cursor and recent runs. Use the inspector's preview and dry-run tools to check behavior before saving changes. **Pause**, **Resume**, and **Fire Now** operate on the selected routine's row; a pending approval cannot be fired. File- and TOML-defined routines have different mutability restrictions from runtime-created routines.
+
+### Plugins
+
+Open **Plugins** to inspect **Agent context budgets** and search the **Plugin catalog** by role or tier. Expand **Connection details** to inspect health and discovery. An administrator can choose **Enable for agent**, then **Install & enable for agent** or **Enable for agent** as offered. Check the resulting connection status and required credentials; attaching a host plugin gives an agent access to host-side capabilities subject to policy.
+
+### Settings and credentials
+
+In **Daemon settings**, an administrator can open **Secrets vault** to set or rotate a configured secret. Values are write-only: do not expect to retrieve them after saving. Under **Access tokens**, an administrator in the browser can create a named token with an appropriate role, copy it when displayed, and securely deliver it to its intended user. For an expiry, use the CLI `--expires-in` option shown above. Revoke a compromised or unneeded token using its **Revoke** control and confirmation. These credentials belong to the selected daemon, not all desktop connections.
+
+## Troubleshooting
+
+- **Minimal status page instead of the UI:** use a release with the embedded bundle or rebuild `fenod` with `FENO_UI_DIST_DIR` as above.
+- **Cannot connect:** check that `fenod` is running as the expected user, the socket path or TCP bind is correct, and the proxy reaches the daemon. Run `feno status` and `feno doctor` on the daemon host.
+- **Token rejected or action forbidden:** check expiry, revocation, the daemon that issued it, and its role. Use **Reauthenticate** for a desktop HTTPS profile or sign in again in the browser. A role may permit viewing but not the requested action.
+- **SSH fails:** verify the host key and login in a terminal, load the key with `ssh-add`, and check the remote socket path and permissions. For Flatpak, check the SSH file restrictions above.
+- **HTTPS fails:** verify the URL, certificate trust, optional CA path and unlocked OS credential store. Do not work around certificate errors by sending tokens over insecure HTTP.
+- **Stale live updates:** check daemon connectivity and reverse-proxy buffering on `/v1/events/stream`; retry after restoring the connection.
+- **Wayland rendering issues:** try `FENO_DESKTOP_SAFE_RENDER=1 feno-desktop`.

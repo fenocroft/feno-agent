@@ -37,3 +37,5 @@ feno logs -f <RUN_ID>
 ```
 
 `feno tui` shows your agents, runs, logs, and approvals in one terminal. Use `feno approvals`, `feno approve <APPROVAL_ID>`, or `feno deny <APPROVAL_ID>` to review a paused action. Read [Croft security](@/docs/croft-security.md) before enabling network access or attaching host tools.
+
+Prefer a graphical interface? Follow [Web and desktop UI](@/docs/user-interface.md) to connect a browser or desktop app, launch runs, and review approvals. See the [Configuration reference](@/docs/configuration.md) for daemon settings.

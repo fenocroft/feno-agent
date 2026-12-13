@@ -357,7 +357,8 @@ pub(crate) async fn run(
                 for item in &r.system_managed {
                     let _ = writeln!(
                         text,
-                        "System-packaged skill '{item}' lives in /usr/share/feno/skills/; upgrade via `sudo apt install --only-upgrade feno-skills` or `sudo dnf upgrade feno-skills`."
+                        "Shared skill '{item}' is provided by the installation at {}; `feno skill update` only updates catalog-managed user or repo skills.",
+                        paths.share_dir.join("skills").join(item).display()
                     );
                 }
                 if text.is_empty() {
@@ -374,7 +375,7 @@ pub(crate) async fn run(
                 let system_dir = paths.share_dir.join("skills").join(slug);
                 if system_dir.exists() {
                     bail!(
-                        "skill '{slug}' is system-packaged at {}; remove or manage it via your OS package manager (`apt`/`dnf`)",
+                        "skill '{slug}' is in the shared skills directory at {}; `feno skill remove` only removes user or repo skills",
                         system_dir.display()
                     );
                 }

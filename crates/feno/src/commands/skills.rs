@@ -395,7 +395,7 @@ pub(crate) async fn run(
     Ok(())
 }
 
-/// Public helper reused by `feno routine install --install-deps` (`WP-22`).
+/// Public helper reused by `feno routine install --install-deps`.
 pub(crate) async fn install_catalog_skill_by_slug(
     paths: &PlatformPaths,
     slug: &str,

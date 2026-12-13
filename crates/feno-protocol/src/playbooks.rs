@@ -195,7 +195,7 @@ struct BlueprintWrapper {
     blueprint: BlueprintHeader,
 }
 
-/// Parses a `playbook.md.tmpl` file, separating `[blueprint]` metadata from the `WP-10` routine
+/// Parses a `playbook.md.tmpl` file, separating `[blueprint]` metadata from the routine
 /// frontmatter template and Markdown body template.
 pub fn parse_blueprint_template(raw: &str) -> Result<ParsedBlueprintTemplate> {
     let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw);
@@ -230,7 +230,6 @@ pub fn parse_blueprint_template(raw: &str) -> Result<ParsedBlueprintTemplate> {
     let mut blueprint_lines = Vec::new();
     let mut routine_lines = Vec::new();
     let mut in_blueprint = false;
-    let mut seen_blueprint_subtable = false;
 
     for line in fm_lines {
         let trimmed = line.trim();
@@ -241,9 +240,6 @@ pub fn parse_blueprint_template(raw: &str) -> Result<ParsedBlueprintTemplate> {
                 .trim();
             if header_name == "blueprint" || header_name.starts_with("blueprint.") {
                 in_blueprint = true;
-                if header_name.starts_with("blueprint.") {
-                    seen_blueprint_subtable = true;
-                }
                 blueprint_lines.push(line);
                 continue;
             } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -258,8 +254,8 @@ pub fn parse_blueprint_template(raw: &str) -> Result<ParsedBlueprintTemplate> {
         }
 
         if in_blueprint {
-            let is_separator = trimmed.starts_with("# ---") && trimmed.contains("WP-10");
-            let is_routine_root_key = seen_blueprint_subtable && is_top_level_routine_key(trimmed);
+            let is_separator = trimmed.starts_with("# ---");
+            let is_routine_root_key = is_top_level_routine_key(trimmed);
             if is_separator || is_routine_root_key {
                 in_blueprint = false;
                 routine_lines.push(line);
@@ -573,7 +569,7 @@ fn sanitize_body_var(raw: &str) -> String {
     out
 }
 
-/// Instantiates a parsed blueprint template with bound variables into a validated `WP-10` Markdown
+/// Instantiates a parsed blueprint template with bound variables into a validated routine Markdown
 /// playbook, stripping `[blueprint]`, enforcing TOML escaping, and self-checking `RoutineSpec`.
 pub fn instantiate_blueprint(
     parsed: &ParsedBlueprintTemplate,
@@ -790,7 +786,7 @@ description = "Optional ChatOps channel."
 from = "forge_plugin"
 map = { github = "pull_request.updated", forgejo = "pull_request.updated", gitlab = "merge_request.updated" }
 
-# --- WP-10 Routine Fields ---
+# --- Routine Fields ---
 id = "[[ instance_id ]]"
 name = "PR Security Review ([[ repository ]])"
 agent_id = "[[ agent_id ]]"

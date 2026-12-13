@@ -73,7 +73,7 @@ fn run_feno(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
 }
 
 // ============================================================================
-// WP-21 Done Criterion #3: SHA-256 & Tar-Slip Defense Test
+// SHA-256 & Tar-Slip Defense Test
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -241,7 +241,7 @@ recommended_plugins: [\"sentry\"]\n\
 }
 
 // ============================================================================
-// WP-22 Done Criterion #2: TOML Injection & Escaping Security Test
+// TOML Injection & Escaping Security Test
 // ============================================================================
 
 #[test]
@@ -288,7 +288,7 @@ description = "Optional channel."
 from = "forge_plugin"
 map = { github = "pull_request.updated", forgejo = "pull_request.updated", gitlab = "merge_request.updated" }
 
-# --- WP-10 Routine Fields ---
+# --- Routine Fields ---
 id = "[[ instance_id ]]"
 name = "PR Security Review ([[ repository ]])"
 agent_id = "[[ agent_id ]]"
@@ -396,7 +396,7 @@ Audit PR #{{ event.data.pr_number }} in `[[ repository ]]`.
 }
 
 // ============================================================================
-// WP-22 Done Criterion #4: Preflight & `--install-deps` Auto-Install Test
+// Preflight & `--install-deps` Auto-Install Test
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -482,7 +482,7 @@ required = true
 example = "slack:C06INCIDENTS"
 description = "Notification channel."
 
-# --- WP-10 Routine Fields ---
+# --- Routine Fields ---
 id = "[[ instance_id ]]"
 name = "Sentry Watch ([[ sentry_project ]])"
 agent_id = "[[ agent_id ]]"
@@ -588,7 +588,7 @@ plugin = \"sentry\"\n"
 }
 
 // ============================================================================
-// WP-22 Done Criterion #5: SHA-256 & Tar-Slip Rejection for Playbooks
+// SHA-256 & Tar-Slip Rejection for Playbooks
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

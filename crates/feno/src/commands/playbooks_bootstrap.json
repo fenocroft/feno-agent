@@ -17,7 +17,7 @@
         "github",
         "gitlab"
       ],
-      "sha256": "8994402a0f9ddad603f655418e331ec7110d129b6fd0e7634cb1abe2f768f8f3",
+      "sha256": "7e19eb5b68fae30d89c77aab086231b27bc9844def886e724abebd028b970a5b",
       "slug": "ci-branch-autofix",
       "tier": "official",
       "triggers_summary": [
@@ -71,7 +71,7 @@
       "required_plugins": [
         "containers"
       ],
-      "sha256": "26931dbcda150a6762dea47ed4232708332e266517b34213a62c1535b2eda3a7",
+      "sha256": "3f10f7bc93c829208f25c98eca8725ab9531ce1cc41159d73b474c9c53498818",
       "slug": "container-crashloop-doctor",
       "tier": "official",
       "triggers_summary": [
@@ -113,7 +113,7 @@
         "containers",
         "systemd"
       ],
-      "sha256": "f15e2e9545b67c5028e8d82a00b6780d072220e232443f954b25da61d1ef27ce",
+      "sha256": "5849510a564854a4db459f414a0cc38a65bbdcf7fe588db729ae11ac480de0d0",
       "slug": "homelab-hygiene-watchman",
       "tier": "official",
       "triggers_summary": [
@@ -163,7 +163,7 @@
         "jira",
         "linear"
       ],
-      "sha256": "9c7cecb710bcffe013bef7e3164a21a6dff6bbe5c4461a68d09a09febd30f320",
+      "sha256": "3a792972e40485853848c68642ec7b81010ba6d4a9bc322b953ae69b97dee5df",
       "slug": "issue-label-triage",
       "tier": "official",
       "triggers_summary": [
@@ -222,7 +222,7 @@
         "perf-regression-bench"
       ],
       "required_plugins": [],
-      "sha256": "805db50db5ea36d5614d0dbbc2dac5be4db34dd3632ff3892d204bb6aa84c5e7",
+      "sha256": "5a7d774aae1fd1d88e8c27c4e602e4d0a2044f526b8eb7707ad317d15abc33cb",
       "slug": "main-perf-guard",
       "tier": "official",
       "triggers_summary": [
@@ -268,7 +268,7 @@
         "flaky-test-hunter"
       ],
       "required_plugins": [],
-      "sha256": "1d52e39d23db9951afeb85e54e6e17b0aebb29b1e018c14518e7c76675442d14",
+      "sha256": "649e4ad7c300f2190a30f51b87dd67ee07c800bf5fa187307e2c8f56716dd45b",
       "slug": "nightly-flake-sweep",
       "tier": "official",
       "triggers_summary": [
@@ -318,7 +318,7 @@
         "github",
         "gitlab"
       ],
-      "sha256": "2cd3486c405048ce158c10b846d7263f854af65b89e46195f417a15b237738c5",
+      "sha256": "50712e382952991aff38aba3c40c8b7c96c2b0db1f716a35d52f81a76ff62146",
       "slug": "pr-security-review",
       "tier": "official",
       "triggers_summary": [
@@ -380,7 +380,7 @@
         "github",
         "gitlab"
       ],
-      "sha256": "90d5407ff2c8601331bfb473f8cee3d5166734232cdc16904bc345a7eb574de1",
+      "sha256": "0c1f11d6471840df4645bfbee7fbf2985750e80d4b2b459c89fb5ca95e7ee07b",
       "slug": "renovate-breakage-healer",
       "tier": "official",
       "triggers_summary": [
@@ -434,7 +434,7 @@
       "required_plugins": [
         "sentry"
       ],
-      "sha256": "94fe1a39b76b0797cb86936c7ecd770ce00816b9dc3064174f35da05dc66b111",
+      "sha256": "145500aae772e6124d440d4d16c06a407b67a96dc30f1e79844149043defdfa2",
       "slug": "sentry-regression-watch",
       "tier": "official",
       "triggers_summary": [
@@ -478,7 +478,7 @@
         "jira",
         "linear"
       ],
-      "sha256": "cbf2086cf396135358865c4941d7e3f852fd6bb7b1eff84d305eaec5a3447ee7",
+      "sha256": "ad1845dd577283eda0e93ce345609a1c3848fe4ec5938d9a30b6bd51200b17cc",
       "slug": "stale-blocker-digest",
       "tier": "official",
       "triggers_summary": [
@@ -538,7 +538,7 @@
       "required_plugins": [
         "systemd"
       ],
-      "sha256": "396f7edc22b4bd59da1ad809ca5964a5b953bc83c1b252582d78d56a0f6ca9a4",
+      "sha256": "97af6497073a0976a2060c8bb501a7f4ba83f5aa1514df6d81f95edc379c4a2a",
       "slug": "systemd-failure-responder",
       "tier": "official",
       "triggers_summary": [
@@ -589,7 +589,7 @@
         "release-notes-curator"
       ],
       "required_plugins": [],
-      "sha256": "3b9087f7f841e70638682aca7e8debfdf3ccf5f75672c47c60430d3e5ab6d17b",
+      "sha256": "ae39e3733beae2e237aa76472c9bc02490e2da789cc1700fea52d966263045f9",
       "slug": "weekly-release-draft",
       "tier": "official",
       "triggers_summary": [

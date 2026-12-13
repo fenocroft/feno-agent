@@ -2307,7 +2307,7 @@ async fn cursor_commit_and_circuit_breaker_test() {
 }
 
 // ============================================================================
-// WP-21 Done Criterion #4: Routine `preload_skills` Prefix-Cache Preservation
+// Routine `preload_skills` Prefix-Cache Preservation
 // ============================================================================
 
 #[tokio::test]

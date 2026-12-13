@@ -1,4 +1,4 @@
-%{!?feno_version:%global feno_version 0.1.0}
+%{!?feno_version:%global feno_version 0.2.0}
 %global debug_package %{nil}
 %global _build_id_links none
 Name:           feno
@@ -11,6 +11,8 @@ Source0:        https://github.com/fenocroft/feno-agent/archive/refs/tags/v%{ver
 Source1:        https://github.com/fenocroft/feno-agent/releases/download/v%{version}/feno-%{version}-vendor.tar.zst
 Source2:        https://github.com/fenocroft/feno-agent/releases/download/v%{version}/feno-croft-linux-amd64
 Source3:        https://github.com/fenocroft/feno-agent/releases/download/v%{version}/feno-croft-linux-arm64
+Source4:        https://github.com/fenocroft/feno-ui/releases/download/v%{version}/feno-ui-dist.tar.zst#/feno-ui-%{version}.tar.zst
+Source5:        https://github.com/fenocroft/feno-ui/releases/download/v%{version}/SHA256SUMS#/feno-ui-%{version}.sha256
 
 ExclusiveArch:  x86_64 aarch64
 BuildRequires:  cargo >= 1.94
@@ -36,6 +38,12 @@ compatibility with sandbox images. The host programs are rebuilt from source.
 %prep
 %autosetup -n feno-agent-%{version}
 tar --zstd -xf %{SOURCE1}
+mkdir ui-dist
+digest=$(awk '$2 == "feno-ui-dist.tar.zst" {print $1}' "%{SOURCE5}")
+test "${#digest}" -eq 64
+echo "$digest  %{SOURCE4}" | sha256sum -c -
+tar --zstd -xf "%{SOURCE4}" -C ui-dist
+test -s ui-dist/index.html
 
 %build
 triple=%{_arch}-unknown-linux-gnu
@@ -49,6 +57,7 @@ exec zig cc -target %{_arch}-linux-gnu.2.34 "${args[@]}"
 SH
 chmod 0755 feno-zig-cc
 export CARGO_PROFILE_RELEASE_STRIP=true
+export FENO_UI_DIST_DIR="$PWD/ui-dist"
 env "CC_%{_arch}_unknown_linux_gnu=$PWD/feno-zig-cc" \
     CFLAGS=-fstack-protector-strong CXXFLAGS=-fstack-protector-strong CPPFLAGS= LDFLAGS= \
     "CARGO_TARGET_$(echo "$triple" | tr '[:lower:]-' '[:upper:]_')_LINKER=$PWD/feno-zig-cc" \
@@ -94,5 +103,8 @@ fi
 %{_docdir}/feno/
 
 %changelog
+* Sun Dec 13 2026 feno contributors <fenocroft@users.noreply.github.com> - 0.2.0-1
+- Add authenticated UI control plane, run streaming and authoring APIs.
+
 * Fri Dec 11 2026 feno contributors <fenocroft@users.noreply.github.com> - 0.1.0-1
 - Initial package.

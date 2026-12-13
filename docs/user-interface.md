@@ -1,12 +1,14 @@
 +++
- title = "Web and desktop UI"
- description = "Connect to FenoCroft and work with runs, approvals, skills, routines, plugins, and credentials."
- weight = 12
- [taxonomies]
- topics = ["getting started"]
+title = "Web and desktop UI"
+description = "Connect to FenoCroft and work with runs, approvals, skills, routines, plugins, and credentials."
+weight = 12
+[taxonomies]
+topics = ["getting started"]
 +++
 
-The web and desktop interfaces let you operate a running `fenod`; neither replaces the daemon, a configured model, or a sandbox. The browser connects to the daemon that served the page. The desktop hub can connect to several local or remote daemons at once. Start with the [Quickstart](@/docs/quickstart.md), and see the [Configuration reference](@/docs/configuration.md) for daemon configuration.
+Use the **browser** to work with one daemon without installing a client. Choose the **desktop app** to connect over a local socket or SSH, switch between daemons, or review all their approvals in one inbox.
+
+Both interfaces need a running `fenod`. If you're setting up your first agent, follow the [Quickstart](@/docs/quickstart.md). See the [Configuration reference](@/docs/configuration.md) for `fenod.toml` settings.
 
 ## On this page
 
@@ -14,6 +16,9 @@ The web and desktop interfaces let you operate a running `fenod`; neither replac
 - [Sign in and roles](#sign-in-and-roles)
 - [Desktop connections and multiple daemons](#desktop-connections-and-multiple-daemons)
 - [Daily workflows](#daily-workflows)
+  - [Approvals](#approvals) and [runs and console](#runs-and-console)
+  - [Skills and memory](#skills-and-memory) and [routines and playbooks](#routines-and-playbooks)
+  - [Plugins](#plugins) and [settings and credentials](#settings-and-credentials)
 - [Troubleshooting](#troubleshooting)
 
 ## Install and connect
@@ -44,7 +49,9 @@ Place the daemon behind a trusted HTTPS reverse proxy; preserve `Host`, set `X-F
 
 ### Desktop app
 
-Install a Linux desktop package from the [feno-ui releases](https://github.com/fenocroft/feno-ui/releases), or build it from the [feno-ui repository](https://github.com/fenocroft/feno-ui). Linux amd64 and arm64 packages are built; macOS compilation is checked, but do not assume a published macOS installer. Launch `feno-desktop` and use **Manage connections**. For a local daemon running as your user, choose **Local socket**; automatic discovery uses `$XDG_RUNTIME_DIR/feno/control.sock`. The desktop and daemon are separate processes.
+With the FenoCroft package repository configured, run `sudo apt install feno-desktop` on Debian or Ubuntu, or `sudo dnf install feno-desktop` on Fedora. You can also download an amd64 or arm64 Linux package from [feno-ui releases](https://github.com/fenocroft/feno-ui/releases). For source builds, see [feno-ui](https://github.com/fenocroft/feno-ui).
+
+Launch `feno-desktop` and use **Manage connections**. For a local daemon running as your user, choose **Local socket**; automatic discovery uses `$XDG_RUNTIME_DIR/feno/control.sock`. For a remote daemon, you can skip running a daemon on your desktop.
 
 The Flatpak uses the SSH agent and reads the host's `~/.ssh/config` and `~/.ssh/known_hosts`, not arbitrary private keys or SSH Include files. Use a native package if your SSH setup depends on those files.
 
@@ -73,19 +80,29 @@ Use the workspace navigation or **Find a workspace**. Press **Ctrl+K** (or **Com
 1. Open **Approval inbox**, select an item in **Queue**, and verify its daemon and details. Inspect exact tool arguments and any patch or version comparison before deciding.
 2. Choose **Approve** or **Deny**; enter a reason and submit where prompted. Approval authorizes the displayed action, so review the actual content rather than only the title. The unified view helps triage multiple daemons, but the decision applies to the item's originating daemon.
 
+With the queue focused, use `j` and `k` to move between entries, `a` to approve, and `d` to deny an approval request.
+
 ### Runs and console
 
 To start a read-only investigation, open **Agent console** and under **Launch a session** select an **Agent**, **Readonly Explore**, repository and optional branch/ref. Optionally select installed skills under **Preload skills**, enter a prompt such as “Summarize the repository layout”, and select **Launch run**. Use **Mutating Worktree** only when changes are intended; repository and branch choices are more restricted in that mode. Follow the conversation and any approval request, send a note to steer an active run, or cancel it when needed. **Recent sessions** reopens a run; **Continue from this run** starts a follow-up.
 
-Open **Run ledger** to browse runs and select one for the inspector. **Timeline** shows steps and live output; **Diff** shows worktree changes when available. Inspect the run before approving changes or sending further instructions.
+![Agent console with the workstation agent selected in Readonly Explore mode](/assets/docs/console.webp)
+
+Open **Activity** to browse the **Run ledger** and select a run for the inspector. **Timeline** shows steps and live output; **Diff** shows worktree changes when available. Inspect the run before approving changes or sending further instructions.
 
 ### Skills and memory
 
 In **Skill Studio**, choose an **Agent workspace**. Under **Catalog**, search or filter by category and tier, review required tools and token estimates, then choose **Install to User** or **Install to Repo**. Repo installation targets the selected agent's primary workspace. Under **Installed & Authoring**, select a skill or enter a slug and choose **New skill**; edit its files, check live validation, save, and test scripts after saving. **Memory Explorer** lets you search memory, inspect history and review entries. Skill installation or authoring does not bypass daemon policy or role checks.
 
+![Skill Studio showing catalog filters and the Install to User and Install to Repo actions](/assets/docs/skills.webp)
+
 ### Routines and playbooks
 
 In **Playbook & Routine Studio**, choose a blueprint in **Blueprint Gallery**, select **Configure & Instantiate**, fill its parameters and agent, then instantiate it. In **Active Routines & Editor**, select a routine to inspect the playbook, schedule, predicates, cursor and recent runs. Use the inspector's preview and dry-run tools to check behavior before saving changes. **Pause**, **Resume**, and **Fire Now** operate on the selected routine's row; a pending approval cannot be fired. File- and TOML-defined routines have different mutability restrictions from runtime-created routines.
+
+![Blueprint gallery with required plugins and a Configure and Instantiate button for each playbook](/assets/docs/routines.webp)
+
+To write your own files, follow [Create skills and playbooks](/authoring/).
 
 ### Plugins
 

@@ -1,4 +1,4 @@
-%{!?feno_version:%global feno_version 0.2.0}
+%{!?feno_version:%global feno_version 0.3.0}
 %global debug_package %{nil}
 %global _build_id_links none
 Name:           feno
@@ -103,6 +103,9 @@ fi
 %{_docdir}/feno/
 
 %changelog
+* Sun Dec 13 2026 feno contributors <fenocroft@users.noreply.github.com> - 0.3.0-1
+- Add official authoring skills to the bootstrap catalog and remove obsolete shared skill and playbook lookup.
+
 * Sun Dec 13 2026 feno contributors <fenocroft@users.noreply.github.com> - 0.2.0-1
 - Add authenticated UI control plane, run streaming and authoring APIs.
 

@@ -123,8 +123,8 @@ podman build -f Containerfile.croft -t localhost/feno-croft:latest .
 The default image can also be pulled from `ghcr.io/fenocroft/feno-croft` and selected in
 `[agents.croft].image`. Both container tiers use the installed static guest at
 `/usr/libexec/feno/feno-croft` (or `FENO_CROFT_BIN`) when present, mounting it read-only.
-For a custom image, install any tools your playbook needs (`git`, `rg`, etc.) in that
-image. Agents using the Linux native tier can run the installed guest directly.
+For a custom image, include any tools your routine scripts need in that image. Agents using
+the Linux native tier can run the installed guest directly.
 
 ---
 
@@ -163,6 +163,12 @@ Key configuration sections in `config/fenod.example.toml`:
 * **`[mcp_plugins.<id>]`** — Optional host-side external MCP servers (`transport = "stdio"` or `"http"`) with secret-scrubbed environment injection (`env_passthrough` + `env_from_host`), HTTP `bearer_token_env`, and optional `chat_platform` / `supports_live_edits` for ChatOps channel plugins.
 * **`[chat]` & `[chat.rbac]`** — Coalesced live status-card edit cadence (`status_edit_interval_ms = 3000`), approval diff truncation (`diff_preview_max_chars`), and centralized RBAC on immutable platform actor IDs (`approvers`, `steerers`, `viewers`).
 * **`[[agents]]`** — System prompt path, `gate_model` (triage), `worker_model`, optional `compactor_model`, optional `escalation_model` ("boggart" fallback after consecutive tool failures), `[agents.croft]` (`native`, `podman`, or `microvm` + `none` / `allowlist` / `public_only` / `unrestricted`), `[[agents.repos]]`, `[[agents.mcp]]`, `[[agents.mcp_events]]`, `[[agents.routines]]`, `[agents.chat]`, and `[agents.policy]` (`autonomous`, `require_approval`, `deny`).
+
+### Customize skills and routines
+
+Create your own `SKILL.md` packs and routine Markdown playbooks, with runnable examples,
+CLI verification, and the distinction between direct files and curated blueprints:
+[Skills and memory](docs/skills-and-memory.md) · [Routine playbooks](docs/routines.md).
 
 ### Host-Side MCP Plugins (`[mcp_plugins.<id>]` & `[[agents.mcp]]`)
 
@@ -225,6 +231,9 @@ The **Routine Engine** (`WP-10`) binds scheduled timers and inbound events (`git
 Put a `SKILL.md` with `name` and `description` frontmatter in a directory under the feno config directory's `skills/` folder. YAML (`---`) and TOML (`+++`) are supported, along with optional `scripts/` and `references/` containing regular files. `feno skill install` copies a local skill pack or clones an HTTPS Git repository. When using a remote daemon, pass an absolute path on the daemon host or an HTTPS URL.
 
 The agent gets a compact catalog and loads instructions with `skills.activate`. Installed skill scripts run in the croft from read-only mounts on Linux. Repo skills under `.feno/skills/` use the existing worktree sandbox, are labeled untrusted, and cannot shadow installed packs. `agents.skills` filters skill slugs; `allow_repo_skills = false` disables repo discovery. Agent-proposed packs show their full diff in the approval queue.
+
+See [Skills and memory](docs/skills-and-memory.md) for an authoring example and
+[Routine playbooks](docs/routines.md) for custom Markdown playbooks and blueprint templates.
 
 Trusted pinned facts enter the next run's core memory. Archival facts are searchable and versioned; past compaction checkpoints and completed-run outcomes are searchable through `memory.search_episodes`. Writes from untrusted runs enter quarantine until an operator approves them. After upgrading from `agent_notes`, use `feno memory ls --quarantined` to review migrated notes, then pin any approved facts that belong in core memory.
 

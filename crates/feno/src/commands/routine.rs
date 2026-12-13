@@ -59,8 +59,7 @@ pub(crate) async fn cmd_sync(
     json_mode: bool,
     out: &mut (impl Write + Send + ?Sized),
 ) -> Result<()> {
-    let paths = PlatformPaths::discover();
-    let loaded = load_playbooks_index(&paths, true).await?;
+    let loaded = load_playbooks_index(true).await?;
     let count = loaded.index.playbooks.len();
     write_output(
         out,
@@ -88,8 +87,7 @@ pub(crate) async fn cmd_catalog(
     json_mode: bool,
     out: &mut (impl Write + Send + ?Sized),
 ) -> Result<()> {
-    let paths = PlatformPaths::discover();
-    let loaded = load_playbooks_index(&paths, false).await?;
+    let loaded = load_playbooks_index(false).await?;
     let query_lc = query.map(str::to_lowercase);
     let mut rows = Vec::new();
     for pb in &loaded.index.playbooks {
@@ -123,14 +121,13 @@ pub(crate) async fn cmd_template_info(
     json_mode: bool,
     out: &mut (impl Write + Send + ?Sized),
 ) -> Result<()> {
-    let paths = PlatformPaths::discover();
-    let loaded = load_playbooks_index(&paths, false).await?;
+    let loaded = load_playbooks_index(false).await?;
     let pb = loaded
         .index
         .playbooks
         .iter()
         .find(|p| p.slug == slug)
-        .ok_or_else(|| anyhow!("playbook blueprint '{slug}' not found in catalog or local templates"))?;
+        .ok_or_else(|| anyhow!("playbook blueprint '{slug}' not found in catalog"))?;
     write_output(out, json_mode, pb, |pb| {
         use std::fmt::Write as _;
         let mut text = String::new();
@@ -208,7 +205,7 @@ pub(crate) async fn cmd_install(
         .map(|p| expand_path(&p.to_string_lossy()))
         .unwrap_or_else(|| paths.config_file());
 
-    let raw_template = resolve_blueprint_template(&paths, slug_or_path).await?;
+    let raw_template = resolve_blueprint_template(slug_or_path).await?;
     let parsed = parse_blueprint_template(&raw_template)?;
 
     let cfg = read_optional_config(&cfg_path)?;
@@ -329,7 +326,7 @@ pub(crate) async fn cmd_upgrade(
         targets.sort();
     }
 
-    let loaded = load_playbooks_index(&paths, true).await?;
+    let loaded = load_playbooks_index(true).await?;
     let mut upgraded = Vec::new();
 
     for path in targets {
@@ -344,7 +341,7 @@ pub(crate) async fn cmd_upgrade(
             continue;
         }
         let current_spec = parse_routine_playbook_markdown(&current_raw)?;
-        let raw_tmpl = resolve_blueprint_template(&paths, &slug).await?;
+        let raw_tmpl = resolve_blueprint_template(&slug).await?;
         let parsed = parse_blueprint_template(&raw_tmpl)?;
         let next = instantiate_blueprint(
             &parsed,
@@ -473,7 +470,7 @@ async fn run_preflight_checks(
     Ok(())
 }
 
-async fn resolve_blueprint_template(paths: &PlatformPaths, slug_or_path: &str) -> Result<String> {
+async fn resolve_blueprint_template(slug_or_path: &str) -> Result<String> {
     let expanded = expand_path(slug_or_path);
     if expanded.is_file() {
         return fs::read_to_string(&expanded)
@@ -493,36 +490,14 @@ async fn resolve_blueprint_template(paths: &PlatformPaths, slug_or_path: &str) -
         "'{slug_or_path}' is neither a local blueprint path nor a valid blueprint slug"
     );
 
-    let local_system = paths
-        .share_dir
-        .join("playbooks")
-        .join(slug_or_path)
-        .join("playbook.md.tmpl");
-    let loaded = load_playbooks_index(paths, false).await;
+    let loaded = load_playbooks_index(false).await;
     let catalog_entry = loaded
         .as_ref()
         .ok()
         .and_then(|l| l.index.playbooks.iter().find(|p| p.slug == slug_or_path));
 
-    if local_system.is_file() {
-        let local_raw = fs::read_to_string(&local_system)?;
-        if let Some(entry) = catalog_entry {
-            let offline = loaded
-                .as_ref()
-                .ok()
-                .is_none_or(|l| l.refresh_error.is_some());
-            if let Ok(parsed) = parse_blueprint_template(&local_raw)
-                && (parsed.header.version == entry.version || offline)
-            {
-                return Ok(local_raw);
-            }
-        } else {
-            return Ok(local_raw);
-        }
-    }
-
     let entry = catalog_entry.ok_or_else(|| {
-        anyhow!("playbook blueprint '{slug_or_path}' not found in catalog or /usr/share/feno/playbooks/")
+        anyhow!("playbook blueprint '{slug_or_path}' not found in catalog")
     })?;
     download_and_extract_blueprint(entry).await
 }
@@ -637,7 +612,7 @@ fn extract_verified_playbook_archive(mut archive: fs::File, slug: &str) -> Resul
     String::from_utf8(bytes).context("INVALID_ARCHIVE_ENTRY: playbook.md.tmpl is not UTF-8")
 }
 
-async fn load_playbooks_index(paths: &PlatformPaths, force: bool) -> Result<LoadedPlaybooksIndex> {
+async fn load_playbooks_index(force: bool) -> Result<LoadedPlaybooksIndex> {
     let cache_path = cache_dir().join("playbooks-index.json");
     let custom_url = env::var("FENO_PLAYBOOKS_INDEX_URL")
         .ok()
@@ -697,14 +672,6 @@ async fn load_playbooks_index(paths: &PlatformPaths, force: bool) -> Result<Load
                     refresh_error: Some(format!("{err:#}")),
                 });
             }
-            let local_index = scan_local_system_playbooks(&paths.share_dir.join("playbooks"));
-            if !local_index.playbooks.is_empty() {
-                return Ok(LoadedPlaybooksIndex {
-                    index: local_index,
-                    source: "local system templates",
-                    refresh_error: Some(format!("{err:#}")),
-                });
-            }
             let index: PlaybooksCatalogIndex = serde_json::from_str(BOOTSTRAP_PLAYBOOKS_INDEX)?;
             Ok(LoadedPlaybooksIndex {
                 index,
@@ -712,75 +679,6 @@ async fn load_playbooks_index(paths: &PlatformPaths, force: bool) -> Result<Load
                 refresh_error: Some(format!("{err:#}")),
             })
         }
-    }
-}
-
-fn scan_local_system_playbooks(dir: &Path) -> PlaybooksCatalogIndex {
-    let mut playbooks = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let tmpl = entry.path().join("playbook.md.tmpl");
-            let Ok(raw) = fs::read_to_string(&tmpl) else {
-                continue;
-            };
-            let Ok(parsed) = parse_blueprint_template(&raw) else {
-                continue;
-            };
-            let mut example_vars = BTreeMap::new();
-            for (k, v) in &parsed.header.vars {
-                if let Some(val) = v.default.as_ref().or(v.example.as_ref()) {
-                    example_vars.insert(k.clone(), val.clone());
-                }
-            }
-            let instantiated = instantiate_blueprint(
-                &parsed,
-                &parsed.header.slug,
-                "example-agent",
-                true,
-                &example_vars,
-            );
-            let (mode, concurrency, debounce_ms, triggers_summary) = match instantiated {
-                Ok(inst) => (
-                    inst.spec.mode,
-                    inst.spec.execution.concurrency,
-                    inst.spec.execution.debounce_ms,
-                    inst.spec
-                        .triggers
-                        .iter()
-                        .map(|t| format!("{t:?}"))
-                        .collect(),
-                ),
-                Err(_) => (
-                    feno_protocol::RunMode::Readonly,
-                    feno_protocol::ConcurrencyMode::Queue,
-                    0,
-                    Vec::new(),
-                ),
-            };
-            playbooks.push(CatalogPlaybook {
-                slug: parsed.header.slug,
-                name: parsed.header.name,
-                tier: feno_protocol::catalog::CatalogTier::Official,
-                version: parsed.header.version,
-                category: parsed.header.category,
-                description: parsed.header.description,
-                mode,
-                triggers_summary,
-                concurrency,
-                debounce_ms,
-                required_plugins: parsed.header.required_plugins,
-                recommended_skills: parsed.header.recommended_skills,
-                vars: parsed.header.vars,
-                archive_url: String::new(),
-                sha256: String::new(),
-            });
-        }
-    }
-    playbooks.sort_by(|a, b| a.slug.cmp(&b.slug));
-    PlaybooksCatalogIndex {
-        schema_version: 1,
-        generated_at: "local".into(),
-        playbooks,
     }
 }
 

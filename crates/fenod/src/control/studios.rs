@@ -17,7 +17,7 @@ use feno_protocol::{
     compute_next_cron_fire_ms, parse_routine_playbook_markdown,
     paths::PlatformPaths,
     playbooks::{
-        CatalogPlaybook, PlaybooksCatalogIndex, instantiate_blueprint, parse_blueprint_template,
+        PlaybooksCatalogIndex, instantiate_blueprint, parse_blueprint_template,
     },
     skills::{SkillOrigin, SkillsCatalogIndex},
     ui_api::{
@@ -99,7 +99,6 @@ impl SkillRoot {
     fn new(paths: &PlatformPaths, origin: SkillOrigin, workspace: Option<&FsPath>) -> Result<Self> {
         let (base, dirs): (_, &[_]) = match origin {
             SkillOrigin::User => (paths.config_dir.clone(), &["skills"]),
-            SkillOrigin::System => (paths.share_dir.clone(), &["skills"]),
             SkillOrigin::Repo => (
                 workspace
                     .context("repository workspace is not available")?
@@ -689,87 +688,16 @@ async fn playbooks_index(paths: &PlatformPaths) -> Result<PlaybooksCatalogIndex>
     .await
 }
 
-fn local_blueprint(paths: &PlatformPaths, slug: &str) -> Result<String> {
-    ensure!(skills::valid_slug(slug), "invalid blueprint slug");
-    let dir = skill_files::open_root(&paths.share_dir, &["playbooks", slug], false)?;
-    skill_files::read_regular(&dir, "playbook.md.tmpl", MAX_PLAYBOOK)
-}
-
 async fn playbook_catalog(
     State(state): State<Arc<ControlState>>,
 ) -> Result<Json<PlaybooksCatalogIndex>, ApiError> {
     let paths = state.store.platform_paths();
-    let mut index = playbooks_index(paths).await?;
-    let known: BTreeSet<_> = index
-        .playbooks
-        .iter()
-        .map(|entry| entry.slug.clone())
-        .collect();
-    if let Ok(entries) = fs::read_dir(paths.share_dir.join("playbooks")) {
-        for entry in entries.flatten() {
-            let Ok(slug) = entry.file_name().into_string() else {
-                continue;
-            };
-            if known.contains(&slug) {
-                continue;
-            }
-            if let Ok(raw) = local_blueprint(paths, &slug)
-                && let Ok(parsed) = parse_blueprint_template(&raw)
-                && parsed.header.slug == slug
-            {
-                let vars = parsed
-                    .header
-                    .vars
-                    .iter()
-                    .filter_map(|(key, spec)| {
-                        spec.default
-                            .as_ref()
-                            .or(spec.example.as_ref())
-                            .map(|value| (key.clone(), value.clone()))
-                    })
-                    .collect();
-                let sample =
-                    instantiate_blueprint(&parsed, &slug, "example-agent", true, &vars).ok();
-                let spec = sample.as_ref().map(|sample| &sample.spec);
-                index.playbooks.push(CatalogPlaybook {
-                    slug,
-                    name: parsed.header.name,
-                    tier: feno_protocol::catalog::CatalogTier::Official,
-                    version: parsed.header.version,
-                    category: parsed.header.category,
-                    description: parsed.header.description,
-                    mode: spec.map_or(feno_protocol::RunMode::Readonly, |spec| spec.mode),
-                    triggers_summary: spec.map_or_else(Vec::new, |spec| {
-                        spec.triggers
-                            .iter()
-                            .map(|trigger| format!("{trigger:?}"))
-                            .collect()
-                    }),
-                    concurrency: spec.map_or(feno_protocol::ConcurrencyMode::Queue, |spec| {
-                        spec.execution.concurrency
-                    }),
-                    debounce_ms: spec.map_or(0, |spec| spec.execution.debounce_ms),
-                    required_plugins: parsed.header.required_plugins,
-                    recommended_skills: parsed.header.recommended_skills,
-                    vars: parsed.header.vars,
-                    archive_url: String::new(),
-                    sha256: String::new(),
-                });
-            }
-        }
-    }
-    index.playbooks.sort_by(|a, b| a.slug.cmp(&b.slug));
-    Ok(Json(index))
+    Ok(Json(playbooks_index(paths).await?))
 }
 
 async fn load_blueprint(paths: &PlatformPaths, slug: &str) -> Result<String, ApiError> {
     if !skills::valid_slug(slug) {
         return Err(ApiError::BadRequest("invalid blueprint slug".into()));
-    }
-    match local_blueprint(paths, slug) {
-        Ok(raw) => return Ok(raw),
-        Err(error) if missing(&error) => {}
-        Err(error) => return Err(ApiError::from(error)),
     }
     let index = playbooks_index(paths).await?;
     let entry = index

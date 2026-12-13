@@ -195,7 +195,6 @@ fn entries(dir: &File) -> Result<Vec<String>> {
 
 fn skill_root(paths: &PlatformPaths, origin: SkillOrigin) -> PathBuf {
     match origin {
-        SkillOrigin::System => paths.share_dir.join("skills"),
         SkillOrigin::User => paths.config_dir.join("skills"),
         SkillOrigin::Repo => unreachable!("repo skills require a workspace"),
     }
@@ -213,7 +212,7 @@ fn root_dir(paths: &PlatformPaths, origin: SkillOrigin, workspace: Option<&Path>
 
 pub fn discover(paths: &PlatformPaths, workspace: Option<&Path>) -> BTreeMap<String, Skill> {
     let mut skills = BTreeMap::new();
-    for origin in [SkillOrigin::System, SkillOrigin::User, SkillOrigin::Repo] {
+    for origin in [SkillOrigin::User, SkillOrigin::Repo] {
         let Ok(root) = root_dir(paths, origin, workspace) else {
             continue;
         };

@@ -8,7 +8,7 @@ topics = ["automation", "security"]
 
 ## Skills
 
-Keep a `SKILL.md` manifest in each skill directory. System packs are shared, user packs live under your config directory's `skills/`, and repo packs live under `.feno/skills/`. User packs override system packs; repo packs cannot shadow either.
+Keep a `SKILL.md` manifest in each skill directory. User packs live under your config directory's `skills/`; repo packs live under `.feno/skills/`. A user pack takes precedence over a repo pack with the same name, preventing a repository from shadowing an installed user skill.
 
 ```markdown
 ---
@@ -46,7 +46,7 @@ feno skill ls --agent core-maintainer
 feno skill inspect build-check
 ```
 
-Local install copies the pack and never runs its scripts. Catalog installs remain available through `feno skill search` and `feno skill install <catalog-slug>`, preserving catalog signature/hash verification. Shared installation skills are read-only to these user/repo management commands; `feno skill update` only updates catalog-managed user or repo skills. FenoCroft does not install host OS packages for a skill: scripts run in the configured croft, so use tools present there or provide them in a custom OCI image. Agents load full instructions with `skills.activate`; only the manifest catalog enters the static prefix. Installed scripts execute in the croft from read-only mounts on Linux. Repo skills use the existing workspace sandbox and are untrusted. Set `allow_repo_skills = false` to disable them. `skills.propose` stages a candidate and asks an operator to review its diff before installing it.
+Local install copies the pack and never runs its scripts. Catalog installs remain available through `feno skill search` and `feno skill install <catalog-slug>`, preserving catalog signature/hash verification. FenoCroft does not install host OS packages for a skill: scripts run in the configured croft, so use tools present there or provide them in a custom OCI image. Agents load full instructions with `skills.activate`; only the manifest catalog enters the static prefix. Installed scripts execute in the croft from read-only mounts on Linux. Repo skills use the existing workspace sandbox and are untrusted. Set `allow_repo_skills = false` to disable them. `skills.propose` stages a candidate and asks an operator to review its diff before installing it.
 
 ## Three kinds of memory
 

@@ -2318,8 +2318,8 @@ async fn routine_preload_skills_prefix_test() {
     let share_dir = tmp.path().join("share");
     let socket_dir = tmp.path().join("socket");
 
-    // Seed an official skill under System share_dir (`diff-security-audit`).
-    let skill_dir = share_dir.join("skills/diff-security-audit");
+    // Seed a user skill (`diff-security-audit`).
+    let skill_dir = config_dir.join("skills/diff-security-audit");
     std::fs::create_dir_all(&skill_dir).unwrap();
     std::fs::write(
         skill_dir.join("SKILL.md"),

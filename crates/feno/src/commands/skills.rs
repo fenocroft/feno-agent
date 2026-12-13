@@ -354,13 +354,6 @@ pub(crate) async fn run(
                 for item in &r.up_to_date {
                     let _ = writeln!(text, "Up to date: {item}");
                 }
-                for item in &r.system_managed {
-                    let _ = writeln!(
-                        text,
-                        "Shared skill '{item}' is provided by the installation at {}; `feno skill update` only updates catalog-managed user or repo skills.",
-                        paths.share_dir.join("skills").join(item).display()
-                    );
-                }
                 if text.is_empty() {
                     text.push_str("No catalog-managed skills to update.\n");
                 }
@@ -372,13 +365,6 @@ pub(crate) async fn run(
             let target_root = target_skills_root(&paths, cwd.as_deref(), *repo)?;
             let target_dir = target_root.join(slug);
             if !target_dir.exists() {
-                let system_dir = paths.share_dir.join("skills").join(slug);
-                if system_dir.exists() {
-                    bail!(
-                        "skill '{slug}' is in the shared skills directory at {}; `feno skill remove` only removes user or repo skills",
-                        system_dir.display()
-                    );
-                }
                 bail!("skill '{slug}' is not installed in {}", target_root.display());
             }
             fs::remove_dir_all(&target_dir)
@@ -493,7 +479,6 @@ struct UpdatedSkill {
 struct UpdateReport {
     updated: Vec<UpdatedSkill>,
     up_to_date: Vec<String>,
-    system_managed: Vec<String>,
 }
 
 async fn update_skills(
@@ -515,23 +500,15 @@ async fn update_skills(
             SkillOrigin::User
         },
     );
-    let installed_system = scan_skills_dir(&paths.share_dir.join("skills"), SkillOrigin::System);
-
     let mut report = UpdateReport {
         updated: Vec::new(),
         up_to_date: Vec::new(),
-        system_managed: Vec::new(),
     };
 
     let targets: Vec<String> = if let Some(slug) = only_slug {
         vec![slug.to_string()]
     } else {
         let mut names: Vec<String> = installed_target.keys().cloned().collect();
-        for sys_name in installed_system.keys() {
-            if !installed_target.contains_key(sys_name) {
-                names.push(sys_name.clone());
-            }
-        }
         names.sort();
         names
     };
@@ -552,8 +529,6 @@ async fn update_skills(
             } else {
                 report.up_to_date.push(name);
             }
-        } else if installed_system.contains_key(&name) {
-            report.system_managed.push(name);
         } else if only_slug.is_some() {
             bail!("skill '{name}' is not installed");
         }
@@ -1120,7 +1095,6 @@ pub(crate) fn discover_local_skills(
 ) -> Result<BTreeMap<String, LocalSkill>> {
     let mut skills = BTreeMap::new();
     for (origin, root) in [
-        (SkillOrigin::System, Some(paths.share_dir.join("skills"))),
         (SkillOrigin::User, Some(paths.config_dir.join("skills"))),
         (
             SkillOrigin::Repo,

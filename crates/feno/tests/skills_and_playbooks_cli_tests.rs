@@ -400,7 +400,7 @@ Audit PR #{{ event.data.pr_number }} in `[[ repository ]]`.
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn routine_install_preflight_and_skill_autoinstall_test() {
+async fn local_routine_blueprint_install_preflight_and_skill_autoinstall_test() {
     let skill_md = b"---\n\
 name: crash-root-cause\n\
 version: 0.1.0\n\
@@ -510,6 +510,7 @@ Correlate Sentry regression in `[[ sentry_project ]]`.
 "#,
     )
     .unwrap();
+    let local_blueprint = bp_dir.join("playbook.md.tmpl").display().to_string();
 
     let skills_url = format!("{base}/skills/v1/index.json");
     let env = [("FENO_SKILLS_INDEX_URL", skills_url.as_str())];
@@ -520,7 +521,7 @@ Correlate Sentry regression in `[[ sentry_project ]]`.
         &[
             "routine",
             "install",
-            "sentry-regression-watch",
+            &local_blueprint,
             "--agent",
             "core-maintainer",
             "--set",
@@ -555,7 +556,7 @@ plugin = \"sentry\"\n"
         &[
             "routine",
             "install",
-            "sentry-regression-watch",
+            &local_blueprint,
             "--agent",
             "core-maintainer",
             "--set",

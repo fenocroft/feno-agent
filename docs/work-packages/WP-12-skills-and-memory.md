@@ -26,8 +26,8 @@ Equip `fenod` with two complementary long-term intelligence layers designed arou
 * **Files Created / Modified:**
   * `migrations/0005_skills_and_memory.sql` — Adds `memory_entries` (migrating any rows from `agent_notes`), `runs.provenance_trust`, `runs.core_memory_snapshot`, and `staged_skill_proposals`.
   * `crates/feno-protocol/src/skills.rs` & `crates/feno-protocol/src/memory.rs` — DTOs for `SkillManifest`, `SkillOrigin`, `MemoryEntry`, `MemoryScope`, `MemoryCategory`, `TrustLevel`, and `MemoryIndex` trait.
-  * `crates/fenod/src/skills/mod.rs` — 3-tier skill discovery (`/usr/share/feno/skills` -> `~/.config/feno/skills` -> `<worktree>/.feno/skills`), YAML/TOML frontmatter parser, catalog renderer, and host tools (`skills.list`, `skills.activate`, `skills.read_reference`, `skills.propose`).
-  * `crates/fenod/src/croft/podman.rs` — Adds read-only bind mounts (`-v <host_skill_dir>:/run/feno/skills/<slug>:ro`) for system and user skills attached to the agent.
+  * `crates/fenod/src/skills/mod.rs` — User/repo skill discovery (`~/.config/feno/skills` and `<worktree>/.feno/skills`), YAML/TOML frontmatter parser, catalog renderer, and host tools (`skills.list`, `skills.activate`, `skills.read_reference`, `skills.propose`).
+  * `crates/fenod/src/croft/podman.rs` — Adds read-only bind mounts (`-v <host_skill_dir>:/run/feno/skills/<slug>:ro`) for user skills attached to the agent.
   * `crates/fenod/src/memory/mod.rs` — `SqliteFtsMemoryIndex` implementing `MemoryIndex`, Tier 1 `Block B` formatter (token-budget capped at `max_core_memory_bytes`, default `8192`), host tools (`memory.search`, `memory.upsert`, `memory.archive`, `memory.search_episodes`), and optional post-run consolidation job.
   * `crates/fenod/src/context.rs` — Injects the sorted Stage-1 skill manifest into `Block A` and the frozen `core_memory_snapshot` into `Block B`.
   * `crates/fenod/src/control.rs` & `crates/feno/src/commands/{skills.rs,memory.rs}` — REST endpoints (`/v1/skills/*`, `/v1/memory/*`) and CLI subcommands (`feno skill ...`, `feno memory ...`).
@@ -97,10 +97,9 @@ CREATE TABLE IF NOT EXISTS staged_skill_proposals (
 ## 4. Progressive Skill Subsystem (`crates/fenod/src/skills/`)
 
 ### 4.1 Directory Precedence & `SKILL.md` Frontmatter
-Precedence order (later overrides earlier on matching `name` slug, except `repo` skills NEVER shadow `system` or `user` skills—on collision, `repo` skill is ignored with a `tracing::warn!` to prevent repo-squatting attacks!):
-1. **System (`SkillOrigin::System`):** `<PlatformPaths::share_dir>/skills/<slug>/SKILL.md` (`/usr/share/feno/skills/`)
-2. **User (`SkillOrigin::User`):** `<PlatformPaths::config_dir>/skills/<slug>/SKILL.md` (`~/.config/feno/skills/`)
-3. **Repo (`SkillOrigin::Repo`):** `<worktree>/.feno/skills/<slug>/SKILL.md` *(opt-in via `agents.allow_repo_skills = true`, default `true`)*
+Precedence order (user overrides repo on matching `name`; repo skills cannot shadow user skills):
+1. **User (`SkillOrigin::User`):** `<PlatformPaths::config_dir>/skills/<slug>/SKILL.md` (`~/.config/feno/skills/`)
+2. **Repo (`SkillOrigin::Repo`):** `<worktree>/.feno/skills/<slug>/SKILL.md` *(opt-in via `agents.allow_repo_skills = true`, default `true`)*
 
 **`SKILL.md` Format (YAML `---` or TOML `+++` frontmatter):**
 ```markdown
@@ -122,7 +121,7 @@ required_tools: ["shell.exec", "git.history"]
    ```xml
    <available_skills note="Call `skills.activate` with `name` to load full instructions and script paths.">
    - rust-bisect [user]: Automated git bisect workflow to isolate test or compile regressions in Rust workspaces.
-   - sqlx-migration-audit [system]: Verify SQLite WAL migrations and static query compatibility.
+    - sqlx-migration-audit [user]: Verify SQLite WAL migrations and static query compatibility.
    </available_skills>
    ```
 2. **Stage 2 (Host Tools — Zero Prefix Churn):**
@@ -130,7 +129,7 @@ required_tools: ["shell.exec", "git.history"]
    * `skills.read_reference({ "name": "rust-bisect", "path": "cargo-nextest-flags.md" })` -> Canonicalizes `path` strictly inside `<skill_dir>/references/` (rejecting `..` or symlinks escaping `<skill_dir>`) and returns UTF-8 content (capped at `32 KiB`).
    * `skills.propose({ "name": "<slug>", "description": "...", "skill_markdown": "...", "scripts": BTreeMap<String, String>, "references": BTreeMap<String, String> })` -> Validates slug `^[a-z0-9][a-z0-9-]{1,48}$`, writes files into `~/.local/share/feno/staged-skills/<ulid>/<slug>/`, and enforces `PolicyDecision::RequireApproval`. On human approval, atomically moves `<slug>` into `~/.config/feno/skills/<slug>/` (`0755` on `scripts/*`, `0644` elsewhere).
 3. **Stage 3 (`feno-croft` Read-Only Bind Mount):**
-   `PodmanCroftManager` mounts `~/.config/feno/skills` and `/usr/share/feno/skills` merged/individually under `/run/feno/skills/<slug>:ro`. The model invokes scripts using standard `shell.exec` inside `feno-croft`.
+    `PodmanCroftManager` mounts attached user skill directories under `/run/feno/skills/<slug>:ro`. The model invokes scripts using standard `shell.exec` inside `feno-croft`.
 
 ---
 
@@ -194,7 +193,7 @@ Configurable via `[agents.memory] consolidate_after_mutating_runs = true` (defau
 ## 6. CLI & REST Control Surface
 
 * **Skills CLI (`feno skill ...`):**
-  * `feno skill ls [--agent <id>]` — Shows discovered `system`, `user`, and `repo` skills + mount paths.
+  * `feno skill ls [--agent <id>]` — Shows discovered `user` and `repo` skills + mount paths.
   * `feno skill inspect <slug>` — Displays frontmatter, scripts, and token estimate.
   * `feno skill install <path_or_git_url>` — Copies/clones a validated `SKILL.md` pack into `~/.config/feno/skills/` (never auto-runs install scripts!).
 * **Memory CLI (`feno memory ...`):**

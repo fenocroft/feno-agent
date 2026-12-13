@@ -256,7 +256,7 @@ export type SkillListItem = { manifest: SkillManifest, origin: SkillOrigin, sand
 
 export type SkillManifest = { name: string, version?: string, category?: string, description: string, allowed_modes: Array<RunMode>, required_tools: Array<string>, recommended_plugins?: Array<string>, author?: string, license?: string, };
 
-export type SkillOrigin = "system" | "user" | "repo";
+export type SkillOrigin = "user" | "repo";
 
 export type SkillScope = "user" | "repo";
 

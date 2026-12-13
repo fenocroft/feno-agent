@@ -6,7 +6,6 @@ use ts_rs::TS;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum SkillOrigin {
-    System,
     User,
     Repo,
 }
@@ -14,7 +13,6 @@ pub enum SkillOrigin {
 impl SkillOrigin {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::System => "system",
             Self::User => "user",
             Self::Repo => "repo",
         }

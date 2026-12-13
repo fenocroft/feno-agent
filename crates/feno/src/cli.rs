@@ -365,7 +365,7 @@ pub enum RoutineCommands {
 
     /// Instantiate a parameterized playbook blueprint into `~/.config/feno/routines/<id>.md`.
     Install {
-        /// Blueprint slug from the catalog, `/usr/share/feno/playbooks/`, or local template path.
+        /// Blueprint slug from the catalog or local template path.
         slug_or_path: String,
         /// Custom routine instance ID (defaults to the blueprint slug).
         #[arg(long)]

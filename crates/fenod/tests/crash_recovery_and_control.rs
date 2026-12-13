@@ -1866,7 +1866,7 @@ async fn control_auth_and_csrf_test() {
             json!({ "decision": "DENIED", "decided_by": "  cli actor  ", "note": "CLI denial" }),
             false,
             "DENIED",
-            "cli actor".to_string(),
+            format!("pat:{}", token.metadata.id),
             "CLI denial",
         ),
     ] {

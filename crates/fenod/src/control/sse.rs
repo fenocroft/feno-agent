@@ -48,7 +48,7 @@ async fn open_stream(store: StateStore, after: Option<u64>) -> Result<impl IntoR
     // Subscribe before taking the SQLite snapshot. Broadcasts are wakeups; SQLite
     // remains the source of truth, including when a receiver falls behind.
     let receiver = store.subscribe_ui_events();
-    let first_page = store.ui_events_page(after, true).await?;
+    let first_page = store.ui_events_page(after).await?;
     let mut cursor = after.unwrap_or(first_page.high_water as u64);
     let events = frames(first_page, &mut cursor);
     let backend = (store, receiver, cursor, events);
@@ -62,7 +62,7 @@ async fn open_stream(store: StateStore, after: Option<u64>) -> Result<impl IntoR
                         (store, receiver, cursor, events),
                     ));
                 }
-                let page = match store.ui_events_page(Some(cursor), false).await {
+                let page = match store.ui_events_page(Some(cursor)).await {
                     Ok(page) => page,
                     Err(error) => {
                         tracing::warn!(%error, "UI event stream read failed");
@@ -247,6 +247,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 10_000);
+        let mut boundary = open_stream(store.clone(), Some(10))
+            .await
+            .unwrap()
+            .into_response()
+            .into_body();
+        read_event(&mut boundary, 11, "routine.updated").await;
+        drop(boundary);
         let mut resync = open_stream(store.clone(), Some(5))
             .await
             .unwrap()

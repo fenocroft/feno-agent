@@ -60,6 +60,25 @@ pub(super) fn redact_json(value: &mut Value, env: &ManagedEnv) {
     }
 }
 
+fn sanitize_frame(mut frame: McpPushFrame, env: &ManagedEnv) -> Result<McpPushFrame> {
+    if env.is_empty() {
+        return Ok(frame);
+    }
+    // IDs and cursors drive deduplication and replay. A shared replacement
+    // marker would merge unrelated events, so reject tainted metadata.
+    let metadata = match &mut frame {
+        McpPushFrame::Active(active) => serde_json::to_value(active)?,
+        McpPushFrame::Occurrence(event) => {
+            redact_json(&mut event.occurrence.data, env);
+            serde_json::to_value(event)?
+        }
+    };
+    if json_contains_secret(&metadata, env) {
+        return Err(anyhow!("MCP event metadata contained a managed credential"));
+    }
+    Ok(frame)
+}
+
 fn redact_error(err: anyhow::Error, env: &ManagedEnv) -> anyhow::Error {
     if env.is_empty() {
         return err;
@@ -155,12 +174,7 @@ impl McpTransport for ManagedTransport {
             let forward = async {
                 while let Some(frame) = incoming.recv().await {
                     let frame = frame
-                        .map(|mut frame| {
-                            if let McpPushFrame::Occurrence(occurrence) = &mut frame {
-                                redact_json(&mut occurrence.occurrence.data, &env);
-                            }
-                            frame
-                        })
+                        .and_then(|frame| sanitize_frame(frame, &env))
                         .map_err(|err| redact_error(err, &env));
                     if tx.send(frame).await.is_err() {
                         break;
@@ -184,6 +198,7 @@ impl McpTransport for ManagedTransport {
 
 #[cfg(test)]
 mod tests {
+    use super::{ManagedEnv, McpPushFrame, sanitize_frame};
     use crate::mcp_host::{McpPluginManager, secrets};
     use axum::{
         Json, Router,
@@ -194,6 +209,36 @@ mod tests {
     use feno_protocol::{McpPluginConfig, paths::PlatformPaths};
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn stream_rejects_tainted_identifiers_and_redacts_payloads() {
+        let secret = "managed-test-credential";
+        let env = ManagedEnv::new(BTreeMap::from([("TOKEN".into(), secret.into())]));
+        for field in ["cursor", "subscriptionId", "name"] {
+            let mut active = json!({"cursor": "cursor-1"});
+            active[field] = json!(secret);
+            let frame = McpPushFrame::Active(serde_json::from_value(active).unwrap());
+            let err = sanitize_frame(frame, &env).unwrap_err();
+            assert!(!err.to_string().contains(secret));
+        }
+        let event = json!({
+            "subscriptionId": "sub",
+            "occurrence": {"name":"update","eventId":"1","data":{"nested":[secret]}}
+        });
+        let parse = |v| McpPushFrame::Occurrence(serde_json::from_value(v).unwrap());
+        for field in ["eventId", "timestamp", "cursor", "name"] {
+            let mut bad = event.clone();
+            bad["occurrence"][field] = json!(format!("prefix-{secret}"));
+            assert!(sanitize_frame(parse(bad), &env).is_err());
+        }
+        let mut bad = event.clone();
+        bad["subscriptionId"] = json!(secret);
+        assert!(sanitize_frame(parse(bad), &env).is_err());
+        let McpPushFrame::Occurrence(clean) = sanitize_frame(parse(event), &env).unwrap() else {
+            panic!("unexpected frame")
+        };
+        assert_eq!(clean.occurrence.data["nested"][0], "[REDACTED]");
+    }
 
     async fn mcp(headers: HeaderMap, Json(request): Json<Value>) -> Response {
         let (session, tool) = match headers

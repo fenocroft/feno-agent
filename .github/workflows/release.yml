@@ -17,7 +17,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - run: cargo run --locked -p xtask -- export-ui-types --check
+      - run: bash packaging/test-fetch-ui.sh
       - run: cargo test --locked -p feno-protocol -p fenod -p feno --lib
+      - run: cargo test --locked -p feno --test onboarding_tests
       - run: cargo test --locked -p fenod --test crash_recovery_and_control
 
   macos-compile-gate:

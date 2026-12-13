@@ -717,7 +717,7 @@ done
         assert!(secret_file::read(&secret_path).unwrap().values.is_empty());
         let events = state
             .store
-            .ui_events_page(Some(0), false)
+            .ui_events_page(Some(0))
             .await
             .unwrap()
             .events;

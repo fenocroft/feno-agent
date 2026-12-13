@@ -851,11 +851,7 @@ impl StateStore {
         Ok(())
     }
 
-    pub(crate) async fn ui_events_page(
-        &self,
-        after: Option<u64>,
-        reconnecting: bool,
-    ) -> Result<UiEventPage> {
+    pub(crate) async fn ui_events_page(&self, after: Option<u64>) -> Result<UiEventPage> {
         let cutoff = Self::now_ms() - UI_EVENT_MAX_AGE_MS;
         let mut tx = self.reader.begin().await?;
         let high_water: i64 = sqlx::query_scalar(
@@ -872,11 +868,8 @@ impl StateStore {
             .bind(cutoff)
             .fetch_optional(&mut *tx)
             .await?;
-            let oldest_allowed = match oldest {
-                Some(seq) if !reconnecting => seq - 1,
-                Some(seq) => seq,
-                None => high_water,
-            };
+            // Last-Event-ID is exclusive: the caller already has that row.
+            let oldest_allowed = oldest.map_or(high_water, |seq| seq - 1);
             needs_resync = after > high_water as u64
                 || (after < high_water as u64 && after < oldest_allowed as u64);
             if !needs_resync {

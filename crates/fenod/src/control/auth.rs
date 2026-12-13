@@ -89,15 +89,15 @@ impl Caller {
         if let Some(session) = &self.session {
             return format!("pat:{}", session.token_id);
         }
-        // Preserve explicit attribution for legacy CLI requests. Browser sessions always use
-        // the authenticated token ID, including when the browser sends the legacy body.
+        if let Some(pat) = &self.pat {
+            return format!("pat:{}", pat.id);
+        }
+        // Only local peers and the legacy shared credential support CLI labels.
         if let Some(label) = legacy_label {
             let label = label.trim();
             return if label.is_empty() { "cli" } else { label }.to_string();
         }
-        self.pat
-            .as_ref()
-            .map_or_else(|| "control".to_string(), |pat| format!("pat:{}", pat.id))
+        "control".to_owned()
     }
 }
 

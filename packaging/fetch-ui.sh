@@ -2,7 +2,7 @@
 set -euo pipefail
 # Run from the workspace root before compiling either target.
 tag=${1:?pass the matching feno-ui tag}
-[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 gh release download "$tag" --repo fenocroft/feno-ui --dir "$stage" \

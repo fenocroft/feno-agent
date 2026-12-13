@@ -2087,7 +2087,7 @@ mod ui_tests {
         let execution = orchestrator.dispatch_with_ui_output(&ctx, "shell.exec", &Value::Null, 7, &mut next);
         let first_event = async {
             tokio::time::timeout(Duration::from_secs(2), signal.recv()).await.unwrap().unwrap();
-            let page = store.ui_events_page(Some(0), false).await.unwrap();
+            let page = store.ui_events_page(Some(0)).await.unwrap();
             assert_eq!(page.events[0].event_type, "run.step_delta");
             let data: Value = serde_json::from_str(&page.events[0].payload_json).unwrap();
             assert_eq!(data["kind"], "stdout");
@@ -2097,7 +2097,7 @@ mod ui_tests {
         assert_eq!(result.unwrap(), "combined final result");
         server.await.unwrap();
 
-        let page = store.ui_events_page(Some(0), false).await.unwrap();
+        let page = store.ui_events_page(Some(0)).await.unwrap();
         let mut stdout = String::new();
         let mut stderr = String::new();
         for row in page.events {

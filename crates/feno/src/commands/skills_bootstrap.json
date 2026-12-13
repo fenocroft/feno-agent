@@ -7,9 +7,9 @@
         "mutating",
         "readonly"
       ],
-      "archive_url": "https://fenocroft.dev/skills/v1/packages/adr-architect-0.1.0.tar.zst",
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/adr-architect-0.1.1.tar.zst",
       "category": "release",
-      "description": "Author concise MADR-style Architecture Decision Records grounded in verified code types, trade-offs, and invariants.",
+      "description": "Write grounded MADR-style ADRs.",
       "name": "adr-architect",
       "recommended_plugins": [],
       "references": [
@@ -22,11 +22,11 @@
         "search.grep"
       ],
       "scripts": [],
-      "sha256": "c62e040223602fc48a6df8483970216f0041933d82a7cb7b8c06e4abf97bb4e9",
-      "stage1_tokens": 36,
+      "sha256": "149bcb84311efaf5eea31dcd320a1b2c719f2742e66ec7f1d4ddd73d8e2e59db",
+      "stage1_tokens": 15,
       "stage2_tokens": 256,
       "tier": "official",
-      "version": "0.1.0"
+      "version": "0.1.1"
     },
     {
       "allowed_modes": [
@@ -168,6 +168,82 @@
         "readonly",
         "mutating"
       ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/fenocroft-playbook-author-0.1.0.tar.zst",
+      "category": "ops",
+      "description": "Draft and propose routine playbooks.",
+      "name": "fenocroft-playbook-author",
+      "recommended_plugins": [],
+      "references": [
+        "references/pr-docs-check.md",
+        "references/pr-docs-check.proposal.json",
+        "references/pr-docs-check/playbook.md.tmpl",
+        "references/proposal-guide.md"
+      ],
+      "required_tools": [
+        "skills.read_reference"
+      ],
+      "scripts": [],
+      "sha256": "c7397e7cdcb59c03c65c6b336a06342415b1f6d8cafddabc8fb801f708e7bebe",
+      "stage1_tokens": 19,
+      "stage2_tokens": 425,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly",
+        "mutating"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/fenocroft-plugin-author-0.1.0.tar.zst",
+      "category": "refactoring",
+      "description": "Build and test MCP plugins.",
+      "name": "fenocroft-plugin-author",
+      "recommended_plugins": [],
+      "references": [
+        "references/fixture-plugin/Cargo.toml",
+        "references/fixture-plugin/fenod-example.toml",
+        "references/fixture-plugin/src/main.rs",
+        "references/plugin-guide.md"
+      ],
+      "required_tools": [
+        "skills.read_reference"
+      ],
+      "scripts": [],
+      "sha256": "037d017ee02c313dff744c3a94cd1bbd3bbb4344aebbf5d2bf9a4df49d321aba",
+      "stage1_tokens": 16,
+      "stage2_tokens": 359,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly",
+        "mutating"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/fenocroft-skill-author-0.1.0.tar.zst",
+      "category": "refactoring",
+      "description": "Draft and propose custom skills.",
+      "name": "fenocroft-skill-author",
+      "recommended_plugins": [],
+      "references": [
+        "references/proposal-guide.md",
+        "references/readme-review.proposal.json"
+      ],
+      "required_tools": [
+        "skills.read_reference"
+      ],
+      "scripts": [],
+      "sha256": "93f519743f44e8411e04f462e3db015670913ce38f39ecfa0612d9f2616b1486",
+      "stage1_tokens": 17,
+      "stage2_tokens": 423,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly",
+        "mutating"
+      ],
       "archive_url": "https://fenocroft.dev/skills/v1/packages/flaky-test-hunter-0.1.0.tar.zst",
       "category": "debugging",
       "description": "Stress-run nondeterministic tests under scheduler load to capture first failure logs and replace timing races.",
@@ -246,9 +322,9 @@
         "readonly",
         "mutating"
       ],
-      "archive_url": "https://fenocroft.dev/skills/v1/packages/release-notes-curator-0.1.0.tar.zst",
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/release-notes-curator-0.1.1.tar.zst",
       "category": "release",
-      "description": "Digest git commit ranges since the latest tag and synthesize verified user-facing Markdown release notes.",
+      "description": "Draft verified Git release notes.",
       "name": "release-notes-curator",
       "recommended_plugins": [],
       "references": [
@@ -261,11 +337,11 @@
       "scripts": [
         "scripts/git-range-digest.sh"
       ],
-      "sha256": "60998295e92912e5d276658812cdc2e3374720f8acf01068dfff13ceafd36ed1",
-      "stage1_tokens": 35,
+      "sha256": "664f80c3570b2d65149814390eb325ed9870b8f85dcb8c6060eaf9c72c1f0085",
+      "stage1_tokens": 17,
       "stage2_tokens": 293,
       "tier": "official",
-      "version": "0.1.0"
+      "version": "0.1.1"
     },
     {
       "allowed_modes": [

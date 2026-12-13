@@ -230,6 +230,8 @@ pub struct ExecutionPolicy {
     pub max_steps: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preload_skills: Vec<String>,
 }
 
 impl Default for ExecutionPolicy {
@@ -241,6 +243,7 @@ impl Default for ExecutionPolicy {
             concurrency: ConcurrencyMode::Queue,
             max_steps: None,
             worktree_ref: None,
+            preload_skills: Vec::new(),
         }
     }
 }
@@ -329,6 +332,17 @@ impl RoutineSpec {
                 self.execution.max_batch_wait_ms,
                 self.execution.debounce_ms
             );
+        }
+        {
+            let mut seen_skills = std::collections::HashSet::new();
+            for slug in &self.execution.preload_skills {
+                if !crate::skills::is_valid_skill_slug(slug) {
+                    bail!("routine '{id}' execution.preload_skills contains invalid skill slug '{slug}'");
+                }
+                if !seen_skills.insert(slug.as_str()) {
+                    bail!("routine '{id}' execution.preload_skills contains duplicate skill '{slug}'");
+                }
+            }
         }
 
         for trigger in &self.triggers {

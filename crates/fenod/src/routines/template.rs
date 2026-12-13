@@ -304,6 +304,7 @@ mod tests {
                 concurrency: Default::default(),
                 max_steps: None,
                 worktree_ref: Some("{{ event.data.head_sha }}".into()),
+                preload_skills: Vec::new(),
             },
             policy_override: None,
             prompt_template: prompt_template.into(),

@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod mcp_events;
 pub mod memory;
 pub mod paths;
+pub mod playbooks;
 pub mod routines;
 pub mod skills;
 

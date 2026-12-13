@@ -1,0 +1,321 @@
+{
+  "generated_at": "2026-12-12T00:00:00Z",
+  "schema_version": 1,
+  "skills": [
+    {
+      "allowed_modes": [
+        "mutating",
+        "readonly"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/adr-architect-0.1.0.tar.zst",
+      "category": "release",
+      "description": "Author concise MADR-style Architecture Decision Records grounded in verified code types, trade-offs, and invariants.",
+      "name": "adr-architect",
+      "recommended_plugins": [],
+      "references": [
+        "references/adr-template.md"
+      ],
+      "required_tools": [
+        "fs.list_dir",
+        "fs.read_range",
+        "fs.write_atomic",
+        "search.grep"
+      ],
+      "scripts": [],
+      "sha256": "c62e040223602fc48a6df8483970216f0041933d82a7cb7b8c06e4abf97bb4e9",
+      "stage1_tokens": 36,
+      "stage2_tokens": 256,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "mutating",
+        "readonly"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/ci-failure-fixer-0.1.0.tar.zst",
+      "category": "debugging",
+      "description": "Reproduce failing CI jobs locally with exact flags and environment parity before applying minimal verified fixes.",
+      "name": "ci-failure-fixer",
+      "recommended_plugins": [
+        "github",
+        "forgejo",
+        "gitlab"
+      ],
+      "references": [
+        "references/ci-env-parity.md"
+      ],
+      "required_tools": [
+        "shell.exec",
+        "git.status",
+        "fs.apply_patch"
+      ],
+      "scripts": [],
+      "sha256": "1204df672fad133aec87b87a69a0f058d3d8db1db95dc1e24d061e9ce1a1a8a1",
+      "stage1_tokens": 36,
+      "stage2_tokens": 371,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly",
+        "mutating"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/container-health-triage-0.1.0.tar.zst",
+      "category": "ops",
+      "description": "Triage unhealthy or crash-looping Podman and Docker containers across OOMs, SELinux labels, UID maps, and logs.",
+      "name": "container-health-triage",
+      "recommended_plugins": [
+        "containers"
+      ],
+      "references": [
+        "references/podman-docker-pitfalls.md"
+      ],
+      "required_tools": [
+        "fs.read_range"
+      ],
+      "scripts": [],
+      "sha256": "7219dd12a34b10d70fa64938e1f67a250dad13495db8c7fc8563523c50b1471b",
+      "stage1_tokens": 37,
+      "stage2_tokens": 342,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly",
+        "mutating"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/crash-root-cause-0.1.0.tar.zst",
+      "category": "debugging",
+      "description": "Correlate production exception stack frames with recent git commits to produce structured root-cause reports.",
+      "name": "crash-root-cause",
+      "recommended_plugins": [
+        "sentry"
+      ],
+      "references": [
+        "references/stacktrace-correlation.md"
+      ],
+      "required_tools": [
+        "shell.exec",
+        "fs.read_range",
+        "git.history"
+      ],
+      "scripts": [
+        "scripts/blame-frames.sh"
+      ],
+      "sha256": "ea3458873dd19c67f505a52b5246894d6050bc17277ebbdaebdb420ca8e39a14",
+      "stage1_tokens": 35,
+      "stage2_tokens": 372,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "mutating"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/dep-upgrade-surgeon-0.1.0.tar.zst",
+      "category": "refactoring",
+      "description": "Summarize lockfile version jumps cleanly, repair breaking upstream APIs, and audit duplicate transitive crates.",
+      "name": "dep-upgrade-surgeon",
+      "recommended_plugins": [],
+      "references": [
+        "references/semver-breakage-playbook.md"
+      ],
+      "required_tools": [
+        "shell.exec",
+        "fs.read_range",
+        "fs.apply_patch"
+      ],
+      "scripts": [
+        "scripts/lockfile-diff.sh"
+      ],
+      "sha256": "e4ad8034b20586150a60702c9131534375582eb4553012e2cc6edd208c431bb9",
+      "stage1_tokens": 36,
+      "stage2_tokens": 325,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/diff-security-audit-0.1.0.tar.zst",
+      "category": "review",
+      "description": "Scan git diffs for high-risk security sinks and trace concrete attacker-controlled data paths across trust boundaries.",
+      "name": "diff-security-audit",
+      "recommended_plugins": [],
+      "references": [
+        "references/systems-sec-checklist.md"
+      ],
+      "required_tools": [
+        "fs.read_range",
+        "search.grep",
+        "git.diff"
+      ],
+      "scripts": [
+        "scripts/diff-surface-scan.sh"
+      ],
+      "sha256": "6dfead1b2dd3d7485d4961ad247e2a8f1e561a94d890f81d0cd75adc0eb1071d",
+      "stage1_tokens": 38,
+      "stage2_tokens": 330,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly",
+        "mutating"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/flaky-test-hunter-0.1.0.tar.zst",
+      "category": "debugging",
+      "description": "Stress-run nondeterministic tests under scheduler load to capture first failure logs and replace timing races.",
+      "name": "flaky-test-hunter",
+      "recommended_plugins": [],
+      "references": [
+        "references/flake-taxonomy.md"
+      ],
+      "required_tools": [
+        "shell.exec",
+        "search.grep"
+      ],
+      "scripts": [
+        "scripts/repeat-stress.sh"
+      ],
+      "sha256": "d06f406c292ee13a00d7906782344d47bd127eb749bba01f337fe772159cfbdb",
+      "stage1_tokens": 36,
+      "stage2_tokens": 389,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly",
+        "mutating"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/git-bisect-isolate-0.1.0.tar.zst",
+      "category": "debugging",
+      "description": "Isolate regressions across git history using a bisect runner that skips uncompilable commits via exit 125.",
+      "name": "git-bisect-isolate",
+      "recommended_plugins": [],
+      "references": [
+        "references/git-bisect-exit-codes.md"
+      ],
+      "required_tools": [
+        "shell.exec",
+        "git.history"
+      ],
+      "scripts": [
+        "scripts/bisect-harness.sh"
+      ],
+      "sha256": "ed1785190671c6f5215bfafbef0894bd20a1f0a909546682e1eed59759aaf6ce",
+      "stage1_tokens": 35,
+      "stage2_tokens": 481,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly",
+        "mutating"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/perf-regression-bench-0.1.0.tar.zst",
+      "category": "review",
+      "description": "Measure before-and-after command latency with warmup, median, p95, and MAD to reject noisy optimizations.",
+      "name": "perf-regression-bench",
+      "recommended_plugins": [],
+      "references": [
+        "references/bench-statistics.md"
+      ],
+      "required_tools": [
+        "shell.exec",
+        "git.status"
+      ],
+      "scripts": [
+        "scripts/ab-bench.sh"
+      ],
+      "sha256": "5ecd1420098abd86c67423ee6cc36cd89f4c78117174af557ffdf35ec52aaae9",
+      "stage1_tokens": 35,
+      "stage2_tokens": 334,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly",
+        "mutating"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/release-notes-curator-0.1.0.tar.zst",
+      "category": "release",
+      "description": "Digest git commit ranges since the latest tag and synthesize verified user-facing Markdown release notes.",
+      "name": "release-notes-curator",
+      "recommended_plugins": [],
+      "references": [
+        "references/changelog-conventions.md"
+      ],
+      "required_tools": [
+        "shell.exec",
+        "git.history"
+      ],
+      "scripts": [
+        "scripts/git-range-digest.sh"
+      ],
+      "sha256": "60998295e92912e5d276658812cdc2e3374720f8acf01068dfff13ceafd36ed1",
+      "stage1_tokens": 35,
+      "stage2_tokens": 293,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly",
+        "mutating"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/safe-db-migration-0.1.0.tar.zst",
+      "category": "refactoring",
+      "description": "Design and verify backwards-compatible SQLite WAL and PostgreSQL schema migrations with covering foreign-key indexes.",
+      "name": "safe-db-migration",
+      "recommended_plugins": [],
+      "references": [
+        "references/sqlite-postgres-migrations.md"
+      ],
+      "required_tools": [
+        "fs.read_range",
+        "search.grep",
+        "shell.exec"
+      ],
+      "scripts": [],
+      "sha256": "960214d7fd56ba3e03a1a4d1d5a52e3aafdef36ee206ae1e7d47c4ef3147c4a9",
+      "stage1_tokens": 37,
+      "stage2_tokens": 337,
+      "tier": "official",
+      "version": "0.1.0"
+    },
+    {
+      "allowed_modes": [
+        "readonly",
+        "mutating"
+      ],
+      "archive_url": "https://fenocroft.dev/skills/v1/packages/systemd-unit-doctor-0.1.0.tar.zst",
+      "category": "ops",
+      "description": "Diagnose failed systemd units and OOM kills using unit status, PSI pressure, and journal logs before restarting.",
+      "name": "systemd-unit-doctor",
+      "recommended_plugins": [
+        "systemd"
+      ],
+      "references": [
+        "references/systemd-exit-codes.md"
+      ],
+      "required_tools": [
+        "fs.read_range"
+      ],
+      "scripts": [],
+      "sha256": "f74f512b28d63e0404deff92cbdb5062a0b500f5d43906cda10552420340d9c7",
+      "stage1_tokens": 37,
+      "stage2_tokens": 353,
+      "tier": "official",
+      "version": "0.1.0"
+    }
+  ]
+}

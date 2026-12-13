@@ -1,0 +1,622 @@
+{
+  "generated_at": "2026-12-12T00:00:00Z",
+  "playbooks": [
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/ci-branch-autofix-0.1.0.tar.zst",
+      "category": "quality",
+      "concurrency": "steer_active",
+      "debounce_ms": 30000,
+      "description": "Reproduce failing CI jobs on feature branches, apply minimal verified fixes, and queue approval-gated branch pushes.",
+      "mode": "mutating",
+      "name": "Feature Branch CI Failure Autofixer",
+      "recommended_skills": [
+        "ci-failure-fixer"
+      ],
+      "required_plugins": [
+        "forgejo",
+        "github",
+        "gitlab"
+      ],
+      "sha256": "8994402a0f9ddad603f655418e331ec7110d129b6fd0e7634cb1abe2f768f8f3",
+      "slug": "ci-branch-autofix",
+      "tier": "official",
+      "triggers_summary": [
+        "mcp:github/workflow_run.completed"
+      ],
+      "vars": {
+        "branch_glob": {
+          "default": "^(feat|fix|chore)/.*",
+          "description": "Regex matching feature branches eligible for autofix (never main).",
+          "required": false,
+          "type": "string"
+        },
+        "forge_plugin": {
+          "default": "github",
+          "description": "Git forge MCP plugin emitting CI completion events.",
+          "required": false,
+          "type": "enum",
+          "values": [
+            "github",
+            "forgejo",
+            "gitlab"
+          ]
+        },
+        "notify_channel": {
+          "default": "",
+          "description": "Optional ChatOps channel for fix summaries.",
+          "example": "slack:C06CIWATCH",
+          "required": false,
+          "type": "channel"
+        },
+        "repository": {
+          "description": "Target owner/repo slug.",
+          "example": "fenocroft/feno-agent",
+          "required": true,
+          "type": "repo_slug"
+        }
+      },
+      "version": "0.1.0"
+    },
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/container-crashloop-doctor-0.1.0.tar.zst",
+      "category": "ops",
+      "concurrency": "forbid",
+      "debounce_ms": 45000,
+      "description": "Inspect died or unhealthy Podman/Docker containers across OOMs, SELinux labels, UID maps, and logs.",
+      "mode": "readonly",
+      "name": "Container Crashloop & Unhealthy Doctor",
+      "recommended_skills": [
+        "container-health-triage"
+      ],
+      "required_plugins": [
+        "containers"
+      ],
+      "sha256": "26931dbcda150a6762dea47ed4232708332e266517b34213a62c1535b2eda3a7",
+      "slug": "container-crashloop-doctor",
+      "tier": "official",
+      "triggers_summary": [
+        "mcp:containers/container.died",
+        "mcp:containers/container.unhealthy"
+      ],
+      "vars": {
+        "allow_restart_proposal": {
+          "default": "false",
+          "description": "Whether to queue approval-gated restart_container for transient blips.",
+          "required": false,
+          "type": "boolean"
+        },
+        "container_glob": {
+          "default": "*",
+          "description": "Container name pattern to monitor.",
+          "required": false,
+          "type": "string"
+        },
+        "notify_channel": {
+          "description": "Notification channel receiving container diagnostics.",
+          "example": "ntfy:homelab-ops",
+          "required": true,
+          "type": "channel"
+        }
+      },
+      "version": "0.1.0"
+    },
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/homelab-hygiene-watchman-0.1.0.tar.zst",
+      "category": "ops",
+      "concurrency": "forbid",
+      "debounce_ms": 0,
+      "description": "Monitor disk low-space alerts and daily host PSI pressure, failed systemd units, and unhealthy containers.",
+      "mode": "readonly",
+      "name": "Homelab Hygiene & Disk Pressure Watchman",
+      "recommended_skills": [],
+      "required_plugins": [
+        "containers",
+        "systemd"
+      ],
+      "sha256": "f15e2e9545b67c5028e8d82a00b6780d072220e232443f954b25da61d1ef27ce",
+      "slug": "homelab-hygiene-watchman",
+      "tier": "official",
+      "triggers_summary": [
+        "mcp:systemd/disk.low_space",
+        "interval:1440m"
+      ],
+      "vars": {
+        "low_disk_threshold_pct": {
+          "default": "85",
+          "description": "Disk usage percentage threshold triggering cleanup recommendations.",
+          "required": false,
+          "type": "integer"
+        },
+        "mountpoint": {
+          "default": "/",
+          "description": "Primary mountpoint to check for low disk space.",
+          "required": false,
+          "type": "string"
+        },
+        "notify_channel": {
+          "description": "Notification channel receiving host health reports.",
+          "example": "ntfy:homelab-ops",
+          "required": true,
+          "type": "channel"
+        },
+        "quiet_when_healthy": {
+          "default": "true",
+          "description": "Keep output concise when all host checks are nominal.",
+          "required": false,
+          "type": "boolean"
+        }
+      },
+      "version": "0.1.0"
+    },
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/issue-label-triage-0.1.0.tar.zst",
+      "category": "triage",
+      "concurrency": "cancel_previous",
+      "debounce_ms": 20000,
+      "description": "Investigate labeled issues in the codebase and post a structured engineering triage note with probable symbols and complexity.",
+      "mode": "readonly",
+      "name": "On-Demand Issue Label Triage",
+      "recommended_skills": [],
+      "required_plugins": [
+        "forgejo",
+        "github",
+        "jira",
+        "linear"
+      ],
+      "sha256": "9c7cecb710bcffe013bef7e3164a21a6dff6bbe5c4461a68d09a09febd30f320",
+      "slug": "issue-label-triage",
+      "tier": "official",
+      "triggers_summary": [
+        "mcp:github/issue.labeled"
+      ],
+      "vars": {
+        "jira_internal_comment": {
+          "default": "true",
+          "description": "Post internal-only comments when tracker_plugin is jira.",
+          "required": false,
+          "type": "boolean"
+        },
+        "notify_channel": {
+          "default": "",
+          "description": "Optional ChatOps channel for triage summaries.",
+          "example": "slack:C06TRIAGE",
+          "required": false,
+          "type": "channel"
+        },
+        "project_or_repo": {
+          "description": "Target repository slug (owner/repo) or Jira/Linear project key.",
+          "example": "fenocroft/feno-agent",
+          "required": true,
+          "type": "string"
+        },
+        "tracker_plugin": {
+          "default": "github",
+          "description": "Issue tracker MCP plugin.",
+          "required": false,
+          "type": "enum",
+          "values": [
+            "github",
+            "forgejo",
+            "jira",
+            "linear"
+          ]
+        },
+        "trigger_label": {
+          "default": "feno-triage",
+          "description": "Label name that triggers automated engineering triage.",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "version": "0.1.0"
+    },
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/main-perf-guard-0.1.0.tar.zst",
+      "category": "quality",
+      "concurrency": "queue",
+      "debounce_ms": 60000,
+      "description": "Benchmark main branch updates against the cursor baseline and alert if median latency regresses above noise.",
+      "mode": "readonly",
+      "name": "Main Branch Performance Regression Guard",
+      "recommended_skills": [
+        "perf-regression-bench"
+      ],
+      "required_plugins": [],
+      "sha256": "805db50db5ea36d5614d0dbbc2dac5be4db34dd3632ff3892d204bb6aa84c5e7",
+      "slug": "main-perf-guard",
+      "tier": "official",
+      "triggers_summary": [
+        "event:git_poll"
+      ],
+      "vars": {
+        "bench_command": {
+          "description": "Benchmark command timed via ab-bench.sh.",
+          "example": "cargo bench --bench core -- --quick",
+          "required": true,
+          "type": "string"
+        },
+        "notify_channel": {
+          "description": "ChatOps channel alerted on verified latency regressions.",
+          "example": "slack:C06PERF",
+          "required": true,
+          "type": "channel"
+        },
+        "regression_pct_threshold": {
+          "default": "8",
+          "description": "Minimum percentage median latency increase to flag as a regression.",
+          "required": false,
+          "type": "integer"
+        },
+        "runs": {
+          "default": "10",
+          "description": "Number of timed benchmark iterations.",
+          "required": false,
+          "type": "integer"
+        }
+      },
+      "version": "0.1.0"
+    },
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/nightly-flake-sweep-0.1.0.tar.zst",
+      "category": "quality",
+      "concurrency": "forbid",
+      "debounce_ms": 0,
+      "description": "Stress-run recently modified test suites nightly under load, advancing cursor on green or diagnosing flakes.",
+      "mode": "readonly",
+      "name": "Nightly Flaky Test Stress Sweep",
+      "recommended_skills": [
+        "flaky-test-hunter"
+      ],
+      "required_plugins": [],
+      "sha256": "1d52e39d23db9951afeb85e54e6e17b0aebb29b1e018c14518e7c76675442d14",
+      "slug": "nightly-flake-sweep",
+      "tier": "official",
+      "triggers_summary": [
+        "cron:0 2 * * *"
+      ],
+      "vars": {
+        "notify_channel": {
+          "description": "ChatOps channel alerted when a flake reproduces.",
+          "example": "discord:123456789012345678",
+          "required": true,
+          "type": "channel"
+        },
+        "stress_runs": {
+          "default": "25",
+          "description": "Number of stress iterations per nightly sweep.",
+          "required": false,
+          "type": "integer"
+        },
+        "test_command": {
+          "description": "Test command executed under repeat stress.",
+          "example": "cargo test --workspace",
+          "required": true,
+          "type": "string"
+        },
+        "timezone": {
+          "default": "UTC",
+          "description": "IANA timezone for nightly 02:00 schedule.",
+          "required": false,
+          "type": "timezone"
+        }
+      },
+      "version": "0.1.0"
+    },
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/pr-security-review-0.1.0.tar.zst",
+      "category": "review",
+      "concurrency": "cancel_previous",
+      "debounce_ms": 45000,
+      "description": "Audit non-draft PR pushes for security regressions, cancelling outdated runs on force-push.",
+      "mode": "readonly",
+      "name": "Automated Read-Only PR Security Review",
+      "recommended_skills": [
+        "diff-security-audit"
+      ],
+      "required_plugins": [
+        "forgejo",
+        "github",
+        "gitlab"
+      ],
+      "sha256": "2cd3486c405048ce158c10b846d7263f854af65b89e46195f417a15b237738c5",
+      "slug": "pr-security-review",
+      "tier": "official",
+      "triggers_summary": [
+        "mcp:github/pull_request.updated"
+      ],
+      "vars": {
+        "base_branch": {
+          "default": "main",
+          "description": "Target base branch filter.",
+          "required": false,
+          "type": "string"
+        },
+        "bot_username": {
+          "default": "feno-bot",
+          "description": "Bot author handle excluded from automated review.",
+          "required": false,
+          "type": "string"
+        },
+        "forge_plugin": {
+          "default": "github",
+          "description": "Git forge MCP plugin emitting pull_request / merge_request events.",
+          "required": false,
+          "type": "enum",
+          "values": [
+            "github",
+            "forgejo",
+            "gitlab"
+          ]
+        },
+        "notify_channel": {
+          "default": "",
+          "description": "Optional ChatOps channel target (<plugin>:<channel_id>); omit for quiet review.",
+          "example": "discord:123456789012345678",
+          "required": false,
+          "type": "channel"
+        },
+        "repository": {
+          "description": "Target owner/repo (or GitLab namespace/project) slug.",
+          "example": "fenocroft/feno-agent",
+          "required": true,
+          "type": "repo_slug"
+        }
+      },
+      "version": "0.1.0"
+    },
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/renovate-breakage-healer-0.1.0.tar.zst",
+      "category": "quality",
+      "concurrency": "forbid",
+      "debounce_ms": 60000,
+      "description": "Repair breaking SemVer dependency upgrades on Renovate/Dependabot PR branches without downgrading target packages.",
+      "mode": "mutating",
+      "name": "Renovate & Dependabot Breakage Healer",
+      "recommended_skills": [
+        "dep-upgrade-surgeon"
+      ],
+      "required_plugins": [
+        "forgejo",
+        "github",
+        "gitlab"
+      ],
+      "sha256": "90d5407ff2c8601331bfb473f8cee3d5166734232cdc16904bc345a7eb574de1",
+      "slug": "renovate-breakage-healer",
+      "tier": "official",
+      "triggers_summary": [
+        "mcp:github/workflow_run.completed"
+      ],
+      "vars": {
+        "bot_branch_regex": {
+          "default": "^(renovate|dependabot)/.*",
+          "description": "Regex matching dependency-bot PR branches.",
+          "required": false,
+          "type": "string"
+        },
+        "forge_plugin": {
+          "default": "github",
+          "description": "Git forge MCP plugin emitting CI completion events.",
+          "required": false,
+          "type": "enum",
+          "values": [
+            "github",
+            "forgejo",
+            "gitlab"
+          ]
+        },
+        "notify_channel": {
+          "default": "",
+          "description": "Optional ChatOps channel for upgrade repair summaries.",
+          "example": "discord:123456789012345678",
+          "required": false,
+          "type": "channel"
+        },
+        "repository": {
+          "description": "Target owner/repo slug.",
+          "example": "fenocroft/feno-agent",
+          "required": true,
+          "type": "repo_slug"
+        }
+      },
+      "version": "0.1.0"
+    },
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/sentry-regression-watch-0.1.0.tar.zst",
+      "category": "triage",
+      "concurrency": "forbid",
+      "debounce_ms": 30000,
+      "description": "Correlate new or regressed production Sentry exceptions with recent git commits and alert ChatOps.",
+      "mode": "readonly",
+      "name": "Sentry & GlitchTip Regression Watch",
+      "recommended_skills": [
+        "crash-root-cause"
+      ],
+      "required_plugins": [
+        "sentry"
+      ],
+      "sha256": "94fe1a39b76b0797cb86936c7ecd770ce00816b9dc3064174f35da05dc66b111",
+      "slug": "sentry-regression-watch",
+      "tier": "official",
+      "triggers_summary": [
+        "mcp:sentry/issue.regression",
+        "mcp:sentry/issue.new"
+      ],
+      "vars": {
+        "notify_channel": {
+          "description": "ChatOps channel receiving root-cause incident cards.",
+          "example": "slack:C06INCIDENTS",
+          "required": true,
+          "type": "channel"
+        },
+        "sentry_project": {
+          "description": "Sentry or GlitchTip project slug.",
+          "example": "fenocroft-api",
+          "required": true,
+          "type": "identifier"
+        },
+        "target_env": {
+          "default": "production",
+          "description": "Target deployment environment filter.",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "version": "0.1.0"
+    },
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/stale-blocker-digest-0.1.0.tar.zst",
+      "category": "triage",
+      "concurrency": "forbid",
+      "debounce_ms": 0,
+      "description": "Send a weekday morning digest of stale high-priority issues and non-draft PRs, deduplicated via routine cursor.",
+      "mode": "readonly",
+      "name": "Weekday Stale Blocker & PR Digest",
+      "recommended_skills": [],
+      "required_plugins": [
+        "forgejo",
+        "github",
+        "jira",
+        "linear"
+      ],
+      "sha256": "cbf2086cf396135358865c4941d7e3f852fd6bb7b1eff84d305eaec5a3447ee7",
+      "slug": "stale-blocker-digest",
+      "tier": "official",
+      "triggers_summary": [
+        "cron:30 8 * * MON-FRI"
+      ],
+      "vars": {
+        "notify_channel": {
+          "description": "ChatOps channel receiving the weekday digest.",
+          "example": "slack:C06ENGDAILY",
+          "required": true,
+          "type": "channel"
+        },
+        "project_or_repo": {
+          "description": "Target repository slug or project key.",
+          "example": "fenocroft/feno-agent",
+          "required": true,
+          "type": "string"
+        },
+        "stale_hours": {
+          "default": "72",
+          "description": "Inactivity threshold in hours before flagging as stale.",
+          "required": false,
+          "type": "integer"
+        },
+        "timezone": {
+          "default": "America/New_York",
+          "description": "IANA timezone for weekday 08:30 schedule.",
+          "required": false,
+          "type": "timezone"
+        },
+        "tracker_plugin": {
+          "default": "github",
+          "description": "Issue/PR tracker MCP plugin.",
+          "required": false,
+          "type": "enum",
+          "values": [
+            "github",
+            "forgejo",
+            "jira",
+            "linear"
+          ]
+        }
+      },
+      "version": "0.1.0"
+    },
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/systemd-failure-responder-0.1.0.tar.zst",
+      "category": "ops",
+      "concurrency": "forbid",
+      "debounce_ms": 30000,
+      "description": "Inspect failed systemd units and kernel OOM kills via journal logs and host pressure before proposing any restart.",
+      "mode": "readonly",
+      "name": "Systemd Failure & OOM Responder",
+      "recommended_skills": [
+        "systemd-unit-doctor"
+      ],
+      "required_plugins": [
+        "systemd"
+      ],
+      "sha256": "396f7edc22b4bd59da1ad809ca5964a5b953bc83c1b252582d78d56a0f6ca9a4",
+      "slug": "systemd-failure-responder",
+      "tier": "official",
+      "triggers_summary": [
+        "mcp:systemd/unit.failed",
+        "mcp:systemd/kernel.oom_kill"
+      ],
+      "vars": {
+        "allow_restart_proposal": {
+          "default": "false",
+          "description": "Whether to queue approval-gated restart_unit for confirmed transient failures.",
+          "required": false,
+          "type": "boolean"
+        },
+        "notify_channel": {
+          "description": "Notification channel receiving systemd incident diagnostics.",
+          "example": "ntfy:homelab-ops",
+          "required": true,
+          "type": "channel"
+        },
+        "scope": {
+          "default": "system",
+          "description": "Target systemd manager scope.",
+          "required": false,
+          "type": "enum",
+          "values": [
+            "system",
+            "user"
+          ]
+        },
+        "unit_glob": {
+          "default": "*.service",
+          "description": "Unit name filter pattern.",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "version": "0.1.0"
+    },
+    {
+      "archive_url": "https://fenocroft.dev/playbooks/v1/packages/weekly-release-draft-0.1.0.tar.zst",
+      "category": "release",
+      "concurrency": "forbid",
+      "debounce_ms": 0,
+      "description": "Digest commits since the latest SemVer tag every Friday and draft verified Markdown release notes.",
+      "mode": "readonly",
+      "name": "Weekly Friday Release Notes Draft",
+      "recommended_skills": [
+        "release-notes-curator"
+      ],
+      "required_plugins": [],
+      "sha256": "3b9087f7f841e70638682aca7e8debfdf3ccf5f75672c47c60430d3e5ab6d17b",
+      "slug": "weekly-release-draft",
+      "tier": "official",
+      "triggers_summary": [
+        "cron:0 16 * * FRI"
+      ],
+      "vars": {
+        "notify_channel": {
+          "description": "ChatOps channel receiving the weekly release draft.",
+          "example": "discord:123456789012345678",
+          "required": true,
+          "type": "channel"
+        },
+        "target_branch": {
+          "default": "main",
+          "description": "Branch ref to summarize.",
+          "required": false,
+          "type": "string"
+        },
+        "timezone": {
+          "default": "America/New_York",
+          "description": "IANA timezone for Friday 16:00 schedule.",
+          "required": false,
+          "type": "timezone"
+        }
+      },
+      "version": "0.1.0"
+    }
+  ],
+  "schema_version": 1
+}

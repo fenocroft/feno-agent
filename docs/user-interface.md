@@ -32,7 +32,7 @@ Both interfaces need a running `fenod`. If you're setting up your first agent, f
    feno token create laptop --role approver --expires-in 24h
    ```
 
-3. In `~/.config/feno/fenod.toml`, add `control_tcp_bind = "127.0.0.1:9470"` under `[daemon]` and restart the daemon. Open <http://127.0.0.1:9470/> on that host. Even loopback TCP requires authentication.
+3. In `~/.config/feno/fenod.toml`, add `control_tcp_bind = "127.0.0.1:9470"` under `[daemon]` and restart the daemon. On that host, enter `http://127.0.0.1:9470/` in your browser’s address bar. Even loopback TCP requires authentication.
 4. Enter the token in **Access token** and select **Sign in**.
 
 Tagged Linux agent releases embed the matching UI. A source build without the UI bundle serves a minimal status page instead. To build the full interface with sibling checkouts, use Node 24+, pnpm 10.32.1 and Rust:

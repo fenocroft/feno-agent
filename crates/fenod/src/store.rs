@@ -8,6 +8,7 @@ use feno_protocol::{
     RoutineRunHistoryItem, RoutineSpec, RoutineStatus, RoutineSummaryDto, RunMode, RunStepDto,
     RunSummary, TokenUsage, TriggerSpec, UntrustedMcpEventEnvelope, compute_initial_next_fire_ms,
     run_short_code,
+    ui_api::{RunDiffResponse, RunProvenanceTrust, UiListRunsResponse, UiRunSummary, UiSseEvent},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,13 +17,15 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous},
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     str::FromStr,
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use thiserror::Error;
+use tokio::sync::broadcast;
 use tracing::warn;
 use ulid::{Generator as UlidGenerator, Ulid};
 
@@ -32,6 +35,121 @@ const V3_MCP_EVENTS_SCHEMA_SQL: &str = include_str!("../../../migrations/0003_mc
 const V4_ROUTINES_SCHEMA_SQL: &str = include_str!("../../../migrations/0004_routines.sql");
 const V5_SKILLS_MEMORY_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0005_skills_and_memory.sql");
+const V6_UI_CONTROL_PLANE_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0006_ui_control_plane.sql");
+
+const UI_EVENT_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1_000;
+
+// Capture events in the transaction that produces the change, including paths that bypass
+// the orchestrator (lease recovery, ChatOps approvals, routine dispatch and MCP watches).
+const UI_EVENT_TRIGGERS: &str = "
+CREATE TRIGGER IF NOT EXISTS ui_events_prune AFTER INSERT ON ui_events BEGIN
+    DELETE FROM ui_events WHERE created_at < CAST(unixepoch('subsec') * 1000 AS INTEGER) - 86400000;
+    DELETE FROM ui_events WHERE seq <= NEW.seq - 10000;
+END;
+CREATE TRIGGER IF NOT EXISTS ui_run_created AFTER INSERT ON runs BEGIN
+    INSERT INTO ui_events (event_type, agent_id, run_id, payload_json, created_at)
+    VALUES ('run.created', NEW.agent_id, NEW.id, json_object(
+        'run_id', NEW.id, 'agent_id', NEW.agent_id, 'state', NEW.state,
+        'updated_at', NEW.updated_at), CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+CREATE TRIGGER IF NOT EXISTS ui_run_changed AFTER UPDATE OF state, worktree_branch, worktree_head_sha ON runs
+WHEN OLD.state <> NEW.state OR OLD.worktree_branch IS NOT NEW.worktree_branch
+    OR OLD.worktree_head_sha IS NOT NEW.worktree_head_sha BEGIN
+    INSERT INTO ui_events (event_type, agent_id, run_id, payload_json, created_at)
+    VALUES (CASE WHEN OLD.state <> NEW.state AND NEW.state IN ('COMPLETED', 'FAILED', 'CANCELLED')
+        THEN 'run.finished' ELSE 'run.updated' END, NEW.agent_id, NEW.id, json_object(
+        'run_id', NEW.id, 'agent_id', NEW.agent_id, 'state', NEW.state,
+        'updated_at', NEW.updated_at), CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+CREATE TRIGGER IF NOT EXISTS ui_run_steered AFTER INSERT ON run_steering BEGIN
+    INSERT INTO ui_events (event_type, agent_id, run_id, payload_json, created_at)
+    SELECT 'run.updated', agent_id, id, json_object('run_id', id, 'agent_id', agent_id,
+        'state', state, 'updated_at', NEW.created_at),
+        CAST(unixepoch('subsec') * 1000 AS INTEGER) FROM runs WHERE id = NEW.run_id;
+END;
+CREATE TRIGGER IF NOT EXISTS ui_step_completed AFTER INSERT ON run_steps BEGIN
+    INSERT INTO ui_events (event_type, agent_id, run_id, payload_json, created_at)
+    SELECT 'run.step_completed', agent_id, id, json_object(
+        'run_id', id, 'agent_id', agent_id,
+        'step', json_patch(json_object('run_id', id, 'seq', NEW.seq, 'kind', NEW.kind,
+            'turn', json(NEW.content_json), 'created_at', NEW.created_at),
+            json_object('model_id', NEW.model_id, 'duration_ms', NEW.duration_ms)),
+        'prompt_tokens', prompt_tokens, 'cached_tokens', cached_tokens,
+        'completion_tokens', completion_tokens), CAST(unixepoch('subsec') * 1000 AS INTEGER)
+    FROM runs WHERE id = NEW.run_id;
+END;
+CREATE VIEW IF NOT EXISTS ui_approval_payloads AS
+SELECT a.id, a.run_id, r.agent_id, json_object('run_id', a.run_id, 'agent_id', r.agent_id,
+    'approval', json_patch(
+        json_object('id', a.id, 'run_id', a.run_id, 'agent_id', r.agent_id,
+            'step_seq', a.step_seq, 'tool_use_id', a.tool_use_id, 'tool_name', a.tool_name,
+            'tool_args', json(a.tool_args_json), 'risk_summary', a.risk_summary,
+            'decision', a.decision, 'expires_at', a.expires_at),
+        json_object('decision_note', a.decision_note, 'decided_by', a.decided_by,
+            'decided_at', a.decided_at, 'diff_preview', a.diff_preview))) AS payload_json
+FROM approvals a JOIN runs r ON r.id = a.run_id;
+CREATE TRIGGER IF NOT EXISTS ui_approval_created AFTER INSERT ON approvals BEGIN
+    INSERT INTO ui_events (event_type, agent_id, run_id, payload_json, created_at)
+    SELECT 'approval.created', agent_id, run_id, payload_json,
+        CAST(unixepoch('subsec') * 1000 AS INTEGER) FROM ui_approval_payloads WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS ui_approval_decided AFTER UPDATE OF decision ON approvals
+WHEN OLD.decision <> NEW.decision BEGIN
+    INSERT INTO ui_events (event_type, agent_id, run_id, payload_json, created_at)
+    SELECT 'approval.decided', agent_id, run_id, payload_json,
+        CAST(unixepoch('subsec') * 1000 AS INTEGER) FROM ui_approval_payloads WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS ui_routine_created AFTER INSERT ON routines BEGIN
+    INSERT INTO ui_events (event_type, agent_id, payload_json, created_at)
+    VALUES ('routine.updated', NEW.agent_id, json_object('routine_id', NEW.id,
+        'agent_id', NEW.agent_id), CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+CREATE TRIGGER IF NOT EXISTS ui_routine_updated AFTER UPDATE ON routines BEGIN
+    INSERT INTO ui_events (event_type, agent_id, payload_json, created_at)
+    VALUES ('routine.updated', NEW.agent_id, json_object('routine_id', NEW.id,
+        'agent_id', NEW.agent_id), CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+CREATE TRIGGER IF NOT EXISTS ui_routine_deleted AFTER DELETE ON routines BEGIN
+    INSERT INTO ui_events (event_type, agent_id, payload_json, created_at)
+    VALUES ('routine.updated', OLD.agent_id, json_object('routine_id', OLD.id,
+        'agent_id', OLD.agent_id), CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+CREATE TRIGGER IF NOT EXISTS ui_batch_created AFTER INSERT ON routine_batches BEGIN
+    INSERT INTO ui_events (event_type, agent_id, payload_json, created_at)
+    SELECT 'routine.batch_staged', agent_id, json_object('routine_id', NEW.routine_id,
+        'agent_id', agent_id, 'batch_id', NEW.partition_key),
+        CAST(unixepoch('subsec') * 1000 AS INTEGER) FROM routines WHERE id = NEW.routine_id;
+END;
+CREATE TRIGGER IF NOT EXISTS ui_batch_updated AFTER UPDATE OF events_json ON routine_batches
+WHEN OLD.events_json <> NEW.events_json BEGIN
+    INSERT INTO ui_events (event_type, agent_id, payload_json, created_at)
+    SELECT 'routine.batch_staged', agent_id, json_object('routine_id', NEW.routine_id,
+        'agent_id', agent_id, 'batch_id', NEW.partition_key),
+        CAST(unixepoch('subsec') * 1000 AS INTEGER) FROM routines WHERE id = NEW.routine_id;
+END;
+CREATE TRIGGER IF NOT EXISTS ui_memory_quarantined AFTER INSERT ON memory_entries
+WHEN NEW.trust_level = 'quarantined' BEGIN
+    INSERT INTO ui_events (event_type, agent_id, run_id, payload_json, created_at)
+    VALUES ('memory.quarantined',
+        COALESCE((SELECT agent_id FROM runs WHERE id = NEW.source_run_id),
+            CASE WHEN NEW.scope_kind = 'agent' THEN NEW.scope_id END),
+        NEW.source_run_id, json_object('memory_id', NEW.id,
+            'agent_id', COALESCE((SELECT agent_id FROM runs WHERE id = NEW.source_run_id),
+                CASE WHEN NEW.scope_kind = 'agent' THEN NEW.scope_id END)),
+        CAST(unixepoch('subsec') * 1000 AS INTEGER));
+END;
+CREATE TABLE IF NOT EXISTS interactive_runs (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    requested_ref TEXT,
+    preload_skills TEXT NOT NULL,
+    parent_thread_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS run_diff_snapshots (
+    run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    base_sha TEXT,
+    diff_json TEXT
+);";
 
 pub(crate) fn next_monotonic_ulid() -> String {
     static GEN: OnceLock<Mutex<UlidGenerator>> = OnceLock::new();
@@ -49,6 +167,31 @@ pub struct StateStore {
     pub(crate) reader: SqlitePool,
     paths: feno_protocol::paths::PlatformPaths,
     _temp_cleanup: Option<Arc<TempDbCleanup>>,
+    ui_event_signal: broadcast::Sender<()>,
+}
+
+pub(crate) struct UiEventRow {
+    pub(crate) seq: i64,
+    pub(crate) event_type: String,
+    pub(crate) payload_json: String,
+}
+
+pub(crate) struct UiEventPage {
+    pub(crate) high_water: i64,
+    pub(crate) needs_resync: bool,
+    pub(crate) events: Vec<UiEventRow>,
+}
+
+pub(crate) struct InteractiveRunOptions<'a> {
+    pub(crate) branch_or_ref: Option<&'a str>,
+    pub(crate) preload_skills: &'a [String],
+    pub(crate) parent_thread_run_id: Option<&'a str>,
+}
+
+pub(crate) struct ControlRunDetail {
+    pub(crate) run: UiRunSummary,
+    pub(crate) goal: String,
+    pub(crate) parent_thread_run_id: Option<String>,
 }
 
 struct TempDbCleanup {
@@ -523,9 +666,34 @@ impl StateStore {
             .pragma("temp_store", "MEMORY")
             .pragma("mmap_size", "268435456");
 
+        let (ui_event_signal, _) = broadcast::channel(64);
+        let ui_event_dirty = Arc::new(AtomicBool::new(false));
+        let hook_dirty = Arc::clone(&ui_event_dirty);
+        let signal = ui_event_signal.clone();
         let writer = SqlitePoolOptions::new()
             .max_connections(1)
             .min_connections(1)
+            .after_connect(move |conn, _| {
+                let dirty = Arc::clone(&hook_dirty);
+                Box::pin(async move {
+                    conn.lock_handle().await?.set_update_hook(move |update| {
+                        if update.table == "ui_events"
+                            && matches!(update.operation, sqlx::sqlite::SqliteOperation::Insert)
+                        {
+                            dirty.store(true, Ordering::Relaxed);
+                        }
+                    });
+                    Ok(())
+                })
+            })
+            // Return the writer to the pool after notifying. Readers will only see committed
+            // events; a rolled back insertion can produce a harmless empty wakeup.
+            .after_release(move |_, _| {
+                if ui_event_dirty.swap(false, Ordering::Relaxed) {
+                    let _ = signal.send(());
+                }
+                Box::pin(async { Ok(true) })
+            })
             .connect_with(base_opts.clone().create_if_missing(true))
             .await
             .with_context(|| format!("failed to open SQLite writer pool at {}", db_path.display()))?;
@@ -562,6 +730,12 @@ impl StateStore {
                 .await
                 .context("failed to apply v5 skills and memory SQLite schema")?;
         }
+        if version < 6 {
+            sqlx::raw_sql(V6_UI_CONTROL_PLANE_SCHEMA_SQL)
+                .execute(&mut *tx)
+                .await
+                .context("failed to apply v6 UI control plane SQLite schema")?;
+        }
         tx.commit().await?;
 
         // Automatically upgrade pre-existing state.db files created before `diff_preview` existed.
@@ -569,18 +743,26 @@ impl StateStore {
             .execute(&writer)
             .await;
 
+        sqlx::raw_sql(UI_EVENT_TRIGGERS)
+            .execute(&writer)
+            .await
+            .context("failed to install UI state transition triggers")?;
+
         let reader = SqlitePoolOptions::new()
             .max_connections(4)
             .connect_with(base_opts.read_only(true))
             .await
             .with_context(|| format!("failed to open SQLite reader pool at {}", db_path.display()))?;
 
-        Ok(Self {
+        let store = Self {
             writer,
             reader,
             paths: feno_protocol::paths::PlatformPaths::discover(),
             _temp_cleanup: None,
-        })
+            ui_event_signal,
+        };
+        store.prune_ui_events().await?;
+        Ok(store)
     }
 
     pub fn with_platform_paths(mut self, paths: feno_protocol::paths::PlatformPaths) -> Self {
@@ -632,6 +814,86 @@ impl StateStore {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock before UNIX_EPOCH")
             .as_millis() as i64
+    }
+
+    pub(crate) fn subscribe_ui_events(&self) -> broadcast::Receiver<()> {
+        self.ui_event_signal.subscribe()
+    }
+
+    pub(crate) async fn append_ui_event(
+        &self,
+        agent_id: Option<&str>,
+        run_id: Option<&str>,
+        event: UiSseEvent,
+    ) -> Result<()> {
+        let mut event = serde_json::to_value(event)?;
+        let payload = event["data"].take();
+        let event_type = event["type"].as_str().context("missing UI event type")?;
+        sqlx::query(
+            "INSERT INTO ui_events (event_type, agent_id, run_id, payload_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(event_type)
+        .bind(agent_id)
+        .bind(run_id)
+        .bind(payload.to_string())
+        .bind(Self::now_ms())
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn prune_ui_events(&self) -> Result<()> {
+        sqlx::query("DELETE FROM ui_events WHERE created_at < ?1")
+            .bind(Self::now_ms() - UI_EVENT_MAX_AGE_MS)
+            .execute(&self.writer)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn ui_events_page(&self, after: Option<u64>) -> Result<UiEventPage> {
+        let cutoff = Self::now_ms() - UI_EVENT_MAX_AGE_MS;
+        let mut tx = self.reader.begin().await?;
+        let high_water: i64 = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'ui_events'), 0)",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut needs_resync = false;
+        let mut events = Vec::new();
+        if let Some(after) = after {
+            let oldest: Option<i64> = sqlx::query_scalar(
+                "SELECT seq FROM ui_events WHERE created_at >= ?1 ORDER BY seq LIMIT 1",
+            )
+            .bind(cutoff)
+            .fetch_optional(&mut *tx)
+            .await?;
+            // Last-Event-ID is exclusive: the caller already has that row.
+            let oldest_allowed = oldest.map_or(high_water, |seq| seq - 1);
+            needs_resync = after > high_water as u64
+                || (after < high_water as u64 && after < oldest_allowed as u64);
+            if !needs_resync {
+                let rows = sqlx::query(
+                    "SELECT seq, event_type, payload_json FROM ui_events
+                     WHERE seq > ?1 AND created_at >= ?2 ORDER BY seq LIMIT 128",
+                )
+                .bind(after as i64)
+                .bind(cutoff)
+                .fetch_all(&mut *tx)
+                .await?;
+                events.extend(rows.into_iter().map(|row| UiEventRow {
+                    seq: row.get("seq"),
+                    event_type: row.get("event_type"),
+                    payload_json: row.get("payload_json"),
+                }));
+            }
+        }
+        tx.commit().await?;
+        Ok(UiEventPage {
+            high_water,
+            needs_resync,
+            events,
+        })
     }
 
     // ========================================================================
@@ -904,6 +1166,52 @@ impl StateStore {
         initial_user_prompt: &str,
         chat_origin: Option<&ChatOriginMetadata>,
     ) -> Result<String> {
+        self.create_run(
+            agent_id,
+            trigger_event_id,
+            mode,
+            goal_summary,
+            repo_id,
+            initial_user_prompt,
+            chat_origin,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn create_interactive_run(
+        &self,
+        agent_id: &str,
+        mode: RunMode,
+        goal: &str,
+        repo_id: Option<&str>,
+        options: InteractiveRunOptions<'_>,
+    ) -> Result<String> {
+        self.create_run(
+            agent_id,
+            None,
+            mode,
+            goal,
+            repo_id,
+            goal,
+            None,
+            Some(options),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_run(
+        &self,
+        agent_id: &str,
+        trigger_event_id: Option<&str>,
+        mode: RunMode,
+        goal_summary: &str,
+        repo_id: Option<&str>,
+        initial_user_prompt: &str,
+        chat_origin: Option<&ChatOriginMetadata>,
+        interactive: Option<InteractiveRunOptions<'_>>,
+    ) -> Result<String> {
         let now = Self::now_ms();
         let run_id = next_monotonic_ulid();
         let short_code = run_short_code(&run_id);
@@ -967,8 +1275,73 @@ impl StateStore {
             .await?;
         }
 
+        if let Some(options) = interactive {
+            sqlx::query(
+                "INSERT INTO interactive_runs
+                 (run_id, requested_ref, preload_skills, parent_thread_run_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(&run_id)
+            .bind(options.branch_or_ref)
+            .bind(serde_json::to_string(options.preload_skills)?)
+            .bind(options.parent_thread_run_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
         tx.commit().await?;
         Ok(run_id)
+    }
+
+    pub(crate) async fn interactive_run_options(
+        &self,
+        run_id: &str,
+    ) -> Result<(Option<String>, Vec<String>)> {
+        let row = sqlx::query(
+            "SELECT requested_ref, preload_skills FROM interactive_runs WHERE run_id = ?1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.reader)
+        .await?;
+        if let Some(row) = row {
+            Ok((
+                row.get("requested_ref"),
+                serde_json::from_str(row.get("preload_skills"))?,
+            ))
+        } else {
+            Ok((None, Vec::new()))
+        }
+    }
+
+    pub(crate) async fn save_run_diff(&self, diff: &RunDiffResponse) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO run_diff_snapshots (run_id, diff_json) VALUES (?1, ?2)
+             ON CONFLICT (run_id) DO UPDATE SET diff_json = excluded.diff_json",
+        )
+        .bind(&diff.run_id)
+        .bind(serde_json::to_string(diff)?)
+        .execute(&self.writer)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn run_diff_snapshot(&self, run_id: &str) -> Result<Option<RunDiffResponse>> {
+        let diff: Option<String> = sqlx::query_scalar(
+            "SELECT diff_json FROM run_diff_snapshots WHERE run_id = ?1 AND diff_json IS NOT NULL",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.reader)
+        .await?;
+        Ok(diff.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    pub(crate) async fn run_diff_base(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT base_sha FROM run_diff_snapshots WHERE run_id = ?1 AND base_sha IS NOT NULL",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.reader)
+        .await?)
     }
 
     // ========================================================================
@@ -1148,6 +1521,20 @@ impl StateStore {
         Ok(rows.into_iter().map(|r| sqlx::Row::get(&r, "id")).collect())
     }
 
+    pub(crate) async fn list_agent_statuses(&self) -> Result<HashMap<String, String>> {
+        let rows = sqlx::query_as(
+            "SELECT id, CASE
+                WHEN status IN ('PAUSED', 'ERROR') THEN status
+                WHEN EXISTS (SELECT 1 FROM runs WHERE agent_id = agents.id AND state = 'RUNNING')
+                    THEN 'RUNNING'
+                ELSE 'IDLE'
+             END FROM agents",
+        )
+        .fetch_all(&self.reader)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
     pub async fn renew_lease(&self, run_id: &str, lease_ms: i64) -> Result<()> {
         let now = Self::now_ms();
         sqlx::query("UPDATE runs SET lease_expires_at = ?1, updated_at = ?2 WHERE id = ?3")
@@ -1166,6 +1553,17 @@ impl StateStore {
         head_sha: Option<&str>,
     ) -> Result<()> {
         let now = Self::now_ms();
+        let mut tx = self.writer.begin().await?;
+        sqlx::query(
+            "INSERT INTO run_diff_snapshots (run_id, base_sha)
+             SELECT id, ?2 FROM runs WHERE id = ?1 AND mode = 'mutating' AND ?2 IS NOT NULL
+             ON CONFLICT (run_id) DO UPDATE
+             SET base_sha = COALESCE(run_diff_snapshots.base_sha, excluded.base_sha)",
+        )
+        .bind(run_id)
+        .bind(head_sha)
+        .execute(&mut *tx)
+        .await?;
         sqlx::query(
             "UPDATE runs
              SET worktree_branch = ?1, worktree_head_sha = ?2, updated_at = ?3
@@ -1175,8 +1573,9 @@ impl StateStore {
         .bind(head_sha)
         .bind(now)
         .bind(run_id)
-        .execute(&self.writer)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1472,6 +1871,15 @@ impl StateStore {
         }
     }
 
+    pub(crate) async fn next_step_seq(&self, run_id: &str) -> Result<i64> {
+        Ok(
+            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) + 1 FROM run_steps WHERE run_id = ?1")
+                .bind(run_id)
+                .fetch_one(&self.reader)
+                .await?,
+        )
+    }
+
     /// Appends a step to `run_steps` (returning idempotently if `idempotency_key` already exists)
     /// and optionally drains pending `run_steering` rows into the same `Role::User` turn.
     #[allow(clippy::too_many_arguments)]
@@ -1574,22 +1982,6 @@ impl StateStore {
 
         let content_json = serde_json::to_string(&turn)?;
 
-        sqlx::query(
-            "INSERT INTO run_steps
-                (run_id, seq, kind, idempotency_key, model_id, content_json, duration_ms, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )
-        .bind(run_id)
-        .bind(next_seq)
-        .bind(kind)
-        .bind(idempotency_key)
-        .bind(model_id)
-        .bind(&content_json)
-        .bind(duration_ms)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
-
         let (p_tok, c_tok, out_tok) = usage
             .map(|u| (u.prompt_tokens, u.cached_tokens, u.completion_tokens))
             .unwrap_or((0, 0, 0));
@@ -1609,6 +2001,23 @@ impl StateStore {
         .bind(out_tok)
         .bind(now)
         .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+
+        // The UI step trigger reads the accumulated token counts from this transaction.
+        sqlx::query(
+            "INSERT INTO run_steps
+                (run_id, seq, kind, idempotency_key, model_id, content_json, duration_ms, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(run_id)
+        .bind(next_seq)
+        .bind(kind)
+        .bind(idempotency_key)
+        .bind(model_id)
+        .bind(&content_json)
+        .bind(duration_ms)
+        .bind(now)
         .execute(&mut *tx)
         .await?;
 
@@ -2439,6 +2848,42 @@ impl StateStore {
     }
 
     pub async fn list_runs(&self, query: &ListRunsQuery) -> Result<ListRunsResponse> {
+        let response = self.list_control_runs(query).await?;
+        Ok(ListRunsResponse {
+            runs: response.runs.into_iter().map(|run| run.summary).collect(),
+            next_cursor: response.next_cursor,
+        })
+    }
+
+    pub(crate) async fn get_control_run(&self, run_id: &str) -> Result<Option<ControlRunDetail>> {
+        let row = sqlx::query(
+            "SELECT r.id, r.agent_id, r.trigger_event_id, r.mode, r.state, r.goal_summary, r.repo_id,
+                    r.worktree_branch, r.worktree_head_sha, r.step_count, r.prompt_tokens,
+                    r.cached_tokens, r.completion_tokens, r.updated_at, r.provenance_trust,
+                    COALESCE(e.source, CASE WHEN ir.run_id IS NOT NULL THEN 'ui'
+                        WHEN rr.run_id IS NOT NULL THEN 'routine' END) AS trigger_source,
+                    COALESCE(initial.created_at, e.created_at, r.updated_at) AS created_at,
+                    COALESCE(CASE WHEN json_valid(initial.content_json)
+                        THEN json_extract(initial.content_json, '$.blocks[0].text') END, r.goal_summary) AS goal,
+                    ir.parent_thread_run_id
+             FROM runs r
+             LEFT JOIN events e ON e.id = r.trigger_event_id
+             LEFT JOIN run_steps initial ON initial.run_id = r.id AND initial.seq = 1
+             LEFT JOIN interactive_runs ir ON ir.run_id = r.id
+             LEFT JOIN routine_runs rr ON rr.run_id = r.id
+             WHERE r.id = ?1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.reader)
+        .await?;
+        Ok(row.map(|row| ControlRunDetail {
+            run: Self::decode_control_run_summary(&row),
+            goal: row.get("goal"),
+            parent_thread_run_id: row.get("parent_thread_run_id"),
+        }))
+    }
+
+    pub(crate) async fn list_control_runs(&self, query: &ListRunsQuery) -> Result<UiListRunsResponse> {
         let limit = query.limit.unwrap_or(50).clamp(1, 200) as i64;
 
         let (cursor_ts, cursor_id): (Option<i64>, Option<String>) =
@@ -2463,15 +2908,22 @@ impl StateStore {
             };
 
         let rows = sqlx::query(
-            "SELECT id, agent_id, trigger_event_id, mode, state, goal_summary, repo_id,
-                    worktree_branch, worktree_head_sha, step_count, prompt_tokens,
-                    cached_tokens, completion_tokens, updated_at
-             FROM runs
-             WHERE (?1 IS NULL OR agent_id = ?1)
-               AND (?2 IS NULL OR state = ?2)
-               AND (?3 IS NULL OR mode = ?3)
-               AND (?4 IS NULL OR updated_at < ?4 OR (updated_at = ?4 AND id < ?5))
-             ORDER BY updated_at DESC, id DESC
+            "SELECT r.id, r.agent_id, r.trigger_event_id, r.mode, r.state, r.goal_summary, r.repo_id,
+                    r.worktree_branch, r.worktree_head_sha, r.step_count, r.prompt_tokens,
+                    r.cached_tokens, r.completion_tokens, r.updated_at, r.provenance_trust,
+                    COALESCE(e.source, CASE WHEN ir.run_id IS NOT NULL THEN 'ui'
+                        WHEN rr.run_id IS NOT NULL THEN 'routine' END) AS trigger_source,
+                    COALESCE(initial.created_at, e.created_at, r.updated_at) AS created_at
+             FROM runs r
+             LEFT JOIN events e ON e.id = r.trigger_event_id
+             LEFT JOIN run_steps initial ON initial.run_id = r.id AND initial.seq = 1
+             LEFT JOIN interactive_runs ir ON ir.run_id = r.id
+             LEFT JOIN routine_runs rr ON rr.run_id = r.id
+             WHERE (?1 IS NULL OR r.agent_id = ?1)
+               AND (?2 IS NULL OR r.state = ?2)
+               AND (?3 IS NULL OR r.mode = ?3)
+               AND (?4 IS NULL OR r.updated_at < ?4 OR (r.updated_at = ?4 AND r.id < ?5))
+              ORDER BY r.updated_at DESC, r.id DESC
              LIMIT ?6",
         )
         .bind(query.agent_id.as_deref())
@@ -2483,15 +2935,28 @@ impl StateStore {
         .fetch_all(&self.reader)
         .await?;
 
-        let mut runs: Vec<RunSummary> = rows.iter().map(Self::decode_run_summary).collect();
+        let mut runs: Vec<_> = rows.iter().map(Self::decode_control_run_summary).collect();
         let next_cursor = if (runs.len() as i64) > limit {
             runs.truncate(limit as usize);
-            runs.last().map(|last| format!("{}:{}", last.updated_at, last.id))
+            runs.last()
+                .map(|last| format!("{}:{}", last.summary.updated_at, last.summary.id))
         } else {
             None
         };
 
-        Ok(ListRunsResponse { runs, next_cursor })
+        Ok(UiListRunsResponse { runs, next_cursor })
+    }
+
+    fn decode_control_run_summary(row: &SqliteRow) -> UiRunSummary {
+        UiRunSummary {
+            summary: Self::decode_run_summary(row),
+            trigger_source: row.get("trigger_source"),
+            created_at: row.get("created_at"),
+            provenance_trust: Some(match row.get::<&str, _>("provenance_trust") {
+                "trusted" => RunProvenanceTrust::Trusted,
+                _ => RunProvenanceTrust::Untrusted,
+            }),
+        }
     }
 
     fn decode_run_summary(r: &SqliteRow) -> RunSummary {
@@ -5100,7 +5565,23 @@ impl StateStore {
             });
         }
 
+        let pending_batches = sqlx::query(
+            "SELECT partition_key, event_count, first_event_at, fire_after_at
+             FROM routine_batches WHERE routine_id = ?1
+             ORDER BY fire_after_at, partition_key LIMIT 100",
+        )
+        .bind(routine_id)
+        .map(|row: sqlx::sqlite::SqliteRow| feno_protocol::routines::PendingRoutineBatch {
+            partition_key: row.get("partition_key"),
+            event_count: row.get("event_count"),
+            first_event_at: row.get("first_event_at"),
+            fire_after_at: row.get("fire_after_at"),
+        })
+        .fetch_all(&self.reader)
+        .await?;
+
         Ok(Some(RoutineDetailResponse {
+            pending_batches,
             summary,
             triggers: rec.triggers,
             filter: rec.filter,

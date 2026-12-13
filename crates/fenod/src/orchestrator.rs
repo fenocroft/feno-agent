@@ -16,19 +16,25 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use feno_protocol::{
-    AgentConfig, CanonicalTurn, CancelRunResponse, ContentBlock, ContextPayload, FenoConfig,
-    ModelProfileConfig, Role, RunMode, RunStepDto, RunStreamEvent, StopReason, expand_path,
+    AgentConfig, CancelRunResponse, CanonicalTurn, ContentBlock, ContextPayload,
+    FenoConfig, ModelProfileConfig, Role, RunMode, RunStepDto, RunStreamEvent, RunSummary,
+    StopReason, expand_path,
+    ui_api::{RunDiffFile, RunDiffResponse, RunDiffStatus, UiDeltaKind, UiSseEvent},
 };
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    ffi::OsStr,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{
+    io::AsyncReadExt,
+    process::Command,
     sync::{Mutex, Notify, broadcast},
     task::JoinHandle,
 };
@@ -36,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 const DEFAULT_EVENT_BUS_CAPACITY: usize = 1024;
+const UI_DELTA_CADENCE: Duration = Duration::from_millis(50);
 
 type ExtractedToolCall = (String, String, Value);
 
@@ -96,6 +103,44 @@ pub struct Orchestrator {
 impl Orchestrator {
     pub(crate) fn primary_workspace(&self, agent_id: &str) -> PathBuf {
         primary_workspace_dir(&self.workspace_root, agent_id)
+    }
+
+    pub(crate) async fn run_diff(&self, run: &RunSummary) -> Result<RunDiffResponse> {
+        if run.mode == "mutating"
+            && run.state == "RUNNING"
+            && let Some(base) = self.store.run_diff_base(&run.id).await?
+                .or_else(|| run.worktree_head_sha.clone())
+        {
+            let workspace = self.primary_workspace(&run.agent_id);
+            return tokio::time::timeout(Duration::from_secs(5), git_run_diff(&workspace, &run.id, &base))
+                .await.context("git diff timed out")?;
+        }
+        Ok(self
+            .store
+            .run_diff_snapshot(&run.id)
+            .await?
+            .unwrap_or_else(|| RunDiffResponse {
+                run_id: run.id.clone(),
+                patch: String::new(),
+                files: Vec::new(),
+            }))
+    }
+
+    async fn capture_run_diff(&self, run_id: &str) {
+        let result = async {
+            let Some(run) = self.store.get_run_summary(run_id).await? else {
+                return Ok(());
+            };
+            if run.mode == "mutating" && run.state == "RUNNING" && run.worktree_head_sha.is_some() {
+                let diff = self.run_diff(&run).await?;
+                self.store.save_run_diff(&diff).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(error) = result {
+            warn!(%run_id, %error, "Could not snapshot run diff");
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -209,6 +254,7 @@ impl Orchestrator {
 
             let policy: Arc<dyn PolicyEvaluator> =
                 Arc::new(GlobPolicyEvaluator::from_config(&agent.policy)?);
+            let policy = tool_router.bind_agent_policy(&agent.id, policy);
             let system_instructions = load_system_instructions(agent);
 
             profiles.push(AgentOrchestratorProfile {
@@ -310,6 +356,7 @@ impl Orchestrator {
         ) {
             summary.state
         } else {
+            self.capture_run_diff(run_id).await;
             self.store.transition_run_state(run_id, "CANCELLED").await?;
             self.publish_state_changed(run_id, "CANCELLED");
             self.wake_signal.notify_waiters();
@@ -340,9 +387,16 @@ impl Orchestrator {
 
     /// Runs the crash-only multi-agent run scheduler until `shutdown` is cancelled.
     pub async fn serve(self: Arc<Self>, shutdown: CancellationToken) -> Result<()> {
+        let mut last_event_prune = Instant::now();
         loop {
             if shutdown.is_cancelled() {
                 break;
+            }
+            if last_event_prune.elapsed() >= Duration::from_secs(60) {
+                if let Err(error) = self.store.prune_ui_events().await {
+                    warn!(%error, "Could not prune expired UI events");
+                }
+                last_event_prune = Instant::now();
             }
 
             // Register wakeup interest BEFORE querying SQLite so signals arriving during claims
@@ -481,6 +535,7 @@ impl Orchestrator {
 
         let mut readonly_cleanup: Option<(String, PathBuf)> = None;
         let setup_res: Result<Option<PathBuf>> = async {
+            let (requested_ref, _) = self.store.interactive_run_options(&run.id).await?;
             match run.mode {
                 RunMode::Readonly => {
                     if let Some(ref rid) = repo_id {
@@ -489,7 +544,8 @@ impl Orchestrator {
                             .checkout_readonly_worktree(rid, &run.id)
                             .await?;
                         readonly_cleanup = Some((rid.clone(), wt_path.clone()));
-                        if let Some(ref requested_ref) = run.worktree_head_sha
+                        if let Some(requested_ref) =
+                            run.worktree_head_sha.as_ref().or(requested_ref.as_ref())
                             && requested_ref != &head_sha
                         {
                             head_sha = checkout_detached_ref(&wt_path, requested_ref).await?;
@@ -509,6 +565,17 @@ impl Orchestrator {
                         .ensure_primary_workspace(&run.agent_id, &ws_dir)
                         .await?
                     {
+                        if let Some(requested) = requested_ref.as_deref()
+                            && requested != "HEAD"
+                            && ws_dir.join(".git").exists()
+                        {
+                            let args = ["symbolic-ref", "--quiet", "--short", "HEAD"].map(OsStr::new);
+                            let branch = git_output(&ws_dir, &args, false).await?;
+                            anyhow::ensure!(
+                                std::str::from_utf8(&branch)?.trim_end() == requested,
+                                "primary workspace is not checked out at requested branch '{requested}'"
+                            );
+                        }
                         let branch = profile
                             .agent
                             .repos
@@ -568,6 +635,7 @@ impl Orchestrator {
             if let Ok(Some(sum)) = self.store.get_run_summary(&run.id).await
                 && !matches!(sum.state.as_str(), "COMPLETED" | "FAILED" | "CANCELLED")
             {
+                self.capture_run_diff(&run.id).await;
                 let _ = self.store.transition_run_state(&run.id, "CANCELLED").await;
                 self.publish_state_changed(&run.id, "CANCELLED");
             }
@@ -582,6 +650,7 @@ impl Orchestrator {
             } else {
                 let err_msg = format!("{err:#}");
                 error!(run_id = %run.id, agent_id = %run.agent_id, error = ?err, "Run execution failed");
+                self.capture_run_diff(&run.id).await;
                 let _ = self.store.fail_run_with_error(&run.id, &err_msg).await;
                 self.publish_state_changed(&run.id, "FAILED");
             }
@@ -664,6 +733,48 @@ impl Orchestrator {
                 )
                 .await?
         };
+        let (_, preload_skills) = self.store.interactive_run_options(&run.id).await?;
+        if !preload_skills.is_empty() {
+            let key = format!("interactive-preload:{}", run.id);
+            if self.store.find_step_by_idempotency(&key).await?.is_none() {
+                for slug in &preload_skills {
+                    anyhow::ensure!(
+                        skill_snapshot.skills.contains_key(slug),
+                        "requested skill '{slug}' is unavailable or disallowed for this run"
+                    );
+                }
+                let primary = self.primary_workspace(&run.agent_id);
+                let workspace = readonly_worktree
+                    .or_else(|| (run.mode == RunMode::Mutating).then_some(primary.as_path()));
+                let native_macos = cfg!(target_os = "macos")
+                    && profile.agent.croft.kind == feno_protocol::CroftKind::Native;
+                let (instructions, _) = crate::skills::render_preloaded_skills_tail(
+                    self.store.platform_paths(),
+                    &profile.agent,
+                    run.mode,
+                    workspace,
+                    native_macos,
+                    Some(&allowed_tools),
+                    &preload_skills,
+                );
+                if !instructions.is_empty() {
+                    let step = self
+                        .store
+                        .append_step_with_steering(
+                            &run.id,
+                            "SYSTEM_EVENT",
+                            &key,
+                            None,
+                            CanonicalTurn::user_text(instructions),
+                            None,
+                            0,
+                            false,
+                        )
+                        .await?;
+                    self.publish_step_committed(step).await;
+                }
+            }
+        }
         let repos: Vec<_> = profile
             .agent
             .repos
@@ -702,7 +813,10 @@ impl Orchestrator {
             // Stage 1: Cancellation & Lease Check
             // ----------------------------------------------------------------
             if user_cancel.is_cancelled() {
-                self.store.transition_run_state(&run.id, "CANCELLED").await?;
+                self.capture_run_diff(&run.id).await;
+                self.store
+                    .transition_run_state(&run.id, "CANCELLED")
+                    .await?;
                 self.publish_state_changed(&run.id, "CANCELLED");
                 return Ok(());
             }
@@ -787,6 +901,19 @@ impl Orchestrator {
                     active_steps.iter().map(|s| s.turn.clone()).collect();
                 let max_seq = active_steps.iter().map(|s| s.seq).max().unwrap_or(0);
                 let expected_seq = max_seq + 1;
+                self.store
+                    .append_ui_event(
+                        Some(&run.agent_id),
+                        Some(&run.id),
+                        UiSseEvent::RunStepStarted {
+                            agent_id: run.agent_id.clone(),
+                            run_id: run.id.clone(),
+                            step_seq: expected_seq,
+                            kind: "MODEL_TURN".into(),
+                            created_at: StateStore::now_ms(),
+                        },
+                    )
+                    .await?;
 
                 let payload = ContextPayload {
                     system_instructions: skill_snapshot.system_instructions.clone(),
@@ -799,11 +926,17 @@ impl Orchestrator {
                     prompt_cache_key: prompt_cache_key.clone(),
                 };
 
+                let deltas = Arc::new(StdMutex::new(DeltaBuffer::default()));
                 let delta_cb: StreamDeltaCallback = {
                     let bus = self.event_bus.clone();
                     let delta_run_id = run.id.clone();
+                    let deltas = Arc::clone(&deltas);
                     Arc::new(move |kind, delta: &str| {
                         if !delta.is_empty() {
+                            deltas
+                                .lock()
+                                .unwrap_or_else(|err| err.into_inner())
+                                .push(kind.into(), delta);
                             let _ = bus.send(RunStreamEvent::ModelDelta {
                                 run_id: delta_run_id.clone(),
                                 step_seq: expected_seq,
@@ -815,17 +948,33 @@ impl Orchestrator {
                 };
 
                 let t0 = Instant::now();
-                let output = tokio::select! {
-                    biased;
-                    () = user_cancel.cancelled() => {
-                        self.store.transition_run_state(&run.id, "CANCELLED").await?;
-                        self.publish_state_changed(&run.id, "CANCELLED");
-                        return Ok(());
+                let inference = active_provider.complete_streaming(&payload, Some(delta_cb));
+                tokio::pin!(inference);
+                let mut ticks = tokio::time::interval_at(
+                    tokio::time::Instant::now() + UI_DELTA_CADENCE,
+                    UI_DELTA_CADENCE,
+                );
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let output = loop {
+                    tokio::select! {
+                        biased;
+                        () = user_cancel.cancelled() => {
+                            self.capture_run_diff(&run.id).await;
+                            self.store.transition_run_state(&run.id, "CANCELLED").await?;
+                            self.publish_state_changed(&run.id, "CANCELLED");
+                            return Ok(());
+                        }
+                        () = daemon_shutdown.cancelled() => {
+                            bail!("daemon shutting down during model inference");
+                        }
+                        res = &mut inference => break res?,
+                        _ = ticks.tick() => {
+                            let chunk = deltas.lock().unwrap_or_else(|err| err.into_inner()).pop();
+                            if let Some((kind, delta)) = chunk {
+                                self.publish_ui_delta(&run.agent_id, &run.id, expected_seq, kind, delta).await;
+                            }
+                        }
                     }
-                    () = daemon_shutdown.cancelled() => {
-                        bail!("daemon shutting down during model inference");
-                    }
-                    res = active_provider.complete_streaming(&payload, Some(delta_cb)) => res?,
                 };
 
                 last_prompt_tokens = output.usage.prompt_tokens;
@@ -854,7 +1003,10 @@ impl Orchestrator {
 
                 let extracted_calls = Self::extract_tool_calls_from_turn(&assistant_turn);
                 if output.stop_reason != StopReason::ToolUse || extracted_calls.is_empty() {
-                    self.store.transition_run_state(&run.id, "COMPLETED").await?;
+                    self.capture_run_diff(&run.id).await;
+                    self.store
+                        .transition_run_state(&run.id, "COMPLETED")
+                        .await?;
                     self.publish_state_changed(&run.id, "COMPLETED");
                     if run.mode == RunMode::Mutating
                         && profile.agent.memory.consolidate_after_mutating_runs
@@ -925,6 +1077,7 @@ impl Orchestrator {
                                     args,
                                 )
                                 .await;
+                            self.capture_run_diff(&run.id).await;
                             let approval = self
                                 .store
                                 .park_for_approval(
@@ -960,6 +1113,7 @@ impl Orchestrator {
                             should_park_waiting = true;
                         }
                         Some((state, _)) if state == "PENDING" => {
+                            self.capture_run_diff(&run.id).await;
                             self.store
                                 .transition_run_state(&run.id, "WAITING_APPROVAL")
                                 .await?;
@@ -995,10 +1149,28 @@ impl Orchestrator {
                 .iter()
                 .any(|(_, name, _)| name == HOST_TOOL_WATCH_AND_SLEEP);
             let mut pending_watch_call: Option<ExtractedToolCall> = None;
+            let step_seq = self.store.next_step_seq(&run.id).await?;
+            let mut next_tool_delta = tokio::time::Instant::now();
+            self.store
+                .append_ui_event(
+                    Some(&run.agent_id),
+                    Some(&run.id),
+                    UiSseEvent::RunStepStarted {
+                        agent_id: run.agent_id.clone(),
+                        run_id: run.id.clone(),
+                        step_seq,
+                        kind: "TOOL_RESULT".into(),
+                        created_at: StateStore::now_ms(),
+                    },
+                )
+                .await?;
 
             for (call_id, tool_name, args) in tool_calls {
                 if user_cancel.is_cancelled() {
-                    self.store.transition_run_state(&run.id, "CANCELLED").await?;
+                    self.capture_run_diff(&run.id).await;
+                    self.store
+                        .transition_run_state(&run.id, "CANCELLED")
+                        .await?;
                     self.publish_state_changed(&run.id, "CANCELLED");
                     return Ok(());
                 }
@@ -1114,6 +1286,7 @@ impl Orchestrator {
                                     &args,
                                 )
                                 .await;
+                            self.capture_run_diff(&run.id).await;
                             let approval = self
                                 .store
                                 .park_for_approval(
@@ -1195,13 +1368,21 @@ impl Orchestrator {
                 };
 
                 let dispatch_res = self
-                    .tool_router
-                    .dispatch(&call_ctx, &tool_name, &args)
+                    .dispatch_with_ui_output(
+                        &call_ctx,
+                        &tool_name,
+                        &args,
+                        step_seq,
+                        &mut next_tool_delta,
+                    )
                     .await;
                 cancel_watcher.abort();
 
                 if user_cancel.is_cancelled() {
-                    self.store.transition_run_state(&run.id, "CANCELLED").await?;
+                    self.capture_run_diff(&run.id).await;
+                    self.store
+                        .transition_run_state(&run.id, "CANCELLED")
+                        .await?;
                     self.publish_state_changed(&run.id, "CANCELLED");
                     return Ok(());
                 }
@@ -1238,6 +1419,7 @@ impl Orchestrator {
             if let Some((watch_call_id, watch_tool_name, watch_args)) = pending_watch_call {
                 match self.mcp_events.as_ref() {
                     Some(sup) => {
+                        self.capture_run_diff(&run.id).await;
                         match sup
                             .register_run_watch(
                                 &run.agent_id,
@@ -1329,9 +1511,95 @@ impl Orchestrator {
         // --------------------------------------------------------------------
         // Stage 6: Wake Budget Yield
         // --------------------------------------------------------------------
+        self.capture_run_diff(&run.id).await;
         self.store.transition_run_state(&run.id, "SLEEPING").await?;
         self.publish_state_changed(&run.id, "SLEEPING");
         Ok(())
+    }
+
+    async fn publish_ui_delta(
+        &self,
+        agent_id: &str,
+        run_id: &str,
+        step_seq: i64,
+        kind: UiDeltaKind,
+        delta: String,
+    ) {
+        if let Err(error) = self
+            .store
+            .append_ui_event(
+                Some(agent_id),
+                Some(run_id),
+                UiSseEvent::RunStepDelta {
+                    agent_id: agent_id.to_owned(),
+                    run_id: run_id.to_owned(),
+                    step_seq,
+                    kind,
+                    delta,
+                },
+            )
+            .await
+        {
+            warn!(%run_id, %step_seq, %error, "Could not persist a UI preview delta");
+        }
+    }
+
+    async fn dispatch_with_ui_output(
+        &self,
+        ctx: &ToolCallContext,
+        tool_name: &str,
+        args: &Value,
+        step_seq: i64,
+        next_delta: &mut tokio::time::Instant,
+    ) -> Result<String> {
+        let deltas = Arc::new(StdMutex::new(DeltaBuffer::default()));
+        let callback = {
+            let deltas = Arc::clone(&deltas);
+            Arc::new(move |kind: &str, text: &str| {
+                let kind = match kind {
+                    "stdout" => UiDeltaKind::Stdout,
+                    "stderr" => UiDeltaKind::Stderr,
+                    _ => return,
+                };
+                deltas
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .push(kind, text);
+            })
+        };
+        let dispatch = crate::croft::with_tool_output(
+            callback,
+            self.tool_router.dispatch(ctx, tool_name, args),
+        );
+        tokio::pin!(dispatch);
+        let result = loop {
+            tokio::select! {
+                result = &mut dispatch => break result,
+                () = tokio::time::sleep_until(*next_delta) => {
+                    let chunk = deltas.lock().unwrap_or_else(|err| err.into_inner()).pop();
+                    if let Some((kind, delta)) = chunk {
+                        self.publish_ui_delta(&ctx.agent_id, &ctx.run_id, step_seq, kind, delta).await;
+                    }
+                    *next_delta = tokio::time::Instant::now() + UI_DELTA_CADENCE;
+                }
+            }
+        };
+        // Fast calls may finish before the timer gets a turn. Give each stream's
+        // remaining chunk a slot in the same cadence before committing the result.
+        loop {
+            let chunk = deltas.lock().unwrap_or_else(|err| err.into_inner()).pop();
+            let Some((kind, delta)) = chunk else {
+                break;
+            };
+            tokio::select! {
+                biased;
+                () = ctx.cancel.cancelled() => break,
+                () = tokio::time::sleep_until(*next_delta) => {}
+            }
+            self.publish_ui_delta(&ctx.agent_id, &ctx.run_id, step_seq, kind, delta).await;
+            *next_delta = tokio::time::Instant::now() + UI_DELTA_CADENCE;
+        }
+        result
     }
 
     async fn compute_run_approval_diff(
@@ -1482,6 +1750,224 @@ impl Orchestrator {
     }
 }
 
+#[derive(Default)]
+struct DeltaBuffer {
+    chunks: VecDeque<(UiDeltaKind, String)>,
+    bytes: usize,
+}
+
+impl DeltaBuffer {
+    fn push(&mut self, kind: UiDeltaKind, delta: &str) {
+        // Full output is in the committed step; cap the transient preview if a provider
+        // delivers data faster than the UI cadence can publish it.
+        if delta.is_empty() || delta.len() > 256 * 1024 - self.bytes {
+            return;
+        }
+        self.bytes += delta.len();
+        if let Some((_, text)) = self.chunks.iter_mut().find(|(pending, _)| *pending == kind) {
+            text.push_str(delta);
+        } else {
+            self.chunks.push_back((kind, delta.to_owned()));
+        }
+    }
+
+    fn pop(&mut self) -> Option<(UiDeltaKind, String)> {
+        let chunk = self.chunks.pop_front()?;
+        self.bytes -= chunk.1.len();
+        Some(chunk)
+    }
+}
+
+const MAX_DIFF_BYTES: usize = 4 * 1024 * 1024;
+
+async fn git_output(
+    workspace: &Path,
+    args: &[&OsStr],
+    allow_difference: bool,
+) -> Result<Vec<u8>> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut output = Vec::new();
+    let Some(stdout) = child.stdout.take() else {
+        bail!("git diff stdout unavailable")
+    };
+    stdout
+        .take((MAX_DIFF_BYTES + 1) as u64)
+        .read_to_end(&mut output)
+        .await?;
+    anyhow::ensure!(
+        output.len() <= MAX_DIFF_BYTES,
+        "run diff exceeds output limit"
+    );
+    let status = child.wait().await?;
+    anyhow::ensure!(
+        status.success() || (allow_difference && status.code() == Some(1)),
+        "git command failed"
+    );
+    Ok(output)
+}
+
+async fn git_run_diff(workspace: &Path, run_id: &str, base: &str) -> Result<RunDiffResponse> {
+    // A sandbox without a repository has nothing to diff. Never let git walk up
+    // from its workspace and accidentally expose a containing repository.
+    if !workspace.join(".git").exists() {
+        return Ok(RunDiffResponse {
+            run_id: run_id.to_owned(),
+            patch: String::new(),
+            files: Vec::new(),
+        });
+    }
+    anyhow::ensure!(
+        matches!(base.len(), 40 | 64) && base.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "run has no valid git base commit"
+    );
+    let tracked = |format: &'static str| async move {
+        let args = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--find-renames",
+            "-z",
+            format,
+            base,
+            "--",
+        ];
+        git_output(workspace, &args.map(OsStr::new), false).await
+    };
+    let untracked_args = ["ls-files", "-z", "--others", "--exclude-standard", "--"].map(OsStr::new);
+    let (patch, names, numstat, untracked) = tokio::try_join!(
+        tracked("--patch"),
+        tracked("--name-status"),
+        tracked("--numstat"),
+        git_output(workspace, &untracked_args, false),
+    )?;
+    let mut patch = String::from_utf8_lossy(&patch).into_owned();
+    let mut files = parse_diff_files(&names, &numstat)?;
+
+    for path in untracked
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        let path_os = OsStr::from_bytes(path);
+        let file = workspace.join(path_os);
+        let metadata = match tokio::fs::symlink_metadata(&file).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.is_file() && !metadata.is_symlink() {
+            continue;
+        }
+        let args = [
+            "diff",
+            "--no-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--",
+            "/dev/null",
+        ];
+        let mut args = args.map(OsStr::new).to_vec();
+        args.push(path_os);
+        let change = git_output(workspace, &args, true).await?;
+        let change = String::from_utf8_lossy(&change);
+        anyhow::ensure!(
+            patch.len() + change.len() <= MAX_DIFF_BYTES,
+            "run diff exceeds output limit"
+        );
+        let additions = change
+            .lines()
+            .skip_while(|line| !line.starts_with("@@ "))
+            .filter(|line| line.starts_with('+'))
+            .count();
+        patch.push_str(&change);
+        files.push(RunDiffFile {
+            path: String::from_utf8_lossy(path).into_owned(),
+            old_path: None,
+            status: RunDiffStatus::Added,
+            additions: additions as u64,
+            deletions: 0,
+        });
+    }
+    Ok(RunDiffResponse {
+        run_id: run_id.to_owned(),
+        patch,
+        files,
+    })
+}
+
+fn parse_diff_files(names: &[u8], numstat: &[u8]) -> Result<Vec<RunDiffFile>> {
+    let mut counts = HashMap::new();
+    let mut fields = numstat
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty());
+    while let Some(entry) = fields.next() {
+        let mut columns = entry.splitn(3, |byte| *byte == b'\t');
+        let additions = columns.next().context("missing diff additions")?;
+        let deletions = columns.next().context("missing diff deletions")?;
+        let mut path = columns.next().context("missing diff path")?;
+        if path.is_empty() {
+            fields.next().context("missing old diff path")?;
+            path = fields.next().context("missing new diff path")?;
+        }
+        let count = |value| {
+            std::str::from_utf8(value)
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        counts.insert(path, (count(additions), count(deletions)));
+    }
+
+    let mut result = Vec::new();
+    let mut fields = names
+        .split(|byte| *byte == 0)
+        .filter(|field| !field.is_empty());
+    while let Some(code) = fields.next() {
+        let first = fields.next().context("missing diff file name")?;
+        let (path, old_path) = if matches!(code[0], b'R' | b'C') {
+            (
+                fields.next().context("missing renamed diff file name")?,
+                Some(first),
+            )
+        } else {
+            (first, None)
+        };
+        let status = match code[0] {
+            b'A' => RunDiffStatus::Added,
+            b'M' => RunDiffStatus::Modified,
+            b'D' => RunDiffStatus::Deleted,
+            b'R' => RunDiffStatus::Renamed,
+            b'C' => RunDiffStatus::Copied,
+            b'T' => RunDiffStatus::TypeChanged,
+            b'U' => RunDiffStatus::Unmerged,
+            _ => RunDiffStatus::Unknown,
+        };
+        let (additions, deletions) = counts.get(path).copied().unwrap_or_default();
+        result.push(RunDiffFile {
+            path: String::from_utf8_lossy(path).into_owned(),
+            old_path: old_path.map(|old| String::from_utf8_lossy(old).into_owned()),
+            status,
+            additions,
+            deletions,
+        });
+    }
+    Ok(result)
+}
+
 async fn checkout_detached_ref(wt_path: &Path, requested_ref: &str) -> Result<String> {
     // Some context providers expose a virtual worktree and have no Git metadata.
     if !wt_path.join(".git").exists() {
@@ -1506,7 +1992,7 @@ async fn checkout_detached_ref(wt_path: &Path, requested_ref: &str) -> Result<St
         .await?;
     anyhow::ensure!(
         rev.status.success(),
-        "could not resolve routine worktree ref '{requested_ref}'"
+        "could not resolve worktree ref '{requested_ref}'"
     );
     let sha = std::str::from_utf8(&rev.stdout)?.trim();
     let checkout = tokio::process::Command::new("git")
@@ -1525,4 +2011,202 @@ async fn checkout_detached_ref(wt_path: &Path, requested_ref: &str) -> Result<St
         "could not check out routine worktree ref '{requested_ref}'"
     );
     Ok(sha.to_string())
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use crate::{
+        context::ZeroVectorContextEngine,
+        croft::{CroftEndpoint, CroftTransport, podman::PodmanCroftManager},
+    };
+    use feno_protocol::ToolSpec;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::UnixListener,
+        sync::oneshot,
+    };
+
+    struct ShellRouter(CroftTransport);
+
+    #[async_trait::async_trait]
+    impl ToolRouter for ShellRouter {
+        async fn tool_specs(&self, _: &str, _: RunMode) -> Result<Vec<ToolSpec>> {
+            Ok(Vec::new())
+        }
+
+        async fn dispatch(
+            &self,
+            ctx: &ToolCallContext,
+            name: &str,
+            args: &Value,
+        ) -> Result<String> {
+            Ok(self.0.call_tool(name, &ctx.call_id, args, Duration::from_secs(2), ctx.cancel.clone())
+                .await?.combined_text())
+        }
+    }
+
+    #[tokio::test]
+    async fn croft_stdout_and_stderr_reach_the_ui_step_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let socket = root.join("stdio.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let (finish, wait_to_finish) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (input, mut output) = stream.into_split();
+            let mut input = BufReader::new(input).lines();
+            let request: Value = serde_json::from_str(&input.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(request["params"]["_meta"]["feno/toolOutput"], true);
+            for (stream, text) in [("stdout", "out"), ("stderr", "err"), ("stdout", "put")] {
+                let notification = json!({"jsonrpc": "2.0", "method": "notifications/feno.tool_output",
+                    "params": { "requestId": request["id"], "stream": stream, "text": text }});
+                output.write_all(format!("{notification}\n").as_bytes()).await.unwrap();
+            }
+            wait_to_finish.await.unwrap();
+            let response = json!({"jsonrpc": "2.0", "id": request["id"], "result": {
+                "content": [{"type": "text", "text": "combined final result"}], "isError": false,
+            }});
+            output.write_all(format!("{response}\n").as_bytes()).await.unwrap();
+        });
+        let store = StateStore::open_in_memory_or_temp().await.unwrap();
+        let orchestrator = Orchestrator::new(
+            store.clone(), Vec::new(),
+            Arc::new(ZeroVectorContextEngine::new(store.clone(), root.clone(), root.clone(), &[])),
+            Arc::new(PodmanCroftManager::new(root.clone(), root.clone(), Vec::new()).unwrap()),
+            Arc::new(ShellRouter(CroftTransport::new(CroftEndpoint::Unix(socket)))),
+            root, Client::new(), Arc::new(Notify::new()),
+        );
+        let ctx = ToolCallContext {
+            agent_id: "agent".into(), run_id: "run".into(), mode: RunMode::Readonly, repo_id: None,
+            readonly_worktree: None, call_id: "tool-call".into(), cancel: CancellationToken::new(),
+        };
+        let mut signal = store.subscribe_ui_events();
+        let mut next = tokio::time::Instant::now();
+        let execution = orchestrator.dispatch_with_ui_output(&ctx, "shell.exec", &Value::Null, 7, &mut next);
+        let first_event = async {
+            tokio::time::timeout(Duration::from_secs(2), signal.recv()).await.unwrap().unwrap();
+            let page = store.ui_events_page(Some(0)).await.unwrap();
+            assert_eq!(page.events[0].event_type, "run.step_delta");
+            let data: Value = serde_json::from_str(&page.events[0].payload_json).unwrap();
+            assert_eq!(data["kind"], "stdout");
+            finish.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(execution, first_event);
+        assert_eq!(result.unwrap(), "combined final result");
+        server.await.unwrap();
+
+        let page = store.ui_events_page(Some(0)).await.unwrap();
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        for row in page.events {
+            let data: Value = serde_json::from_str(&row.payload_json).unwrap();
+            assert_eq!(data["agent_id"], "agent");
+            assert_eq!(data["run_id"], "run");
+            assert_eq!(data["step_seq"], 7);
+            let stream = match data["kind"].as_str().unwrap() {
+                "stdout" => &mut stdout,
+                "stderr" => &mut stderr,
+                other => panic!("unexpected stream: {other}"),
+            };
+            stream.push_str(data["delta"].as_str().unwrap());
+        }
+        assert_eq!(stdout, "output");
+        assert_eq!(stderr, "err");
+    }
+
+    #[test]
+    fn output_preview_coalesces_each_stream_under_the_buffer_limit() {
+        let mut buffer = DeltaBuffer::default();
+        buffer.push(UiDeltaKind::Stdout, "out");
+        buffer.push(UiDeltaKind::Stderr, "warning");
+        buffer.push(UiDeltaKind::Stdout, "put");
+        buffer.push(UiDeltaKind::Stdout, &"z".repeat(256 * 1024));
+        assert_eq!(buffer.pop(), Some((UiDeltaKind::Stdout, "output".into())));
+        assert_eq!(buffer.pop(), Some((UiDeltaKind::Stderr, "warning".into())));
+        assert_eq!(buffer.pop(), None);
+    }
+
+    async fn git(workspace: &Path, args: &[&str]) -> String {
+        let args = args.iter().map(OsStr::new).collect::<Vec<_>>();
+        let output = git_output(workspace, &args, false).await.unwrap();
+        String::from_utf8(output).unwrap().trim().to_owned()
+    }
+
+    #[tokio::test]
+    async fn run_diff_includes_committed_staged_unstaged_and_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path();
+        git(workspace, &["init"]).await;
+        tokio::fs::write(workspace.join("tracked.txt"), "first\n")
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join("old name.txt"), "rename unchanged\n")
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join(".gitignore"), "*.ignore\n")
+            .await
+            .unwrap();
+        git(workspace, &["add", "."]).await;
+        git(
+            workspace,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "base",
+            ],
+        )
+        .await;
+        let base = git(workspace, &["rev-parse", "HEAD"]).await;
+        git(workspace, &["mv", "old name.txt", "new name.txt"]).await;
+        git(
+            workspace,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "rename",
+            ],
+        )
+        .await;
+        tokio::fs::write(workspace.join("tracked.txt"), "first\nsecond\n")
+            .await
+            .unwrap();
+        git(workspace, &["add", "tracked.txt"]).await;
+        tokio::fs::write(workspace.join("tracked.txt"), "first\nsecond\nthird\n")
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join("new\tfile.txt"), "new line\n")
+            .await
+            .unwrap();
+        tokio::fs::write(workspace.join("secret.ignore"), "ignored")
+            .await
+            .unwrap();
+
+        let diff = git_run_diff(workspace, "run", &base).await.unwrap();
+        assert_eq!(diff.run_id, "run");
+        assert!(diff.patch.contains("+third") && diff.patch.contains("+new line"));
+        assert!(!diff.patch.contains("secret.ignore"));
+        let file = |path| diff.files.iter().find(|file| file.path == path).unwrap();
+        assert_eq!(file("tracked.txt").additions, 2);
+        assert_eq!(file("new\tfile.txt").status, RunDiffStatus::Added);
+        assert_eq!(file("new\tfile.txt").additions, 1);
+        assert_eq!(file("new name.txt").status, RunDiffStatus::Renamed);
+        assert_eq!(
+            file("new name.txt").old_path.as_deref(),
+            Some("old name.txt")
+        );
+    }
 }

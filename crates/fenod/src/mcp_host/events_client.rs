@@ -19,7 +19,7 @@ impl McpPluginManager {
     /// Uses the `initialize` server capabilities advertised by `StdioMcpTransport` / `HttpMcpTransport`
     /// without issuing extra unsupported RPC calls to legacy non-events MCP plugins.
     pub async fn plugin_supports_events(&self, plugin_id: &str) -> bool {
-        let Some(plugin) = self.plugins.get(plugin_id) else {
+        let Some(plugin) = self.plugin(plugin_id) else {
             return false;
         };
 
@@ -65,8 +65,7 @@ impl McpPluginManager {
     /// up to `MAX_EVENTS_LIST_PAGES`) and caches canonicalized schemas for `schema_cache_ttl_sec`.
     pub async fn events_list(&self, plugin_id: &str) -> Result<Vec<EventDescriptor>> {
         let plugin = self
-            .plugins
-            .get(plugin_id)
+            .plugin(plugin_id)
             .ok_or_else(|| anyhow!("unknown MCP plugin '{plugin_id}'"))?;
 
         let ttl = Duration::from_secs(plugin.cfg.schema_cache_ttl_sec);
@@ -202,8 +201,7 @@ impl McpPluginManager {
         params: &EventsPollParams,
     ) -> Result<EventsPollResult> {
         let plugin = self
-            .plugins
-            .get(plugin_id)
+            .plugin(plugin_id)
             .ok_or_else(|| anyhow!("unknown MCP plugin '{plugin_id}'"))?;
 
         let params_val = inject_events_extension_meta(
@@ -237,8 +235,7 @@ impl McpPluginManager {
         params: &EventsStreamParams,
     ) -> Result<mpsc::Receiver<Result<McpPushFrame>>> {
         let plugin = self
-            .plugins
-            .get(plugin_id)
+            .plugin(plugin_id)
             .ok_or_else(|| anyhow!("unknown MCP plugin '{plugin_id}'"))?;
 
         plugin
@@ -261,8 +258,7 @@ impl McpPluginManager {
         params: &EventsSubscribeParams,
     ) -> Result<EventsSubscribeResult> {
         let plugin = self
-            .plugins
-            .get(plugin_id)
+            .plugin(plugin_id)
             .ok_or_else(|| anyhow!("unknown MCP plugin '{plugin_id}'"))?;
 
         let params_val = inject_events_extension_meta(
@@ -295,8 +291,7 @@ impl McpPluginManager {
         params: &EventsUnsubscribeParams,
     ) -> Result<()> {
         let plugin = self
-            .plugins
-            .get(plugin_id)
+            .plugin(plugin_id)
             .ok_or_else(|| anyhow!("unknown MCP plugin '{plugin_id}'"))?;
 
         let params_val = inject_events_extension_meta(

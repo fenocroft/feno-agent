@@ -3,6 +3,7 @@
 use crate::McpPluginTransportKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use ts_rs::TS;
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CatalogIndex {
@@ -11,7 +12,7 @@ pub struct CatalogIndex {
     pub plugins: Vec<CatalogPlugin>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, TS)]
 pub struct CatalogPlugin {
     pub id: String,
     pub name: String,
@@ -29,7 +30,7 @@ pub struct CatalogPlugin {
     pub policy_preset: CatalogPolicyPreset,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogTier {
     Official,
@@ -47,7 +48,7 @@ impl CatalogTier {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogRole {
     Tools,
@@ -65,7 +66,7 @@ impl CatalogRole {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, TS)]
 pub struct CatalogCapabilities {
     pub mcp_protocol: Option<String>,
     #[serde(default)]
@@ -79,7 +80,7 @@ pub struct CatalogCapabilities {
     pub events: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum CatalogDistributionKind {
     NativeBinary,
@@ -87,7 +88,7 @@ pub enum CatalogDistributionKind {
     RemoteHttp,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, TS)]
 pub struct CatalogDistribution {
     pub kind: CatalogDistributionKind,
     #[serde(default)]
@@ -109,13 +110,13 @@ pub struct CatalogDistribution {
     pub host_runtime_warning: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, TS)]
 pub struct CatalogArchive {
     pub url: String,
     pub sha256: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, TS)]
 pub struct CatalogConfigTemplate {
     pub transport: McpPluginTransportKind,
     pub url: Option<String>,
@@ -132,7 +133,7 @@ pub struct CatalogConfigTemplate {
     pub host_runtime_warning: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, TS)]
 pub struct CatalogPolicyPreset {
     #[serde(default)]
     pub readonly_tools: Vec<String>,

@@ -95,7 +95,7 @@ mirror_dir = "~/.local/share/feno/mirrors"
 worktree_dir = "~/.local/share/feno/worktrees"
 socket_dir = "/run/user/1000/feno"            # Fallback to $XDG_RUNTIME_DIR/feno
 control_unix_socket = "/run/user/1000/feno/control.sock"
-control_tcp_bind = "127.0.0.1:8420"          # Optional; requires control_bearer_token_env if non-loopback
+control_tcp_bind = "127.0.0.1:9470"          # Optional; all TCP API clients must authenticate
 control_bearer_token_env = "FENOD_CONTROL_TOKEN"
 
 # --- External / Self-Hosted Inference Providers ---

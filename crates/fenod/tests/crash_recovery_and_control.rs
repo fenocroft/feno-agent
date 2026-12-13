@@ -1093,9 +1093,10 @@ async fn waiting_approval_parks_fires_webhook_survives_restart_and_handles_deny_
 
     // Mock webhook server verifying outbound notify_webhooks on WAITING_APPROVAL
     let webhook_srv = MockServer::start().await;
-    Mock::given(method("POST"))
+    let webhook = Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200))
-        .mount(&webhook_srv)
+        .expect(1..)
+        .mount_as_scoped(&webhook_srv)
         .await;
 
     let agent_cfg = default_agent_config(60_000, vec![format!("{}/hook", webhook_srv.uri())]);
@@ -1199,7 +1200,10 @@ async fn waiting_approval_parks_fires_webhook_survives_restart_and_handles_deny_
     wait_for_run_state(&store, &run_a, "WAITING_APPROVAL").await;
     assert_eq!(tool_router.push_calls.load(Ordering::SeqCst), 0);
 
-    // Verify webhook fired and GET /v1/approvals + GET /v1/runs/{id} expose the pending approval
+    // The transaction commits WAITING_APPROVAL before the webhook HTTP request starts.
+    tokio::time::timeout(Duration::from_secs(5), webhook.wait_until_satisfied())
+        .await
+        .expect("approval webhook was not delivered");
     assert_eq!(webhook_srv.received_requests().await.unwrap().len(), 1);
     let detail_a: RunDetailResponse =
         json_request(&router1, "GET", &format!("/v1/runs/{run_a}"), None, StatusCode::OK).await;
@@ -1722,6 +1726,216 @@ async fn mid_run_steering_drains_into_tool_result_triggers_boggart_escalation_an
 // ============================================================================
 // 4. Real Unix Socket (0600) + Bearer TCP Auth + Run Cancel + Compaction
 // ============================================================================
+
+#[tokio::test]
+async fn control_auth_and_csrf_test() {
+    use feno_protocol::ui_api::{CallerRole, CreatedToken, DaemonInfo, SessionResponse};
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let sock_dir = tmp.path().join("runtime");
+    let sock_path = sock_dir.join("control.sock");
+    let daemon_cfg = DaemonConfig {
+        state_db: tmp.path().join("state.db").to_string_lossy().into_owned(),
+        mirror_dir: tmp.path().join("mirrors").to_string_lossy().into_owned(),
+        worktree_dir: tmp.path().join("worktrees").to_string_lossy().into_owned(),
+        socket_dir: sock_dir.to_string_lossy().into_owned(),
+        control_unix_socket: sock_path.to_string_lossy().into_owned(),
+        control_tcp_bind: Some("127.0.0.1:0".into()),
+        control_bearer_token_env: None,
+        webhook_secret_env: None,
+        public_webhook_base_url: None,
+        routines_dir: None,
+    };
+    let store = StateStore::open(Path::new(&daemon_cfg.state_db)).await.unwrap();
+    store.upsert_agent("core-maintainer", "core-maintainer", CroftKind::Podman, None, None)
+        .await.unwrap();
+    let run = store.create_run_with_initial_turn(
+        "core-maintainer", None, RunMode::Readonly, "test goal", None, "test goal",
+    ).await.unwrap();
+    let approval = store.park_for_approval(&run, 1, "test-call", "shell.exec", &json!({}), "test risk", 60_000, None)
+        .await.unwrap();
+    let wake = Arc::new(Notify::new());
+    let ingress = Arc::new(IngressEngine::new(store.clone(), &[], HashMap::new(), wake.clone()).unwrap());
+    let croft: Arc<dyn CroftManager> = Arc::new(DummyCroft);
+    let orch = Arc::new(Orchestrator::new(
+        store.clone(), vec![], Arc::new(NoopContext), croft.clone(),
+        Arc::new(CancellableRouter { tool_entered: Arc::new(Notify::new()), cancel_observed: AtomicBool::new(false) }),
+        PathBuf::from(&daemon_cfg.worktree_dir), Client::new(), wake,
+    ));
+    let state = Arc::new(ControlState::new(store.clone(), ingress, orch, croft));
+    let bootstrap_stop = CancellationToken::new();
+    let bootstrap = serve_control_plane(&daemon_cfg, state.clone(), bootstrap_stop.clone()).await.unwrap();
+    assert!(bootstrap.tcp_addr.is_none());
+    assert_eq!(std::fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let unix = Client::builder().unix_socket(sock_path.as_path()).build().unwrap();
+    let info: DaemonInfo = unix.get("http://localhost/v1/daemon/info").send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(info.caller_role, CallerRole::Admin);
+    assert_eq!(info.active_runs_count, 1);
+    assert_eq!(info.pending_approvals_count, 1);
+
+    let mint = |name: &'static str, role: &'static str| {
+        unix.post("http://localhost/v1/auth/tokens").json(&json!({ "name": name, "role": role }))
+    };
+    let token: CreatedToken = mint("test approval", "approver").send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    let viewer: CreatedToken = mint("test viewer", "viewer").send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_ne!(viewer.metadata.token_prefix, token.metadata.token_prefix);
+    let listed = unix.get("http://localhost/v1/auth/tokens").send().await.unwrap().text().await.unwrap();
+    assert!(listed.contains(&token.metadata.id));
+    assert!(!listed.contains(&token.token));
+    assert!(!listed.contains("argon2"));
+    drop(unix);
+    bootstrap_stop.cancel();
+    for task in bootstrap.tasks {
+        task.await.unwrap().unwrap();
+    }
+
+    let shutdown = CancellationToken::new();
+    let handles = serve_control_plane(&daemon_cfg, state, shutdown.clone()).await.unwrap();
+    let base = format!("http://{}", handles.tcp_addr.unwrap());
+    let browser_origin = base.replacen("http://", "https://", 1);
+    let tcp = Client::builder().no_proxy().build().unwrap();
+    let url = |path: &str| format!("{base}{path}");
+    let info_url = url("/v1/daemon/info");
+    assert_eq!(tcp.get(&info_url).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let remote: DaemonInfo = tcp.get(&info_url).bearer_auth(&viewer.token).send().await.unwrap()
+        .error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(remote.caller_role, CallerRole::Viewer);
+    assert_eq!(remote.instance_id, info.instance_id);
+    assert_eq!(tcp.get(url("/")).send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        tcp.put(url("/v1/secrets/FENO_TEST_SECRET")).bearer_auth(&token.token)
+            .json(&json!({ "value": "secret" })).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN,
+    );
+    let session_url = url("/v1/auth/session");
+    let login = tcp.post(&session_url).header("origin", &browser_origin)
+        .header("x-forwarded-proto", "https").json(&json!({ "token": token.token }))
+        .send().await.unwrap().error_for_status().unwrap();
+    let set_cookie = login.headers()["set-cookie"].to_str().unwrap();
+    assert!(set_cookie.contains("; HttpOnly; SameSite=Strict;"));
+    assert!(set_cookie.contains("; Secure"));
+    let cookie = set_cookie.split(';').next().unwrap().to_string();
+    let session: SessionResponse = login.json().await.unwrap();
+    assert_eq!(session.role, CallerRole::Approver);
+    let restore = || tcp.get(&session_url).header("cookie", &cookie).send();
+    let restored: SessionResponse = restore().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    assert_eq!(restored.csrf_token, session.csrf_token);
+    let approval_url = url(&format!("/v1/approvals/{}/decide", approval.id));
+    let decision = json!({ "approved": true });
+    let browser_decide = |url: &str| {
+        tcp.post(url).header("cookie", &cookie).header("x-forwarded-proto", "https")
+    };
+    let decide = || browser_decide(&approval_url).json(&decision);
+    assert_eq!(decide().header("origin", &browser_origin).send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(decide().header("origin", "https://evil.example").header("x-feno-csrf", &session.csrf_token)
+        .send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(decide().header("origin", &browser_origin).header("x-feno-csrf", &session.csrf_token)
+        .send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        tcp.post(&approval_url).bearer_auth(&viewer.token).json(&decision).send().await.unwrap().status(),
+        StatusCode::FORBIDDEN,
+    );
+
+    let mut expected_decisions = vec![(
+        approval.id,
+        "APPROVED".to_string(),
+        format!("pat:{}", token.metadata.id),
+        None,
+    )];
+    for (tool_id, body, via_browser, expected_decision, expected_actor, expected_note) in [
+        (
+            "test-denial",
+            json!({ "approved": false, "note": "browser denial" }),
+            true,
+            "DENIED",
+            format!("pat:{}", token.metadata.id),
+            "browser denial",
+        ),
+        (
+            "test-browser-legacy",
+            json!({ "decision": "APPROVED", "decided_by": "spoofed", "note": "legacy browser" }),
+            true,
+            "APPROVED",
+            format!("pat:{}", token.metadata.id),
+            "legacy browser",
+        ),
+        (
+            "test-cli-legacy",
+            json!({ "decision": "DENIED", "decided_by": "  cli actor  ", "note": "CLI denial" }),
+            false,
+            "DENIED",
+            format!("pat:{}", token.metadata.id),
+            "CLI denial",
+        ),
+    ] {
+        let approval = store
+            .park_for_approval(&run, 1, tool_id, "shell.exec", &json!({}), "test risk", 60_000, None)
+            .await
+            .unwrap();
+        let approval_url = url(&format!("/v1/approvals/{}/decide", approval.id));
+        let request = if via_browser {
+            browser_decide(&approval_url)
+                .header("origin", &browser_origin)
+                .header("x-feno-csrf", &session.csrf_token)
+        } else {
+            tcp.post(&approval_url).bearer_auth(&token.token)
+        };
+        let result: ApprovalDecisionResponse = request.json(&body).send().await.unwrap()
+            .error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(result.decision, expected_decision);
+        expected_decisions.push((
+            approval.id,
+            expected_decision.to_string(),
+            expected_actor,
+            Some(expected_note.to_string()),
+        ));
+    }
+    let reader = SqlitePoolOptions::new()
+        .connect_with(SqliteConnectOptions::new().filename(&daemon_cfg.state_db).read_only(true))
+        .await
+        .unwrap();
+    let persisted: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, decision, decided_by, decision_note FROM approvals WHERE run_id = ?1 ORDER BY id",
+    )
+    .bind(&run)
+    .fetch_all(&reader)
+    .await
+    .unwrap();
+    assert_eq!(persisted, expected_decisions);
+
+    let logout = tcp.delete(&session_url).header("cookie", &cookie)
+        .header("x-forwarded-proto", "https").header("origin", &browser_origin)
+        .header("x-feno-csrf", &session.csrf_token).send().await.unwrap();
+    assert_eq!(logout.status(), StatusCode::NO_CONTENT);
+    assert!(logout.headers()["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+    assert_eq!(restore().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+
+    let login = tcp.post(&session_url).json(&json!({ "token": viewer.token }))
+        .send().await.unwrap().error_for_status().unwrap();
+    let viewer_cookie = login.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+    let mut live = tcp.get(url("/v1/events/stream")).header("cookie", viewer_cookie)
+        .send().await.unwrap().error_for_status().unwrap();
+    let unix = Client::builder().unix_socket(sock_path.as_path()).build().unwrap();
+    unix.delete(format!("http://localhost/v1/auth/tokens/{}", viewer.metadata.id))
+        .send().await.unwrap().error_for_status().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while live.chunk().await.unwrap().is_some() {}
+    }).await.expect("revoking the PAT closes the authenticated stream");
+    assert_eq!(tcp.get(&info_url).bearer_auth(&viewer.token).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(tcp.get(&session_url).header("cookie", viewer_cookie).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    drop(unix);
+    drop(tcp);
+    shutdown.cancel();
+    for task in handles.tasks {
+        task.await.unwrap().unwrap();
+    }
+}
 
 struct CancellableRouter {
     tool_entered: Arc<Notify>,

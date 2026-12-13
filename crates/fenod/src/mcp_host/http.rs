@@ -1,3 +1,4 @@
+use super::managed::{ManagedEnv, resolve};
 use super::{HOST_MCP_PROTOCOL_VERSION, McpPushFrame, McpRpcError, McpTransport};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -33,6 +34,7 @@ pub struct HttpMcpTransport {
     url: String,
     cfg: McpPluginConfig,
     inbound_token: Option<String>,
+    managed_env: ManagedEnv,
     client: Client,
     next_req_id: AtomicU64,
     init_lock: TokioMutex<()>,
@@ -62,6 +64,7 @@ impl HttpMcpTransport {
             url,
             cfg,
             inbound_token: None,
+            managed_env: ManagedEnv::default(),
             client,
             next_req_id: AtomicU64::new(10),
             init_lock: TokioMutex::new(()),
@@ -71,6 +74,11 @@ impl HttpMcpTransport {
 
     pub fn with_inbound_token(mut self, token: Option<String>) -> Self {
         self.inbound_token = token;
+        self
+    }
+
+    pub(super) fn with_managed_env(mut self, env: ManagedEnv) -> Self {
+        self.managed_env = env;
         self
     }
 
@@ -85,8 +93,7 @@ impl HttpMcpTransport {
             return Ok(None);
         };
 
-        let token = std::env::var(env_key)
-            .ok()
+        let token = resolve(&self.managed_env, env_key)
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
@@ -134,7 +141,7 @@ impl HttpMcpTransport {
         }
 
         if let Some(token) = bearer {
-            req = req.header("Authorization", format!("Bearer {token}"));
+            req = req.bearer_auth(token);
         }
 
         if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
@@ -498,6 +505,13 @@ impl McpTransport for HttpMcpTransport {
     async fn ensure_connected(&self) -> Result<()> {
         let _ = self.ensure_initialized().await?;
         Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .initialized
     }
 
     fn advertises_events_extension(&self) -> Option<bool> {

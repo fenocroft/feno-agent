@@ -10,7 +10,8 @@ use feno_protocol::{
     JSONRPC_REQUEST_CANCELLED, JsonRpcId, JsonRpcRequest, JsonRpcResponse, PingResult,
     ToolCallParams, ToolCallResult, ToolsListResult,
 };
-use serde_json::Value;
+use serde::Serialize;
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -22,9 +23,16 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    sync::Mutex as AsyncMutex,
+    sync::{Mutex as AsyncMutex, mpsc},
 };
 use tokio_util::sync::CancellationToken;
+
+const TOOL_OUTPUT_QUEUE: usize = 16;
+
+pub(crate) struct ToolOutput {
+    pub stream: &'static str,
+    pub text: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct CroftConfig {
@@ -273,7 +281,7 @@ impl CroftServer {
                         JSONRPC_PARSE_ERROR,
                         format!("invalid JSON frame: {err}"),
                     );
-                    write_response(&writer, &resp).await?;
+                    write_frame(&writer, &resp).await?;
                     continue;
                 }
             };
@@ -288,7 +296,7 @@ impl CroftServer {
                             JSONRPC_INVALID_REQUEST,
                             format!("malformed JSON-RPC request: {err}"),
                         );
-                        write_response(&writer, &resp).await?;
+                        write_frame(&writer, &resp).await?;
                     }
                     continue;
                 }
@@ -301,7 +309,7 @@ impl CroftServer {
                         JSONRPC_INVALID_REQUEST,
                         "unsupported jsonrpc version; expected '2.0'",
                     );
-                    write_response(&writer, &resp).await?;
+                    write_frame(&writer, &resp).await?;
                 }
                 continue;
             }
@@ -335,8 +343,17 @@ impl CroftServer {
             let writer_clone = Arc::clone(&writer);
             tokio::spawn(async move {
                 let _in_flight_guard = guard;
-                let resp = srv.handle_request(id, req.method, req.params, active).await;
-                if let Err(err) = write_response(&writer_clone, &resp).await {
+                let wants_output = req.method == "tools/call"
+                    && req.params["name"].as_str() == Some("shell.exec")
+                    && req.params["_meta"]["feno/toolOutput"].as_bool() == Some(true);
+                let (output_tx, output_rx) = wants_output
+                    .then(|| mpsc::channel(TOOL_OUTPUT_QUEUE))
+                    .unzip();
+                let (resp, ()) = tokio::join!(
+                    srv.handle_request(id.clone(), req.method, req.params, active, output_tx),
+                    forward_tool_output(&writer_clone, &id, output_rx),
+                );
+                if let Err(err) = write_frame(&writer_clone, &resp).await {
                     tracing::debug!(error = %err, "failed writing JSON-RPC response frame");
                 }
             });
@@ -358,6 +375,7 @@ impl CroftServer {
         method: String,
         params: Value,
         active: Arc<ActiveRequest>,
+        output: Option<mpsc::Sender<ToolOutput>>,
     ) -> JsonRpcResponse {
         match method.as_str() {
             "ping" => JsonRpcResponse::ok(id, &PingResult { ok: true }),
@@ -390,7 +408,12 @@ impl CroftServer {
 
                 match self
                     .ctx
-                    .dispatch_tool(&call_params.name, &call_params.arguments, &active)
+                    .dispatch_tool_with_output(
+                        &call_params.name,
+                        &call_params.arguments,
+                        &active,
+                        output,
+                    )
                     .await
                 {
                     Ok(outcome) => {
@@ -463,13 +486,132 @@ fn extract_id_fallback(val: &Value) -> Option<JsonRpcId> {
         .and_then(|raw_id| serde_json::from_value::<JsonRpcId>(raw_id.clone()).ok())
 }
 
-async fn write_response<W: AsyncWriteExt + Unpin>(
+async fn forward_tool_output<W: AsyncWriteExt + Unpin>(
     writer: &Arc<AsyncMutex<W>>,
-    resp: &JsonRpcResponse,
+    id: &JsonRpcId,
+    output: Option<mpsc::Receiver<ToolOutput>>,
+) {
+    let Some(mut output) = output else {
+        return;
+    };
+    while let Some(chunk) = output.recv().await {
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/feno.tool_output",
+            "params": {
+                "requestId": id,
+                "stream": chunk.stream,
+                "text": chunk.text,
+            },
+        });
+        if let Err(err) = write_frame(writer, &notification).await {
+            tracing::debug!(error = %err, "failed writing tool output notification");
+            break;
+        }
+    }
+}
+
+async fn write_frame<W: AsyncWriteExt + Unpin>(
+    writer: &Arc<AsyncMutex<W>>,
+    frame: &impl Serialize,
 ) -> std::io::Result<()> {
-    let mut encoded = serde_json::to_string(resp).expect("JsonRpcResponse serializable");
+    let mut encoded = serde_json::to_string(frame).expect("JSON-RPC frame serializable");
     encoded.push('\n');
     let mut guard = writer.lock().await;
     guard.write_all(encoded.as_bytes()).await?;
     guard.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn foreground_output_is_opt_in_and_arrives_before_shell_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = CroftServer::new(CroftConfig {
+            workspace_dir: dir.path().to_owned(),
+            artifact_dir: dir.path().join("artifacts"),
+        })
+        .unwrap();
+        let (client, guest) = tokio::io::duplex(4096);
+        let server_task =
+            tokio::spawn(server.serve_stream(Box::new(guest), CancellationToken::new()));
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut lines = BufReader::new(reader).lines();
+
+        let id = JsonRpcId::Number(1);
+        let mut request = JsonRpcRequest::new_tools_call(
+            id.clone(),
+            "shell.exec",
+            json!({
+                "command": "printf out; printf err >&2; while [ ! -f release ]; do sleep 0.01; done",
+                "timeout_ms": 5000,
+            }),
+            Some("stream".into()),
+        );
+        request.params["_meta"]["feno/toolOutput"] = json!(true);
+        let mut frame = serde_json::to_vec(&request).unwrap();
+        frame.push(b'\n');
+        writer.write_all(&frame).await.unwrap();
+
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while stdout.len() < 3 || stderr.len() < 3 {
+                let raw: Value =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert!(raw.get("id").is_none());
+                assert_eq!(raw["method"], "notifications/feno.tool_output");
+                assert_eq!(raw["params"]["requestId"], json!(id));
+                let text = raw["params"]["text"].as_str().unwrap();
+                match raw["params"]["stream"].as_str() {
+                    Some("stdout") => stdout.push_str(text),
+                    Some("stderr") => stderr.push_str(text),
+                    other => panic!("unexpected stream: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("both pipes stream while the process is waiting");
+        assert_eq!(stdout, "out");
+        assert_eq!(stderr, "err");
+        tokio::fs::write(dir.path().join("release"), b"")
+            .await
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let streamed: JsonRpcResponse = serde_json::from_str(&result).unwrap();
+        let streamed: ToolCallResult = serde_json::from_value(streamed.result.unwrap()).unwrap();
+        assert_eq!(streamed.combined_text(), "out\n[stderr]\nerr");
+
+        let request = JsonRpcRequest::new_tools_call(
+            JsonRpcId::Number(2),
+            "shell.exec",
+            json!({
+                "command": "printf out; printf err >&2",
+                "feno/toolOutput": true,
+            }),
+            Some("stream".into()),
+        );
+        let mut frame = serde_json::to_vec(&request).unwrap();
+        frame.push(b'\n');
+        writer.write_all(&frame).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let unstreamed: JsonRpcResponse = serde_json::from_str(&result).unwrap();
+        assert_eq!(unstreamed.id, JsonRpcId::Number(2));
+        let unstreamed: ToolCallResult =
+            serde_json::from_value(unstreamed.result.unwrap()).unwrap();
+        assert_eq!(streamed, unstreamed);
+        writer.shutdown().await.unwrap();
+        server_task.await.unwrap().unwrap();
+    }
 }

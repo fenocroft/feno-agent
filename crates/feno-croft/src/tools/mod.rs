@@ -2,7 +2,10 @@ pub mod fs;
 pub mod search;
 pub mod shell;
 
-use crate::{CroftError, CroftResult, server::ActiveRequest};
+use crate::{
+    CroftError, CroftResult,
+    server::{ActiveRequest, ToolOutput},
+};
 use feno_protocol::{McpToolInfo, canonicalize_json, is_mutating_tool_name};
 use serde_json::{Value, json};
 use std::{
@@ -10,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 
 #[derive(Debug)]
 pub struct RawToolOutcome {
@@ -84,13 +87,24 @@ impl CroftContext {
         args: &Value,
         active: &Arc<ActiveRequest>,
     ) -> CroftResult<RawToolOutcome> {
+        self.dispatch_tool_with_output(name, args, active, None)
+            .await
+    }
+
+    pub(crate) async fn dispatch_tool_with_output(
+        &self,
+        name: &str,
+        args: &Value,
+        active: &Arc<ActiveRequest>,
+        output: Option<mpsc::Sender<ToolOutput>>,
+    ) -> CroftResult<RawToolOutcome> {
         match name {
             "fs.read_range" => fs::read_range(self, args).await,
             "fs.apply_patch" => fs::apply_patch(self, args).await,
             "fs.list_dir" => fs::list_dir(self, args).await,
             "search.ripgrep" => search::ripgrep(self, args, active).await,
             "search.file_outline" => search::file_outline(self, args).await,
-            "shell.exec" => shell::exec(self, args, active).await,
+            "shell.exec" => shell::exec_with_output(self, args, active, output).await,
             "shell.spawn_bg" => shell::spawn_bg(self, args).await,
             "shell.poll_handle" => shell::poll_handle(self, args).await,
             other => Err(CroftError::InvalidArguments(format!(

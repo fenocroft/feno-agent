@@ -1,3 +1,4 @@
+use super::managed::{ManagedEnv, contains_secret, json_contains_secret, resolve};
 use super::{
     HOST_MCP_PROTOCOL_VERSION, InboundChatSink, McpPushFrame, McpRpcError, McpTransport,
 };
@@ -14,7 +15,7 @@ use std::{
     collections::HashMap,
     process::Stdio,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -67,6 +68,20 @@ impl CrashState {
 
 type InFlightMap = HashMap<u64, oneshot::Sender<Result<Value>>>;
 
+struct PendingRequest<'a> {
+    id: u64,
+    requests: &'a StdMutex<InFlightMap>,
+}
+
+impl Drop for PendingRequest<'_> {
+    fn drop(&mut self) {
+        self.requests
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(&self.id);
+    }
+}
+
 struct StdioPushStreamEntry {
     event_name: String,
     subscription_id: Option<String>,
@@ -79,6 +94,7 @@ struct StdioSession {
     plugin_id: String,
     pgid: Option<i32>,
     alive: Arc<AtomicBool>,
+    initialized: AtomicBool,
     shutting_down: Arc<AtomicBool>,
     stdin: Arc<TokioMutex<Option<ChildStdin>>>,
     child: TokioMutex<Child>,
@@ -166,10 +182,12 @@ impl StdioSession {
             let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             map.insert(req_id, tx);
         }
+        let pending = PendingRequest {
+            id: req_id,
+            requests: &self.in_flight,
+        };
 
         if !self.alive.load(Ordering::SeqCst) {
-            let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            map.remove(&req_id);
             bail!(
                 "TOOL_EXEC_ERROR: MCP stdio plugin '{}' session is no longer alive",
                 self.plugin_id
@@ -184,10 +202,7 @@ impl StdioSession {
         });
 
         if let Err(err) = self.write_json_line(&req).await {
-            {
-                let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                map.remove(&req_id);
-            }
+            drop(pending);
             Self::mark_dead_and_fail_pending(
                 &self.plugin_id,
                 &self.alive,
@@ -209,10 +224,7 @@ impl StdioSession {
                 method
             ),
             Err(_) => {
-                {
-                    let mut map = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                    map.remove(&req_id);
-                }
+                drop(pending);
                 let cancel_notif = json!({
                     "jsonrpc": "2.0",
                     "method": "notifications/cancelled",
@@ -302,12 +314,14 @@ impl StdioSession {
 pub struct StdioMcpTransport {
     plugin_id: String,
     cfg: McpPluginConfig,
+    managed_env: ManagedEnv,
     backoff_override: Option<Duration>,
     inbound_chat_sink: InboundChatSink,
     next_req_id: AtomicU64,
     events_supported: AtomicU8,
     crash_tracker: Arc<StdMutex<CrashState>>,
     session: TokioMutex<Option<Arc<StdioSession>>>,
+    connected_session: StdMutex<Weak<StdioSession>>,
 }
 
 impl StdioMcpTransport {
@@ -323,12 +337,14 @@ impl StdioMcpTransport {
         Ok(Self {
             plugin_id,
             cfg,
+            managed_env: ManagedEnv::default(),
             backoff_override: None,
             inbound_chat_sink: Arc::new(StdMutex::new(None)),
             next_req_id: AtomicU64::new(10),
             events_supported: AtomicU8::new(0),
             crash_tracker: Arc::new(StdMutex::new(CrashState::default())),
             session: TokioMutex::new(None),
+            connected_session: StdMutex::new(Weak::new()),
         })
     }
 
@@ -339,6 +355,11 @@ impl StdioMcpTransport {
 
     pub fn with_inbound_chat_sink(mut self, sink: InboundChatSink) -> Self {
         self.inbound_chat_sink = sink;
+        self
+    }
+
+    pub(super) fn with_managed_env(mut self, env: ManagedEnv) -> Self {
+        self.managed_env = env;
         self
     }
 
@@ -357,7 +378,7 @@ impl StdioMcpTransport {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(val) = std::env::var(trimmed) {
+            if let Some(val) = resolve(&self.managed_env, trimmed) {
                 env_pairs.push((trimmed.to_string(), val));
             }
         }
@@ -371,9 +392,7 @@ impl StdioMcpTransport {
                     self.plugin_id
                 );
             }
-            let val = std::env::var(host_trimmed)
-                .ok()
-                .filter(|v| !v.trim().is_empty());
+            let val = resolve(&self.managed_env, host_trimmed).filter(|v| !v.trim().is_empty());
             let Some(resolved) = val else {
                 bail!(
                     "MCP stdio plugin '{}' requires host environment variable '{}' (mapped to '{}'), which is missing or empty",
@@ -388,7 +407,10 @@ impl StdioMcpTransport {
         Ok(env_pairs)
     }
 
-    async fn spawn_and_initialize(&self) -> Result<Arc<StdioSession>> {
+    async fn spawn_and_initialize(
+        &self,
+        active: &mut Option<Arc<StdioSession>>,
+    ) -> Result<Arc<StdioSession>> {
         let command_str = self
             .cfg
             .command
@@ -462,9 +484,14 @@ impl StdioMcpTransport {
         let stdin_shared = Arc::new(TokioMutex::new(Some(stdin)));
 
         let stderr_plugin_id = self.plugin_id.clone();
+        let stderr_env = self.managed_env.clone();
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
+                if contains_secret(&line, &stderr_env) {
+                    warn!(plugin = %stderr_plugin_id, "MCP plugin stderr contained a redacted credential");
+                    continue;
+                }
                 let trimmed = line.trim_end();
                 if !trimmed.is_empty() {
                     warn!(plugin = %stderr_plugin_id, "{trimmed}");
@@ -476,6 +503,7 @@ impl StdioMcpTransport {
             self.plugin_id.clone(),
             self.cfg.chat_platform.clone(),
             Arc::clone(&self.inbound_chat_sink),
+            self.managed_env.clone(),
             stdout,
             Arc::clone(&stdin_shared),
             Arc::clone(&alive),
@@ -490,6 +518,7 @@ impl StdioMcpTransport {
             plugin_id: self.plugin_id.clone(),
             pgid,
             alive,
+            initialized: AtomicBool::new(false),
             shutting_down,
             stdin: stdin_shared,
             child: TokioMutex::new(child),
@@ -498,6 +527,8 @@ impl StdioMcpTransport {
             stdout_task: TokioMutex::new(Some(stdout_task)),
             stderr_task: TokioMutex::new(Some(stderr_task)),
         });
+        // Keep the child reachable for shutdown even if reload cancels the handshake.
+        *active = Some(Arc::clone(&session));
 
         let startup_timeout = Duration::from_millis(self.cfg.startup_timeout_ms);
         let init_params = json!({
@@ -568,9 +599,15 @@ impl StdioMcpTransport {
                 "initialize handshake failed",
             );
             session.terminate().await;
+            *active = None;
             return Err(err);
         }
 
+        session.initialized.store(true, Ordering::SeqCst);
+        *self
+            .connected_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&session);
         Ok(session)
     }
 
@@ -579,6 +616,7 @@ impl StdioMcpTransport {
         plugin_id: String,
         pinned_chat_platform: Option<String>,
         inbound_chat_sink: InboundChatSink,
+        managed_env: ManagedEnv,
         stdout: ChildStdout,
         stdin: Arc<TokioMutex<Option<ChildStdin>>>,
         alive: Arc<AtomicBool>,
@@ -611,6 +649,7 @@ impl StdioMcpTransport {
                             &plugin_id,
                             pinned_chat_platform.as_deref(),
                             &inbound_chat_sink,
+                            &managed_env,
                             &msg,
                             &stdin,
                             &in_flight,
@@ -642,10 +681,12 @@ impl StdioMcpTransport {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_inbound_message(
         plugin_id: &str,
         pinned_chat_platform: Option<&str>,
         inbound_chat_sink: &InboundChatSink,
+        managed_env: &ManagedEnv,
         msg: &Value,
         stdin: &TokioMutex<Option<ChildStdin>>,
         in_flight: &StdMutex<InFlightMap>,
@@ -698,6 +739,10 @@ impl StdioMcpTransport {
                     );
                     return;
                 };
+                if json_contains_secret(params_val, managed_env) {
+                    warn!(plugin = %plugin_id, "Dropping MCP chat notification containing a managed credential");
+                    return;
+                }
                 let raw_params: InboundChatNotificationParams =
                     match serde_json::from_value(params_val.clone()) {
                         Ok(p) => p,
@@ -911,7 +956,8 @@ impl StdioMcpTransport {
         let mut guard = self.session.lock().await;
 
         if let Some(existing) = guard.as_ref() {
-            let mut still_alive = existing.alive.load(Ordering::SeqCst);
+            let mut still_alive = existing.initialized.load(Ordering::SeqCst)
+                && existing.alive.load(Ordering::SeqCst);
             if still_alive {
                 let no_pending = existing
                     .in_flight
@@ -937,9 +983,8 @@ impl StdioMcpTransport {
                 return Ok(Arc::clone(existing));
             }
 
-            if let Some(dead) = guard.take() {
-                dead.terminate().await;
-            }
+            existing.terminate().await;
+            *guard = None;
         }
 
         let wait_until = {
@@ -966,9 +1011,7 @@ impl StdioMcpTransport {
             }
         }
 
-        let session = self.spawn_and_initialize().await?;
-        *guard = Some(Arc::clone(&session));
-        Ok(session)
+        self.spawn_and_initialize(&mut guard).await
     }
 }
 
@@ -977,6 +1020,14 @@ impl McpTransport for StdioMcpTransport {
     async fn ensure_connected(&self) -> Result<()> {
         let _ = self.ensure_session().await?;
         Ok(())
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upgrade()
+            .is_some_and(|session| session.alive.load(Ordering::SeqCst))
     }
 
     fn advertises_events_extension(&self) -> Option<bool> {

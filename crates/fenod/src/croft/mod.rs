@@ -27,16 +27,20 @@ use feno_protocol::{
     JsonRpcId, JsonRpcRequest, JsonRpcResponse, PingResult, ToolCallResult, ToolsListResult,
 };
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fmt,
+    future::Future,
     net::SocketAddr,
     path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
     sync::RwLock,
     time::Instant,
@@ -45,6 +49,26 @@ use tokio_util::sync::CancellationToken;
 
 type BoxedReader = Box<dyn AsyncRead + Unpin + Send>;
 type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
+type ToolOutputCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+tokio::task_local! {
+    static TOOL_OUTPUT: ToolOutputCallback;
+}
+
+/// Subscribe to live foreground shell output from croft calls within this future.
+/// The callback receives the stream name (`stdout` or `stderr`) and a UTF-8 chunk.
+pub async fn with_tool_output<F: Future>(
+    callback: Arc<dyn Fn(&str, &str) + Send + Sync>,
+    future: F,
+) -> F::Output {
+    TOOL_OUTPUT.scope(callback, future).await
+}
+
+// Keep guest-controlled live traffic bounded independently of the server's limits.
+const MAX_STREAMED_FRAME_BYTES: u64 = 128 * 1024;
+const MAX_OUTPUT_CHUNK_BYTES: usize = 3 * (4096 + 3);
+const MAX_OUTPUT_BYTES: usize = 512 * 1024;
+const MAX_OUTPUT_CHUNKS: usize = 512;
 
 /// Host-to-guest RPC endpoint for communicating with `feno-croft`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,12 +217,20 @@ impl CroftTransport {
         let deadline = Instant::now() + timeout;
         let req_id = self.next_request_id(&format!("tool-{call_id}"));
         let expected_id = req_id.clone();
-        let req = JsonRpcRequest::new_tools_call(
+        let mut req = JsonRpcRequest::new_tools_call(
             req_id,
             name.to_string(),
             args.clone(),
             Some(call_id.to_string()),
         );
+        let output = if name == "shell.exec" {
+            TOOL_OUTPUT.try_with(Arc::clone).ok()
+        } else {
+            None
+        };
+        if output.is_some() {
+            req.params["_meta"]["feno/toolOutput"] = json!(true);
+        }
 
         let (reader_raw, mut writer) = tokio::select! {
             biased;
@@ -226,7 +258,7 @@ impl CroftTransport {
                 send_cancel_notification(&mut writer, expected_id, "tool call timed out").await;
                 bail!("tool call '{name}' ({call_id}) timed out after {timeout:?}");
             }
-            resp = read_matching_response(&mut reader, &expected_id, "tools/call") => {
+            resp = read_matching_response(&mut reader, &expected_id, "tools/call", output.as_ref()) => {
                 let value = resp?;
                 let parsed: ToolCallResult = serde_json::from_value(value)
                     .with_context(|| format!("invalid ToolCallResult payload for '{name}'"))?;
@@ -261,7 +293,7 @@ impl CroftTransport {
         let mut reader = BufReader::new(reader_raw);
         let value = tokio::time::timeout_at(
             deadline,
-            read_matching_response(&mut reader, &expected_id, &req.method),
+            read_matching_response(&mut reader, &expected_id, &req.method, None),
         )
         .await
         .map_err(|_| {
@@ -316,26 +348,56 @@ async fn read_matching_response<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     expected_id: &JsonRpcId,
     method: &str,
+    output: Option<&ToolOutputCallback>,
 ) -> Result<Value> {
     let mut line = String::new();
+    let expected_output_id = output.map(|_| json!(expected_id));
+    let mut output_bytes = 0;
+    let mut output_chunks = 0;
     loop {
         line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .with_context(|| format!("I/O error reading JSON-RPC response for '{method}'"))?;
+        let n = if output.is_some() {
+            (&mut *reader)
+                .take(MAX_STREAMED_FRAME_BYTES)
+                .read_line(&mut line)
+                .await
+        } else {
+            reader.read_line(&mut line).await
+        }
+        .with_context(|| format!("I/O error reading JSON-RPC response for '{method}'"))?;
         if n == 0 {
             bail!("croft closed connection before responding to '{method}' ({expected_id})");
+        }
+        if output.is_some() && n as u64 == MAX_STREAMED_FRAME_BYTES && !line.ends_with('\n') {
+            bail!("oversized NDJSON frame from croft during '{method}'");
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
 
-        // Ignore server-initiated notifications (frames lacking `id`) if any appear on the stream.
         let raw: Value = serde_json::from_str(trimmed)
             .with_context(|| format!("malformed NDJSON frame from croft during '{method}'"))?;
-        if raw.get("id").is_none() || raw.get("id").is_some_and(Value::is_null) {
+        if raw.get("id").is_none() {
+            let params = &raw["params"];
+            if let Some(callback) = output
+                && raw["jsonrpc"] == "2.0"
+                && raw["method"] == "notifications/feno.tool_output"
+                && params.get("requestId") == expected_output_id.as_ref()
+                && let Some(stream @ ("stdout" | "stderr")) = params["stream"].as_str()
+                && let Some(text) = params["text"].as_str()
+                && !text.is_empty()
+                && text.len() <= MAX_OUTPUT_CHUNK_BYTES
+                && output_bytes + text.len() <= MAX_OUTPUT_BYTES
+                && output_chunks < MAX_OUTPUT_CHUNKS
+            {
+                output_bytes += text.len();
+                output_chunks += 1;
+                callback(stream, text);
+            }
+            continue;
+        }
+        if raw["id"].is_null() {
             continue;
         }
 
@@ -591,12 +653,105 @@ async fn wait_for_bridge_shutdown_signal() {
 mod tests {
     use super::*;
     use feno_protocol::{CancelledNotificationParams, McpToolInfo};
-    use serde_json::json;
-    use std::sync::Arc;
     use tokio::{
         net::{TcpListener, UnixListener},
         sync::{Notify, oneshot},
     };
+
+    #[tokio::test]
+    async fn shell_output_requires_scope_and_matches_only_the_active_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (output_tx, mut output_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            for (name, opted_in) in [
+                ("shell.exec", true),
+                ("fs.read_range", false),
+                ("shell.exec", false),
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (r, mut w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                let request: JsonRpcRequest =
+                    serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+                assert_eq!(request.params["name"], name);
+                assert_eq!(
+                    request.params["_meta"]["feno/toolOutput"].as_bool(),
+                    opted_in.then_some(true)
+                );
+                let id = request.id.unwrap();
+                for (request_id, stream, text) in [
+                    (JsonRpcId::Number(0), "stdout", "wrong request"),
+                    (id.clone(), "other", "wrong stream"),
+                    (id.clone(), "stdout", "out 🦀"),
+                    (id.clone(), "stderr", "err"),
+                ] {
+                    let notification = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/feno.tool_output",
+                        "params": {
+                            "requestId": request_id,
+                            "stream": stream,
+                            "text": text,
+                            "run_id": "from guest",
+                        },
+                    });
+                    w.write_all(format!("{notification}\n").as_bytes())
+                        .await
+                        .unwrap();
+                }
+                if opted_in {
+                    // The server does not finish the call until the callback saw both chunks.
+                    assert_eq!(
+                        output_rx.recv().await.unwrap(),
+                        ("stdout".to_owned(), "out 🦀".to_owned())
+                    );
+                    assert_eq!(
+                        output_rx.recv().await.unwrap(),
+                        ("stderr".to_owned(), "err".to_owned())
+                    );
+                }
+                let response = JsonRpcResponse::ok(id, &ToolCallResult::ok_text("final", None));
+                w.write_all(format!("{}\n", serde_json::to_string(&response).unwrap()).as_bytes())
+                    .await
+                    .unwrap();
+            }
+            assert!(output_rx.try_recv().is_err());
+        });
+
+        let transport = CroftTransport::new(CroftEndpoint::Tcp(addr));
+        let call = |name| {
+            let transport = &transport;
+            async move {
+                let result = transport
+                    .call_tool(
+                        name,
+                        "call",
+                        &json!({}),
+                        Duration::from_secs(2),
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(result.combined_text(), "final");
+            }
+        };
+        with_tool_output(
+            Arc::new(move |stream, text| {
+                output_tx
+                    .send((stream.to_owned(), text.to_owned()))
+                    .unwrap();
+            }),
+            async {
+                call("shell.exec").await;
+                call("fs.read_range").await;
+            },
+        )
+        .await;
+        call("shell.exec").await;
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn unix_transport_ping_tools_list_ttl_cache_and_call() {

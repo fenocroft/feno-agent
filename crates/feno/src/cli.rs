@@ -4,6 +4,7 @@ use crate::{
         plugin::{self, PluginCommands},
         routine as routine_cmd,
         skills as skills_cmd,
+        token::{self, TokenCommands},
     },
     format::{
         LogStreamFormatter, format_approval_decision, format_approvals_list, format_cancel_run,
@@ -215,6 +216,12 @@ pub enum Commands {
         config: Option<PathBuf>,
         #[command(subcommand)]
         action: PluginCommands,
+    },
+
+    /// Manage scoped control-plane API tokens.
+    Token {
+        #[command(subcommand)]
+        action: TokenCommands,
     },
 
     /// Manage scheduled & event-driven routine playbooks (`/v1/routines/*` and curated blueprints).
@@ -588,6 +595,9 @@ where
         }
         Commands::Plugin { config, action } => {
             plugin::run(action, config.as_deref(), json_mode, out).await?;
+        }
+        Commands::Token { action } => {
+            token::run(client, action, json_mode, out).await?;
         }
         Commands::Routine { config, action } => {
             if is_local_routine_command(action) {

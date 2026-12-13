@@ -1,5 +1,7 @@
 pub mod events_client;
 pub mod http;
+mod managed;
+pub(crate) mod secrets;
 pub mod stdio;
 
 pub use http::HttpMcpTransport;
@@ -19,12 +21,14 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
-    sync::{Arc, Mutex as StdMutex},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex as StdMutex, RwLock},
     time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as TokioMutex, mpsc};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 pub const HOST_MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -93,6 +97,12 @@ pub trait McpTransport: Send + Sync {
     fn advertises_events_extension(&self) -> Option<bool> {
         None
     }
+    fn is_connected(&self) -> bool {
+        false
+    }
+    fn last_error(&self) -> Option<&'static str> {
+        None
+    }
     async fn request(&self, method: &str, params: Value) -> Result<Value>;
     async fn request_with_headers(
         &self,
@@ -130,11 +140,38 @@ pub(crate) struct RegisteredPlugin {
     pub(crate) events_discovery_lock: TokioMutex<()>,
     pub(crate) events_cache: StdMutex<Option<CachedEventsEntry>>,
     pub(crate) events_supported: StdMutex<Option<bool>>,
+    health: StdMutex<ToolHealth>,
+}
+
+#[derive(Default)]
+struct ToolHealth {
+    count: usize,
+    schema_tokens: usize,
+    discovery_failed: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PluginHealth {
+    pub connected: bool,
+    pub tools_count: usize,
+    pub schema_tokens: usize,
+    pub events_supported: bool,
+    pub last_error: Option<String>,
 }
 
 pub struct McpPluginManager {
-    pub(crate) plugins: HashMap<String, Arc<RegisteredPlugin>>,
+    plugins: RwLock<HashMap<String, Arc<RegisteredPlugin>>>,
     inbound_chat_sink: InboundChatSink,
+    http_client: Client,
+    config_path: Option<PathBuf>,
+    pub(crate) control_mutation: TokioMutex<()>,
+    live_agents: RwLock<HashMap<String, LiveAgentMcp>>,
+    published_health: TokioMutex<HashMap<String, PluginHealth>>,
+}
+
+struct LiveAgentMcp {
+    attachments: Vec<AgentMcpAttachment>,
+    policy: Arc<crate::policy::GlobPolicyEvaluator>,
 }
 
 impl Default for McpPluginManager {
@@ -156,8 +193,13 @@ fn generate_plugin_inbound_token(plugin_id: &str) -> String {
 impl McpPluginManager {
     pub fn new() -> Self {
         Self {
-            plugins: HashMap::new(),
+            plugins: RwLock::new(HashMap::new()),
             inbound_chat_sink: Arc::new(StdMutex::new(None)),
+            http_client: Client::new(),
+            config_path: None,
+            control_mutation: TokioMutex::new(()),
+            live_agents: RwLock::new(HashMap::new()),
+            published_health: TokioMutex::new(HashMap::new()),
         }
     }
 
@@ -177,26 +219,186 @@ impl McpPluginManager {
         configs: &BTreeMap<String, McpPluginConfig>,
         http_client: Client,
     ) -> Result<Self> {
-        let mut mgr = Self::new();
-        let sink = mgr.inbound_chat_sink();
+        let mgr = Self {
+            http_client,
+            ..Self::new()
+        };
         for (plugin_id, cfg) in configs {
-            let inbound_tok = cfg
-                .chat_platform
-                .is_some()
-                .then(|| generate_plugin_inbound_token(plugin_id));
-            let transport: Arc<dyn McpTransport> = match cfg.transport {
-                McpPluginTransportKind::Stdio => Arc::new(
-                    StdioMcpTransport::new(plugin_id.clone(), cfg.clone())?
-                        .with_inbound_chat_sink(Arc::clone(&sink)),
-                ),
-                McpPluginTransportKind::Http => Arc::new(
-                    HttpMcpTransport::new(plugin_id.clone(), cfg.clone(), http_client.clone())?
-                        .with_inbound_token(inbound_tok.clone()),
-                ),
-            };
-            mgr.register_plugin_with_token(plugin_id.clone(), cfg.clone(), transport, inbound_tok);
+            let plugin = mgr.make_plugin(plugin_id, cfg, &BTreeMap::new())?;
+            mgr.insert(plugin_id.clone(), plugin);
         }
         Ok(mgr)
+    }
+
+    /// Attach the active config path and load managed credentials before any transport starts.
+    pub fn with_control_paths(
+        mut self,
+        config_path: PathBuf,
+        paths: &feno_protocol::paths::PlatformPaths,
+    ) -> Result<Self> {
+        let secrets = secrets::read(&paths.config_dir.join("secrets.env"))?;
+        self.config_path = Some(config_path);
+        for (id, plugin) in self.snapshot() {
+            let updated = self.make_plugin(&id, &plugin.cfg, &secrets.values)?;
+            self.insert(id, updated);
+        }
+        Ok(self)
+    }
+
+    pub fn config_path(&self) -> Option<&Path> {
+        self.config_path.as_deref()
+    }
+
+    pub(crate) fn plugin(&self, id: &str) -> Option<Arc<RegisteredPlugin>> {
+        self.plugins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .cloned()
+    }
+
+    fn snapshot(&self) -> HashMap<String, Arc<RegisteredPlugin>> {
+        self.plugins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn insert(&self, id: String, plugin: Arc<RegisteredPlugin>) -> Option<Arc<RegisteredPlugin>> {
+        self.plugins
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, plugin)
+    }
+
+    pub(crate) fn plugin_configs(&self) -> BTreeMap<String, McpPluginConfig> {
+        self.snapshot()
+            .into_iter()
+            .map(|(id, plugin)| (id, plugin.cfg.clone()))
+            .collect()
+    }
+
+    pub(crate) fn secret_keys(cfg: &McpPluginConfig) -> BTreeSet<&str> {
+        match cfg.transport {
+            McpPluginTransportKind::Stdio => cfg
+                .env_from_host
+                .values()
+                .chain(&cfg.env_passthrough)
+                .map(|key| key.trim())
+                .collect(),
+            McpPluginTransportKind::Http => {
+                cfg.bearer_token_env.iter().map(|key| key.trim()).collect()
+            }
+        }
+    }
+
+    pub(crate) fn make_plugin(
+        &self,
+        id: &str,
+        cfg: &McpPluginConfig,
+        all_secrets: &BTreeMap<String, String>,
+    ) -> Result<Arc<RegisteredPlugin>> {
+        let keys = Self::secret_keys(cfg);
+        let secrets = Arc::new(
+            all_secrets
+                .iter()
+                .filter(|(key, _)| keys.contains(key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        );
+        let inbound_token = cfg.chat_platform.as_ref().map(|_| {
+            self.plugin_inbound_token(id)
+                .unwrap_or_else(|| generate_plugin_inbound_token(id))
+        });
+        let transport: Arc<dyn McpTransport> = match cfg.transport {
+            McpPluginTransportKind::Stdio => Arc::new(
+                StdioMcpTransport::new(id, cfg.clone())?
+                    .with_inbound_chat_sink(self.inbound_chat_sink())
+                    .with_managed_env(Arc::clone(&secrets)),
+            ),
+            McpPluginTransportKind::Http => Arc::new(
+                HttpMcpTransport::new(id, cfg.clone(), self.http_client.clone())?
+                    .with_inbound_token(inbound_token.clone())
+                    .with_managed_env(Arc::clone(&secrets)),
+            ),
+        };
+        Ok(Self::registration(
+            cfg.clone(),
+            Arc::new(managed::ManagedTransport::new(transport, secrets)),
+            inbound_token,
+        ))
+    }
+
+    pub(crate) async fn reload_plugin(
+        &self,
+        id: &str,
+        cfg: &McpPluginConfig,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let plugin = self.make_plugin(id, cfg, secrets)?;
+        self.replace_plugins(BTreeMap::from([(id.to_owned(), plugin)]))
+            .await;
+        Ok(())
+    }
+
+    pub(crate) async fn replace_plugins(
+        &self,
+        replacements: BTreeMap<String, Arc<RegisteredPlugin>>,
+    ) {
+        let retired = {
+            let mut plugins = self.plugins.write().unwrap_or_else(|e| e.into_inner());
+            replacements
+                .into_iter()
+                .filter_map(|(id, plugin)| plugins.insert(id, plugin))
+                .collect::<Vec<_>>()
+        };
+        futures_util::future::join_all(retired.into_iter().map(|plugin| async move {
+            if plugin.transport.shutdown().await.is_err() {
+                warn!("Could not shut down a replaced MCP transport");
+            }
+        }))
+        .await;
+    }
+
+    pub(crate) fn set_agent_mcp(
+        &self,
+        agent: String,
+        attachments: Vec<AgentMcpAttachment>,
+        policy: Arc<crate::policy::GlobPolicyEvaluator>,
+    ) {
+        self.live_agents
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                agent,
+                LiveAgentMcp {
+                    attachments,
+                    policy,
+                },
+            );
+    }
+
+    pub fn agent_attachments(
+        &self,
+        agent: &str,
+        fallback: &[AgentMcpAttachment],
+    ) -> Vec<AgentMcpAttachment> {
+        self.live_agents
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent)
+            .map_or_else(|| fallback.to_vec(), |live| live.attachments.clone())
+    }
+
+    pub(crate) fn agent_policy(
+        &self,
+        agent: &str,
+    ) -> Option<Arc<crate::policy::GlobPolicyEvaluator>> {
+        self.live_agents
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(agent)
+            .map(|live| Arc::clone(&live.policy))
     }
 
     pub fn register_plugin(
@@ -220,32 +422,44 @@ impl McpPluginManager {
         transport: Arc<dyn McpTransport>,
         inbound_token: Option<String>,
     ) {
-        self.plugins.insert(
+        self.insert(
             plugin_id.into(),
-            Arc::new(RegisteredPlugin {
-                cfg,
-                transport,
-                inbound_token: StdMutex::new(inbound_token),
-                discovery_lock: TokioMutex::new(()),
-                cache: StdMutex::new(None),
-                events_discovery_lock: TokioMutex::new(()),
-                events_cache: StdMutex::new(None),
-                events_supported: StdMutex::new(None),
-            }),
+            Self::registration(cfg, transport, inbound_token),
         );
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.plugins.is_empty()
+    fn registration(
+        cfg: McpPluginConfig,
+        transport: Arc<dyn McpTransport>,
+        inbound_token: Option<String>,
+    ) -> Arc<RegisteredPlugin> {
+        Arc::new(RegisteredPlugin {
+            cfg,
+            transport,
+            inbound_token: StdMutex::new(inbound_token),
+            discovery_lock: TokioMutex::new(()),
+            cache: StdMutex::new(None),
+            events_discovery_lock: TokioMutex::new(()),
+            events_cache: StdMutex::new(None),
+            events_supported: StdMutex::new(None),
+            health: StdMutex::new(ToolHealth::default()),
+        })
     }
 
-    pub fn plugin_config(&self, plugin_id: &str) -> Option<&McpPluginConfig> {
-        self.plugins.get(plugin_id).map(|p| &p.cfg)
+    pub fn is_empty(&self) -> bool {
+        self.plugins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    pub fn plugin_config(&self, plugin_id: &str) -> Option<McpPluginConfig> {
+        self.plugin(plugin_id).map(|p| p.cfg.clone())
     }
 
     pub fn chat_plugin_configs(&self) -> Vec<(String, McpPluginConfig)> {
         let mut out: Vec<(String, McpPluginConfig)> = self
-            .plugins
+            .snapshot()
             .iter()
             .filter(|(_, p)| p.cfg.chat_platform.is_some())
             .map(|(id, p)| (id.clone(), p.cfg.clone()))
@@ -255,7 +469,7 @@ impl McpPluginManager {
     }
 
     pub fn plugin_inbound_token(&self, plugin_id: &str) -> Option<String> {
-        self.plugins.get(plugin_id).and_then(|p| {
+        self.plugin(plugin_id).and_then(|p| {
             p.inbound_token
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -264,7 +478,7 @@ impl McpPluginManager {
     }
 
     pub fn set_plugin_inbound_token(&self, plugin_id: &str, token: impl Into<String>) {
-        if let Some(p) = self.plugins.get(plugin_id) {
+        if let Some(p) = self.plugin(plugin_id) {
             *p.inbound_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token.into());
         }
     }
@@ -272,7 +486,7 @@ impl McpPluginManager {
     /// Eagerly boots configured `chat_platform` transports so stdio Socket-Mode / Gateway readers
     /// begin demultiplexing `notifications/feno.chat.inbound` frames immediately at daemon boot.
     pub async fn start_chat_channels(&self) {
-        for (plugin_id, plugin) in &self.plugins {
+        for (plugin_id, plugin) in self.snapshot() {
             if plugin.cfg.chat_platform.is_some()
                 && let Err(err) = plugin.transport.ensure_connected().await
             {
@@ -286,7 +500,7 @@ impl McpPluginManager {
     }
 
     pub fn invalidate_cache(&self, plugin_id: &str) {
-        if let Some(plugin) = self.plugins.get(plugin_id) {
+        if let Some(plugin) = self.plugin(plugin_id) {
             *plugin.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *plugin.events_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *plugin
@@ -296,14 +510,133 @@ impl McpPluginManager {
         }
     }
 
+    pub(crate) fn health(&self, id: &str) -> PluginHealth {
+        let Some(plugin) = self.plugin(id) else {
+            return PluginHealth::default();
+        };
+        let connected = plugin.transport.is_connected();
+        let tools = plugin.health.lock().unwrap_or_else(|e| e.into_inner());
+        PluginHealth {
+            connected,
+            tools_count: tools.count,
+            schema_tokens: tools.schema_tokens,
+            events_supported: connected
+                && plugin
+                    .transport
+                    .advertises_events_extension()
+                    .or_else(|| {
+                        *plugin
+                            .events_supported
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                    })
+                    .unwrap_or(false),
+            last_error: plugin
+                .transport
+                .last_error()
+                .or_else(|| {
+                    tools
+                        .discovery_failed
+                        .then_some("MCP tool discovery failed")
+                })
+                .map(str::to_owned),
+        }
+    }
+
+    pub(crate) async fn probe(&self, id: &str) {
+        if let Some(plugin) = self.plugin(id) {
+            let result =
+                tokio::time::timeout(Duration::from_secs(8), self.discover_tools(id)).await;
+            if result.is_err() {
+                plugin
+                    .health
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .discovery_failed = true;
+            }
+        }
+    }
+
+    pub(crate) async fn publish_health(&self, store: &crate::store::StateStore, id: &str) {
+        let mut published = self.published_health.lock().await;
+        let health = self.health(id);
+        if published.get(id) == Some(&health) {
+            return;
+        }
+        let event = feno_protocol::ui_api::UiSseEvent::PluginHealthChanged {
+            id: id.to_owned(),
+            connected: health.connected,
+            tools_count: health.tools_count,
+            schema_tokens: health.schema_tokens,
+            events_supported: health.events_supported,
+            last_error: health.last_error.clone(),
+        };
+        if store.append_ui_event(None, None, event).await.is_ok() {
+            published.insert(id.to_owned(), health);
+        } else {
+            warn!("Could not persist plugin health event");
+        }
+    }
+
+    /// Observe crashes and lazy reconnects without initiating RPCs or starting idle plugins.
+    pub async fn watch_health(
+        &self,
+        store: &crate::store::StateStore,
+        shutdown: CancellationToken,
+    ) {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                _ = tick.tick() => {
+                    for id in self.snapshot().into_keys() {
+                        self.publish_health(store, &id).await;
+                    }
+                }
+            }
+        }
+    }
+
     /// Discovers raw tools from `plugin_id` via `tools/list` (following `nextCursor` pagination
     /// up to `MAX_TOOLS_LIST_PAGES`) and caches the canonicalized schemas for `schema_cache_ttl_sec`.
     pub async fn discover_tools(&self, plugin_id: &str) -> Result<Vec<DiscoveredMcpTool>> {
         let plugin = self
-            .plugins
-            .get(plugin_id)
+            .plugin(plugin_id)
             .ok_or_else(|| anyhow!("unknown MCP plugin '{plugin_id}'"))?;
 
+        Self::discover_registered_tools(plugin_id, &plugin).await
+    }
+
+    async fn discover_registered_tools(
+        plugin_id: &str,
+        plugin: &RegisteredPlugin,
+    ) -> Result<Vec<DiscoveredMcpTool>> {
+        let result = Self::list_tools(plugin_id, plugin).await;
+        let mut health = plugin.health.lock().unwrap_or_else(|e| e.into_inner());
+        match &result {
+            Ok(tools) => {
+                health.count = tools.len();
+                health.schema_tokens = tools
+                    .iter()
+                    .map(|tool| {
+                        tool.name.len()
+                            + tool.description.len()
+                            + tool.input_schema.to_string().len()
+                    })
+                    .sum::<usize>()
+                    .div_ceil(4);
+                health.discovery_failed = false;
+            }
+            Err(_) => health.discovery_failed = true,
+        }
+        result
+    }
+
+    async fn list_tools(
+        plugin_id: &str,
+        plugin: &RegisteredPlugin,
+    ) -> Result<Vec<DiscoveredMcpTool>> {
         let ttl = Duration::from_secs(plugin.cfg.schema_cache_ttl_sec);
         if !ttl.is_zero()
             && let Some(cached) = plugin
@@ -511,6 +844,10 @@ impl McpPluginManager {
             }
         }
 
+        let plugin = self
+            .plugin(plugin_id)
+            .ok_or_else(|| anyhow!("unknown MCP plugin '{plugin_id}'"))?;
+
         if mode == RunMode::Readonly {
             let allowed_by_glob = if att.readonly_tools.is_empty() {
                 false
@@ -525,7 +862,7 @@ impl McpPluginManager {
                     );
                 }
 
-                let discovered = self.discover_tools(plugin_id).await?;
+                let discovered = Self::discover_registered_tools(plugin_id, &plugin).await?;
                 let hint_ok = discovered
                     .iter()
                     .find(|t| t.name == remote_name)
@@ -537,11 +874,6 @@ impl McpPluginManager {
                 }
             }
         }
-
-        let plugin = self
-            .plugins
-            .get(plugin_id)
-            .ok_or_else(|| anyhow!("unknown MCP plugin '{plugin_id}'"))?;
 
         let arguments = if args.is_null() {
             json!({})
@@ -592,8 +924,7 @@ impl McpPluginManager {
         }
 
         let plugin = self
-            .plugins
-            .get(plugin_id)
+            .plugin(plugin_id)
             .ok_or_else(|| anyhow!("unknown MCP plugin '{plugin_id}'"))?;
 
         let arguments =
@@ -616,7 +947,7 @@ impl McpPluginManager {
     }
 
     pub async fn shutdown(&self) {
-        for (plugin_id, plugin) in &self.plugins {
+        for (plugin_id, plugin) in self.snapshot() {
             if let Err(err) = plugin.transport.shutdown().await {
                 warn!(
                     plugin = %plugin_id,

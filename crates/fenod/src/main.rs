@@ -80,10 +80,10 @@ async fn main() -> Result<()> {
     let podman_croft = Arc::new(PodmanCroftManager::from_config(&cfg)?);
     let croft: Arc<dyn CroftManager> = podman_croft.clone();
     let scm: Arc<dyn ScmProvider> = Arc::new(MultiForgeScmProvider::new(http_client.clone()));
-    let mcp_plugins = Arc::new(McpPluginManager::from_configs(
-        &cfg.mcp_plugins,
-        http_client.clone(),
-    )?);
+    let mcp_plugins = Arc::new(
+        McpPluginManager::from_configs(&cfg.mcp_plugins, http_client.clone())?
+            .with_control_paths(config_path.clone(), store.platform_paths())?,
+    );
     let tool_router: Arc<dyn ToolRouter> = Arc::new(
         HostAndCroftToolRouter::from_config(
             store.clone(),
@@ -180,13 +180,20 @@ async fn main() -> Result<()> {
         )
         .with_chat_coordinator(Arc::clone(&chat_coordinator))
         .with_mcp_event_supervisor(Arc::clone(&mcp_event_supervisor))
-        .with_routine_engine(Arc::clone(&routine_engine)),
+        .with_routine_engine(Arc::clone(&routine_engine))
+        .with_token_budgets(&cfg),
     );
 
     let control_handles =
         serve_control_plane(&cfg.daemon, control_state, shutdown.clone()).await?;
     let chat_handles = chat_coordinator.spawn(shutdown.clone());
     let routine_handles = routine_engine.spawn(shutdown.clone())?;
+    let plugin_health = {
+        let manager = Arc::clone(&mcp_plugins);
+        let store = store.clone();
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { manager.watch_health(&store, shutdown).await })
+    };
     let scheduler_handles = spawn_ingress_schedulers(
         &cfg,
         store,
@@ -241,6 +248,7 @@ async fn main() -> Result<()> {
     }
 
     mcp_event_supervisor.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), plugin_health).await;
     mcp_plugins.shutdown().await;
 
     if let Err(err) = podman_croft.shutdown().await {

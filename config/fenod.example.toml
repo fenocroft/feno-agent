@@ -5,8 +5,10 @@
 # worktree_dir = "~/.local/share/feno/worktrees"
 # socket_dir = "$XDG_RUNTIME_DIR/feno"
 # control_unix_socket = "$XDG_RUNTIME_DIR/feno/control.sock"
-# control_tcp_bind = "127.0.0.1:8420"        # Optional; requires control_bearer_token_env if non-loopback
-# control_bearer_token_env = "FENOD_CONTROL_TOKEN"
+# control_tcp_bind = "127.0.0.1:9470"        # Optional; create a PAT via the Unix socket before starting TCP
+# control_bearer_token_env = "FENOD_CONTROL_TOKEN" # Optional legacy admin credential
+## Run `feno token create desktop --role admin` on the local socket and restart fenod.
+## If terminating HTTPS at a reverse proxy, forward to TCP with the public Host and X-Forwarded-Proto: https.
 # webhook_secret_env = "FENOD_WEBHOOK_SECRET" # Optional HMAC/token secret for POST /v1/webhooks/{github|forgejo|gitea|gitlab}
 public_webhook_base_url = ""                 # Optional public HTTPS URL (e.g. Tailscale Funnel / Cloudflare Tunnel) for SEP-3415 /v1/mcp-webhooks/*; empty = NAT-first outbound push/poll
 # routines_dir = "~/.config/feno/routines"   # Defaults to routines/ under the platform config directory.

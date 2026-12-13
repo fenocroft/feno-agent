@@ -246,6 +246,7 @@ async fn handle_get_routine(
     };
 
     Json(RoutineDetailResponse {
+        pending_batches: vec![],
         summary: r.summary.clone(),
         triggers: r.triggers.clone(),
         filter: r.filter.clone(),

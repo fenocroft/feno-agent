@@ -19,6 +19,7 @@ repository = "https://github.com/fenocroft/feno-agent"
 feno-protocol = { path = "crates/feno-protocol" }
 
 anyhow = "1.0"
+argon2 = "0.5"
 async-trait = "0.1"
 axum = "0.8.9"
 base64 = "0.22"
@@ -38,14 +39,17 @@ hyper-util = { version = "0.1.22", features = ["client", "client-legacy", "http1
 libc = "0.2"
 notify = "9.0.0"
 rand = "0.9"
+rand_08 = { package = "rand", version = "0.8" }
 ratatui = "0.30.2"
 regex = "1.13"
 reqwest = { version = "0.13.5", features = ["json", "stream"] }
+rust-embed = { version = "8", features = ["mime-guess"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "sqlite"] }
 subtle = "2.6"
+tar = { version = "0.4", default-features = false }
 tempfile = "3.20"
 thiserror = "2.0"
 tokio = { version = "1.45", features = ["full"] }
@@ -53,6 +57,7 @@ tokio-stream = { version = "0.1.19", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["codec", "io", "rt"] }
 tokio-vsock = "0.7.3"
 toml = "0.8"
+toml_edit = "0.22"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
@@ -63,3 +68,4 @@ tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"
 ulid = { version = "1.2", features = ["serde"] }
 wiremock = "0.6.5"
+zstd = "0.13"

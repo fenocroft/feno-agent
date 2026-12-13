@@ -87,6 +87,23 @@ pub struct GlobPolicyEvaluator {
     deny: GlobSet,
 }
 
+struct LivePluginPolicy {
+    agent_id: String,
+    manager: Arc<McpPluginManager>,
+    base: Arc<dyn PolicyEvaluator>,
+}
+
+impl PolicyEvaluator for LivePluginPolicy {
+    fn evaluate(&self, mode: RunMode, tool_name: &str, args: &Value) -> (PolicyDecision, String) {
+        if tool_name.starts_with("mcp.")
+            && let Some(policy) = self.manager.agent_policy(&self.agent_id)
+        {
+            return policy.evaluate(mode, tool_name, args);
+        }
+        self.base.evaluate(mode, tool_name, args)
+    }
+}
+
 impl GlobPolicyEvaluator {
     pub fn from_config(cfg: &PolicyConfig) -> Result<Self> {
         Ok(Self {
@@ -1578,6 +1595,21 @@ impl HostAndCroftToolRouter {
 
 #[async_trait]
 impl ToolRouter for HostAndCroftToolRouter {
+    fn bind_agent_policy(
+        &self,
+        agent_id: &str,
+        base: Arc<dyn PolicyEvaluator>,
+    ) -> Arc<dyn PolicyEvaluator> {
+        let Some(manager) = self.mcp_plugins.clone() else {
+            return base;
+        };
+        Arc::new(LivePluginPolicy {
+            agent_id: agent_id.to_owned(),
+            manager,
+            base,
+        })
+    }
+
     async fn tool_specs(&self, agent_id: &str, mode: RunMode) -> Result<Vec<ToolSpec>> {
         let guest_specs = self.croft.list_tools(agent_id, mode).await?;
         let mut host_specs = host_tool_specs(mode);
@@ -1585,8 +1617,9 @@ impl ToolRouter for HostAndCroftToolRouter {
         let mut mcp_specs = Vec::new();
         let mut has_events_capable = false;
         if let Some(ref mgr) = self.mcp_plugins {
-            if let Some(attachments) = self.agent_mcp.get(agent_id) {
-                for att in attachments {
+            if let Some(configured) = self.agent_mcp.get(agent_id) {
+                let attachments = mgr.agent_attachments(agent_id, configured);
+                for att in &attachments {
                     match mgr
                         .tool_specs_for_agent(std::slice::from_ref(att), mode)
                         .await
@@ -1602,7 +1635,7 @@ impl ToolRouter for HostAndCroftToolRouter {
                         }
                     }
                 }
-                if mgr.agent_has_events_capable_plugin(attachments).await {
+                if mgr.agent_has_events_capable_plugin(&attachments).await {
                     has_events_capable = true;
                 }
             }
@@ -1700,8 +1733,9 @@ impl ToolRouter for HostAndCroftToolRouter {
                     .get(&ctx.agent_id)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
+                let attachments = mgr.agent_attachments(&ctx.agent_id, attachments);
                 let out = mgr
-                    .dispatch(attachments, ctx.mode, tool_name, args)
+                    .dispatch(&attachments, ctx.mode, tool_name, args)
                     .await?;
                 if out.is_error {
                     let err_msg = format!("MCP_TOOL_ERROR ({tool_name}): {}", out.content);

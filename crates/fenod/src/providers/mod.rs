@@ -350,6 +350,16 @@ pub fn build_provider_registry(
     cfg: &FenoConfig,
     client: Client,
 ) -> Result<HashMap<String, Arc<dyn ModelProvider>>> {
+    build_provider_registry_with_secrets(cfg, client, &std::collections::BTreeMap::new())
+}
+
+/// Same as `build_provider_registry`, resolving each provider's `api_key_env` from `secrets`
+/// (`secrets.env`) first before falling back to process environment variables.
+pub fn build_provider_registry_with_secrets(
+    cfg: &FenoConfig,
+    client: Client,
+    secrets: &std::collections::BTreeMap<String, String>,
+) -> Result<HashMap<String, Arc<dyn ModelProvider>>> {
     let mut provider_semaphores: HashMap<String, Arc<Semaphore>> =
         HashMap::with_capacity(cfg.providers.len());
     for (prov_name, prov_cfg) in &cfg.providers {
@@ -377,13 +387,7 @@ pub fn build_provider_registry(
             .expect("semaphore initialized for every provider")
             .clone();
 
-        let api_key = if prov_cfg.api_key_env.trim().is_empty() {
-            None
-        } else {
-            std::env::var(prov_cfg.api_key_env.trim())
-                .ok()
-                .filter(|v| !v.is_empty())
-        };
+        let api_key = crate::mcp_host::secrets::resolve_value(secrets, &prov_cfg.api_key_env);
 
         let inner: Arc<dyn ModelProvider> = match prov_cfg.protocol {
             ProviderProtocol::OpenaiChat => Arc::new(OpenAiProvider::new_chat(

@@ -25,15 +25,17 @@ Both interfaces need a running `fenod`. If you're setting up your first agent, f
 
 ### Browser on the daemon host
 
-1. Install FenoCroft on a supported Linux host, configure an agent and model, and start `fenod` as your normal user as described in the [Quickstart](@/docs/quickstart.md).
-2. On that host, create a token over the local socket. Copy the token when shown; listing tokens later shows metadata, not the secret:
+1. Install FenoCroft on a supported Linux host as described in the [Quickstart](@/docs/quickstart.md).
+2. Run a single command as your regular user to bootstrap minimal config (if needed), start `fenod.service`, enable loopback TCP (`127.0.0.1:9470`), and mint a scoped browser token:
 
    ```sh
-   feno token create laptop --role approver --expires-in 24h
+   feno ui
    ```
 
-3. In `~/.config/feno/fenod.toml`, add `control_tcp_bind = "127.0.0.1:9470"` under `[daemon]` and restart the daemon. On that host, enter `http://127.0.0.1:9470/` in your browser’s address bar. Even loopback TCP requires authentication.
-4. Enter the token in **Access token** and select **Sign in**.
+   Pass `--role approver`, `--bind 127.0.0.1:9470`, or `--open` as needed. Open the printed pairing URL (`http://127.0.0.1:9470/#token=...`) in your browser and click **Sign in**.
+3. On a fresh daemon, the UI prompts you with the **Setup wizard** to run live host diagnostics, test and save an AI model provider (API keys are stored write-only in `secrets.env`), and create your first agent.
+
+If you prefer manual setup, configure `control_tcp_bind = "127.0.0.1:9470"` under `[daemon]` (or toggle it under **Settings → Daemon & network**), mint a token with `feno token create laptop --role approver --expires-in 24h`, restart `fenod`, and open `http://127.0.0.1:9470/`. Even loopback TCP requires authentication.
 
 Tagged Linux agent releases embed the matching UI. A source build without the UI bundle serves a minimal status page instead. To build the full interface with sibling checkouts, use Node 24+, pnpm 10.32.1 and Rust:
 
@@ -51,7 +53,7 @@ Place the daemon behind a trusted HTTPS reverse proxy; preserve `Host`, set `X-F
 
 With the FenoCroft package repository configured, run `sudo apt install feno-desktop` on Debian or Ubuntu, or `sudo dnf install feno-desktop` on Fedora. You can also download an amd64 or arm64 Linux package from [feno-ui releases](https://github.com/fenocroft/feno-ui/releases). For source builds, see [feno-ui](https://github.com/fenocroft/feno-ui).
 
-Launch `feno-desktop` and use **Manage connections**. For a local daemon running as your user, choose **Local socket**; automatic discovery uses `$XDG_RUNTIME_DIR/feno/control.sock`. For a remote daemon, you can skip running a daemon on your desktop.
+Launch `feno-desktop`. If `fenod` is installed locally but not yet running, click **Start local daemon** on the welcome screen to bootstrap minimal config, enable `fenod.service`, and connect automatically over `$XDG_RUNTIME_DIR/feno/control.sock`. For a remote daemon, click **Manage connections** to add an SSH or HTTPS profile—you do not need a daemon running on your desktop.
 
 The Flatpak uses the SSH agent and reads the host's `~/.ssh/config` and `~/.ssh/known_hosts`, not arbitrary private keys or SSH Include files. Use a native package if your SSH setup depends on those files.
 
@@ -122,7 +124,14 @@ Open **Plugins** to inspect **Agent context budgets** and search the **Plugin ca
 
 ### Settings and credentials
 
-In **Daemon settings**, an administrator can open **Secrets vault** to set or rotate a configured secret. Values are write-only: do not expect to retrieve them after saving. Under **Access tokens**, an administrator in the browser can create a named token with an appropriate role, copy it when displayed, and securely deliver it to its intended user. For an expiry, use the CLI `--expires-in` option shown above. Revoke a compromised or unneeded token using its **Revoke** control and confirmation. These credentials belong to the selected daemon, not all desktop connections.
+In **Daemon settings**, an administrator can configure the daemon without editing `fenod.toml` by hand:
+
+- **Overview & doctor:** inspect daemon version, platform, and live host diagnostics (`git`, `rg`, `bwrap`, `podman`, `krun`, `feno-croft`, providers, and routines), launch the **Setup wizard**, or restart a systemd-supervised daemon when bind settings change.
+- **Providers & models:** add, edit, or test AI providers (Ollama, vLLM, llama.cpp, Anthropic, OpenAI, or custom endpoints), discover models automatically, store write-only API keys in `secrets.env`, and manage model profiles. Changes hot-reload live.
+- **Agents & repos:** create or edit agents, assign gate/worker/escalation models, configure croft backends and network egress modes, edit system prompts, adjust tool approval globs, and attach Git repositories. Changes hot-reload live.
+- **Daemon & network:** toggle the embedded browser UI TCP listener (`127.0.0.1:9470`), configure webhook URLs and routines directory, and manage chat approval RBAC (`approvers`, `steerers`, `viewers`).
+- **Secrets vault:** set or rotate write-only secrets for AI providers, repositories, webhooks, and enabled MCP plugins. Values are write-only: do not expect to retrieve them after saving.
+- **Access tokens:** in the browser, create a named token with an appropriate role, copy it or scan its pairing QR code, and revoke compromised or unneeded tokens. For an expiry, use the CLI `--expires-in` option. These credentials belong to the selected daemon, not all desktop connections.
 
 ## Troubleshooting
 

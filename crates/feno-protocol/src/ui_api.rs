@@ -43,6 +43,17 @@ pub struct DaemonInfo {
     pub pending_approvals_count: usize,
     #[ts(type = "Record<string, AgentTokenBudget>")]
     pub token_budgets_per_agent: BTreeMap<String, AgentTokenBudget>,
+    #[serde(default)]
+    pub setup_needed: bool,
+    #[serde(default)]
+    pub restart_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub control_tcp_bind: Option<String>,
+    #[serde(default)]
+    pub tcp_listening: bool,
+    #[serde(default)]
+    pub supervised: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -505,6 +516,8 @@ pub struct SecretStatus {
     pub configured: bool,
     #[ts(as = "Option<f64>")]
     pub updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, TS)]
@@ -613,6 +626,8 @@ pub enum UiSseEvent {
         agent_id: Option<String>,
         memory_id: String,
     },
+    #[serde(rename = "config.updated")]
+    ConfigUpdated { restart_required: bool },
     #[serde(rename = "resync_required")]
     ResyncRequired {},
 }
@@ -631,6 +646,264 @@ pub struct ApprovalChange {
     pub run_id: String,
     pub agent_id: String,
     pub approval: ApprovalItem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DoctorCheckStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DoctorCheckItem {
+    pub name: String,
+    pub status: DoctorCheckStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DoctorResponse {
+    pub ok: bool,
+    pub recommended_croft_kind: String,
+    pub checks: Vec<DoctorCheckItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DaemonSettingsDto {
+    pub config_path: String,
+    pub control_unix_socket: String,
+    pub control_tcp_bind: Option<String>,
+    pub control_bearer_token_env: Option<String>,
+    pub webhook_secret_env: Option<String>,
+    pub public_webhook_base_url: Option<String>,
+    pub routines_dir: Option<String>,
+    pub state_db: String,
+    pub mirror_dir: String,
+    pub worktree_dir: String,
+    pub socket_dir: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UpdateDaemonSettingsRequest {
+    #[serde(default)]
+    pub control_tcp_bind: Option<String>,
+    #[serde(default)]
+    pub public_webhook_base_url: Option<String>,
+    #[serde(default)]
+    pub webhook_secret_env: Option<String>,
+    #[serde(default)]
+    pub routines_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderSummaryDto {
+    pub id: String,
+    pub protocol: String,
+    pub base_url: String,
+    pub api_key_env: String,
+    pub api_key_configured: bool,
+    pub max_concurrency: usize,
+    pub enable_explicit_cache_breakpoints: bool,
+    #[ts(type = "Record<string, string>")]
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UpsertProviderRequest {
+    pub protocol: String,
+    pub base_url: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_concurrency: Option<usize>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub enable_explicit_cache_breakpoints: Option<bool>,
+    #[serde(default)]
+    #[ts(type = "Record<string, string>", optional)]
+    pub extra_headers: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TestProviderRequest {
+    #[serde(default)]
+    #[ts(optional)]
+    pub provider_id: Option<String>,
+    pub protocol: String,
+    pub base_url: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub api_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct TestProviderResponse {
+    pub reachable: bool,
+    pub status_code: Option<u16>,
+    #[ts(type = "number")]
+    pub latency_ms: u64,
+    pub models: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ModelProfileDto {
+    pub id: String,
+    pub provider: String,
+    pub model: String,
+    #[ts(type = "number")]
+    pub max_context_tokens: i64,
+    pub max_output_tokens: u32,
+    pub temperature: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct UpsertModelProfileRequest {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    #[ts(type = "number", optional)]
+    pub max_context_tokens: Option<i64>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub temperature: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RepoConfigDto {
+    pub id: String,
+    pub remote: String,
+    #[serde(default)]
+    pub watch_branches: Vec<String>,
+    #[serde(default)]
+    pub docs_globs: Vec<String>,
+    #[serde(default)]
+    pub scm_kind: Option<String>,
+    #[serde(default)]
+    pub scm_api_base_url: Option<String>,
+    #[serde(default)]
+    pub scm_token_env: Option<String>,
+    #[serde(default)]
+    pub webhook_secret_env: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AgentConfigDto {
+    pub id: String,
+    pub gate_model: String,
+    pub worker_model: String,
+    pub compactor_model: Option<String>,
+    pub escalation_model: Option<String>,
+    pub system_prompt_file: String,
+    pub system_prompt: String,
+    pub croft_kind: String,
+    pub croft_image: String,
+    pub network_mode: String,
+    pub allow_domains: Vec<String>,
+    pub max_ephemeral_workers: usize,
+    pub heartbeat_interval: String,
+    pub max_steps_per_wake: usize,
+    pub skills: Vec<String>,
+    pub allow_repo_skills: bool,
+    pub autonomous_tools: Vec<String>,
+    pub require_approval_tools: Vec<String>,
+    pub deny_tools: Vec<String>,
+    pub repos: Vec<RepoConfigDto>,
+    pub mcp_plugins: Vec<String>,
+    pub announce_channels: Vec<String>,
+    pub mention_approvers_on_gate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct UpsertAgentRequest {
+    pub gate_model: String,
+    pub worker_model: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub compactor_model: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub escalation_model: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub system_prompt: Option<String>,
+    pub croft_kind: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub croft_image: Option<String>,
+    pub network_mode: String,
+    #[serde(default)]
+    pub allow_domains: Vec<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_ephemeral_workers: Option<usize>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub heartbeat_interval: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub max_steps_per_wake: Option<usize>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub allow_repo_skills: Option<bool>,
+    #[serde(default)]
+    pub autonomous_tools: Vec<String>,
+    #[serde(default)]
+    pub require_approval_tools: Vec<String>,
+    #[serde(default)]
+    pub deny_tools: Vec<String>,
+    #[serde(default)]
+    pub repos: Vec<RepoConfigDto>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub announce_channels: Option<Vec<String>>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub mention_approvers_on_gate: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ChatSettingsDto {
+    #[ts(type = "number")]
+    pub status_edit_interval_ms: u64,
+    pub diff_preview_max_chars: usize,
+    pub approvers: Vec<String>,
+    pub steerers: Vec<String>,
+    pub viewers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct DaemonConfigResponse {
+    pub daemon: DaemonSettingsDto,
+    pub providers: Vec<ProviderSummaryDto>,
+    pub models: Vec<ModelProfileDto>,
+    pub agents: Vec<AgentConfigDto>,
+    pub chat: ChatSettingsDto,
+    pub setup_needed: bool,
+    pub restart_required: bool,
+    pub supervised: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct RestartDaemonResponse {
+    pub restarting: bool,
+    pub supervised: bool,
+    pub message: String,
 }
 
 #[cfg(test)]
@@ -702,6 +975,7 @@ mod tests {
             key: "FENO_GITHUB_TOKEN".to_owned(),
             configured: true,
             updated_at: None,
+            sources: Vec::new(),
         };
         assert_eq!(
             serde_json::to_value(status).unwrap(),

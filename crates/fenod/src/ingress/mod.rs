@@ -11,7 +11,7 @@ use feno_protocol::{
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
 };
 use thiserror::Error;
 use tokio::sync::Notify;
@@ -32,28 +32,31 @@ pub enum IngressError {
     Internal(#[from] anyhow::Error),
 }
 
+#[derive(Clone)]
 struct AgentIngressSlot {
     config: AgentConfig,
     system_context_hint: String,
     gate_model: Arc<dyn ModelProvider>,
 }
 
-pub struct IngressEngine {
-    store: StateStore,
+struct IngressSnapshot {
     agents: HashMap<String, AgentIngressSlot>,
     agent_order: Vec<String>,
     daemon_webhook_secret_env: Option<String>,
+}
+
+pub struct IngressEngine {
+    store: StateStore,
+    snapshot: StdRwLock<IngressSnapshot>,
     routine_engine: StdMutex<Option<Arc<RoutineEngine>>>,
     wake_signal: Arc<Notify>,
 }
 
 impl IngressEngine {
-    pub fn new(
-        store: StateStore,
+    fn build_slots(
         agents: &[AgentConfig],
-        gate_models: HashMap<String, Arc<dyn ModelProvider>>,
-        wake_signal: Arc<Notify>,
-    ) -> Result<Self> {
+        gate_models: &HashMap<String, Arc<dyn ModelProvider>>,
+    ) -> Result<(HashMap<String, AgentIngressSlot>, Vec<String>)> {
         let mut slots = HashMap::with_capacity(agents.len());
         let mut agent_order = Vec::with_capacity(agents.len());
         for agent in agents {
@@ -76,15 +79,57 @@ impl IngressEngine {
                 },
             );
         }
+        Ok((slots, agent_order))
+    }
 
+    pub fn new(
+        store: StateStore,
+        agents: &[AgentConfig],
+        gate_models: HashMap<String, Arc<dyn ModelProvider>>,
+        wake_signal: Arc<Notify>,
+    ) -> Result<Self> {
+        let (slots, agent_order) = Self::build_slots(agents, &gate_models)?;
         Ok(Self {
             store,
-            agents: slots,
-            agent_order,
-            daemon_webhook_secret_env: None,
+            snapshot: StdRwLock::new(IngressSnapshot {
+                agents: slots,
+                agent_order,
+                daemon_webhook_secret_env: None,
+            }),
             routine_engine: StdMutex::new(None),
             wake_signal,
         })
+    }
+
+    pub fn reload_config(
+        &self,
+        cfg: &FenoConfig,
+        providers: &HashMap<String, Arc<dyn ModelProvider>>,
+    ) -> Result<()> {
+        let mut gate_models = HashMap::with_capacity(cfg.agents.len());
+        for agent in &cfg.agents {
+            let prov = providers.get(&agent.gate_model).cloned().ok_or_else(|| {
+                anyhow!(
+                    "agent '{}' gate_model '{}' missing from provider registry",
+                    agent.id,
+                    agent.gate_model
+                )
+            })?;
+            gate_models.insert(agent.id.clone(), prov);
+        }
+        let (slots, agent_order) = Self::build_slots(&cfg.agents, &gate_models)?;
+        let daemon_webhook_secret_env = cfg
+            .daemon
+            .webhook_secret_env
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self.snapshot.write().unwrap() = IngressSnapshot {
+            agents: slots,
+            agent_order,
+            daemon_webhook_secret_env,
+        };
+        Ok(())
     }
 
     pub fn from_config(
@@ -108,15 +153,19 @@ impl IngressEngine {
             .with_daemon_webhook_secret_env(cfg.daemon.webhook_secret_env.clone()))
     }
 
-    pub fn with_daemon_webhook_secret_env(mut self, env_var: Option<String>) -> Self {
-        self.daemon_webhook_secret_env = env_var
+    pub fn with_daemon_webhook_secret_env(self, env_var: Option<String>) -> Self {
+        self.snapshot.write().unwrap().daemon_webhook_secret_env = env_var
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         self
     }
 
-    pub fn daemon_webhook_secret_env(&self) -> Option<&str> {
-        self.daemon_webhook_secret_env.as_deref()
+    pub fn daemon_webhook_secret_env(&self) -> Option<String> {
+        self.snapshot
+            .read()
+            .unwrap()
+            .daemon_webhook_secret_env
+            .clone()
     }
 
     pub fn attach_routine_engine(&self, engine: Arc<RoutineEngine>) {
@@ -152,14 +201,23 @@ impl IngressEngine {
             .await
     }
 
-    pub fn agent_config(&self, agent_id: &str) -> Option<&AgentConfig> {
-        self.agents.get(agent_id).map(|slot| &slot.config)
+    pub fn agent_config(&self, agent_id: &str) -> Option<AgentConfig> {
+        self.snapshot
+            .read()
+            .unwrap()
+            .agents
+            .get(agent_id)
+            .map(|slot| slot.config.clone())
     }
 
-    pub fn agent_configs(&self) -> impl Iterator<Item = &AgentConfig> {
-        self.agent_order
+    pub fn agent_configs(&self) -> std::vec::IntoIter<AgentConfig> {
+        let guard = self.snapshot.read().unwrap();
+        let list: Vec<AgentConfig> = guard
+            .agent_order
             .iter()
-            .filter_map(|id| self.agents.get(id).map(|slot| &slot.config))
+            .filter_map(|id| guard.agents.get(id).map(|slot| slot.config.clone()))
+            .collect();
+        list.into_iter()
     }
 
     pub async fn ingest_event(
@@ -175,8 +233,12 @@ impl IngressEngine {
         trusted_origin: bool,
     ) -> std::result::Result<PostEventResponse, IngressError> {
         let slot = self
+            .snapshot
+            .read()
+            .unwrap()
             .agents
             .get(&req.agent_id)
+            .cloned()
             .ok_or_else(|| IngressError::UnknownAgent(req.agent_id.clone()))?;
 
         let source = if req.source.trim().is_empty() {
@@ -263,7 +325,7 @@ impl IngressEngine {
         // Background Triage Gate path (`req.mode == None`).
         let run_id = self
             .triage_stored_event(
-                slot,
+                &slot,
                 &event_id,
                 &source,
                 req.goal.as_deref(),
@@ -283,7 +345,7 @@ impl IngressEngine {
         let pending = self.store.list_pending_events(None, 100).await?;
         let mut processed = 0;
         for ev in pending {
-            let Some(slot) = self.agents.get(&ev.agent_id) else {
+            let Some(slot) = self.snapshot.read().unwrap().agents.get(&ev.agent_id).cloned() else {
                 warn!(
                     event_id = %ev.id,
                     agent_id = %ev.agent_id,
@@ -294,7 +356,7 @@ impl IngressEngine {
             let payload: Value =
                 serde_json::from_str(&ev.payload_json).unwrap_or(Value::String(ev.payload_json));
             if let Err(err) = self
-                .triage_stored_event(slot, &ev.id, &ev.source, None, &payload)
+                .triage_stored_event(&slot, &ev.id, &ev.source, None, &payload)
                 .await
             {
                 warn!(event_id = %ev.id, error = ?err, "Failed recovering pending triage event");
@@ -314,7 +376,7 @@ impl IngressEngine {
         if ev.triage_status != "PENDING" {
             return Ok(None);
         }
-        let Some(slot) = self.agents.get(&ev.agent_id) else {
+        let Some(slot) = self.snapshot.read().unwrap().agents.get(&ev.agent_id).cloned() else {
             warn!(
                 event_id = %ev.id,
                 agent_id = %ev.agent_id,
@@ -324,7 +386,7 @@ impl IngressEngine {
         };
         let payload: Value =
             serde_json::from_str(&ev.payload_json).unwrap_or(Value::String(ev.payload_json));
-        self.triage_stored_event(slot, &ev.id, &ev.source, None, &payload)
+        self.triage_stored_event(&slot, &ev.id, &ev.source, None, &payload)
             .await
     }
 

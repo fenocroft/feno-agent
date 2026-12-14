@@ -25,7 +25,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, RwLock as StdRwLock},
     time::Duration,
 };
 use tokio::process::Command;
@@ -592,13 +592,35 @@ fn read_non_empty_env(var_name: &str) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct MultiForgeScmProvider {
     client: Client,
+    secrets_path: Option<PathBuf>,
 }
 
 pub type GitHubScmProvider = MultiForgeScmProvider;
 
 impl MultiForgeScmProvider {
     pub fn new(client: Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            secrets_path: None,
+        }
+    }
+
+    pub fn with_secrets_path(mut self, path: PathBuf) -> Self {
+        self.secrets_path = Some(path);
+        self
+    }
+
+    fn read_token(&self, var_name: &str) -> Option<String> {
+        if let Some(path) = &self.secrets_path
+            && let Ok(file) = crate::mcp_host::secrets::read(path)
+            && let Some(val) = file.values.get(var_name.trim())
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        read_non_empty_env(var_name)
     }
 
     async fn open_github_pr(&self, spec: &PullRequestSpec, parsed: &ParsedRemoteRepo) -> Result<String> {
@@ -609,7 +631,7 @@ impl MultiForgeScmProvider {
             .filter(|s| !s.is_empty())
             .unwrap_or("GITHUB_TOKEN");
 
-        let token = read_non_empty_env(token_env).ok_or_else(|| {
+        let token = self.read_token(token_env).ok_or_else(|| {
             anyhow!("SCM token environment variable '{token_env}' is not set or empty on host")
         })?;
 
@@ -679,12 +701,12 @@ impl MultiForgeScmProvider {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            read_non_empty_env(explicit_env).ok_or_else(|| {
+            self.read_token(explicit_env).ok_or_else(|| {
                 anyhow!("SCM token environment variable '{explicit_env}' is not set or empty on host")
             })?
         } else {
-            read_non_empty_env("FORGEJO_TOKEN")
-                .or_else(|| read_non_empty_env("GITEA_TOKEN"))
+            self.read_token("FORGEJO_TOKEN")
+                .or_else(|| self.read_token("GITEA_TOKEN"))
                 .ok_or_else(|| {
                     anyhow!(
                         "SCM token environment variable 'FORGEJO_TOKEN' (or 'GITEA_TOKEN') is not set or empty on host"
@@ -767,7 +789,7 @@ impl MultiForgeScmProvider {
             .filter(|s| !s.is_empty())
             .unwrap_or("GITLAB_TOKEN");
 
-        let token = read_non_empty_env(token_env).ok_or_else(|| {
+        let token = self.read_token(token_env).ok_or_else(|| {
             anyhow!("SCM token environment variable '{token_env}' is not set or empty on host")
         })?;
 
@@ -1116,29 +1138,15 @@ pub fn host_tool_specs(mode: RunMode) -> Vec<ToolSpec> {
     canonicalize_tool_specs(specs)
 }
 
-pub struct HostAndCroftToolRouter {
-    store: StateStore,
-    context: Arc<dyn ContextProvider>,
-    croft: Arc<dyn CroftManager>,
-    scm: Arc<dyn ScmProvider>,
-    workspace_root: PathBuf,
+struct ToolRouterAgents {
     agent_repos: HashMap<String, Vec<RepoConfig>>,
     agents: Vec<AgentConfig>,
     agent_mcp: HashMap<String, Vec<AgentMcpAttachment>>,
     agent_event_plugins: HashMap<String, Vec<String>>,
-    mcp_plugins: Option<Arc<McpPluginManager>>,
-    allowed_protected_branches: HashMap<String, HashSet<String>>,
 }
 
-impl HostAndCroftToolRouter {
-    pub fn new(
-        store: StateStore,
-        context: Arc<dyn ContextProvider>,
-        croft: Arc<dyn CroftManager>,
-        scm: Arc<dyn ScmProvider>,
-        workspace_root: PathBuf,
-        agents: &[AgentConfig],
-    ) -> Self {
+impl ToolRouterAgents {
+    fn from_agents(agents: &[AgentConfig]) -> Self {
         let mut agent_repos = HashMap::with_capacity(agents.len());
         let mut agent_mcp = HashMap::with_capacity(agents.len());
         let mut agent_event_plugins = HashMap::with_capacity(agents.len());
@@ -1152,18 +1160,48 @@ impl HostAndCroftToolRouter {
             agent_event_plugins.insert(agent.id.clone(), ev_plugins);
         }
         Self {
+            agent_repos,
+            agents: agents.to_vec(),
+            agent_mcp,
+            agent_event_plugins,
+        }
+    }
+}
+
+pub struct HostAndCroftToolRouter {
+    store: StateStore,
+    context: Arc<dyn ContextProvider>,
+    croft: Arc<dyn CroftManager>,
+    scm: Arc<dyn ScmProvider>,
+    workspace_root: PathBuf,
+    state: StdRwLock<ToolRouterAgents>,
+    mcp_plugins: Option<Arc<McpPluginManager>>,
+    allowed_protected_branches: HashMap<String, HashSet<String>>,
+}
+
+impl HostAndCroftToolRouter {
+    pub fn new(
+        store: StateStore,
+        context: Arc<dyn ContextProvider>,
+        croft: Arc<dyn CroftManager>,
+        scm: Arc<dyn ScmProvider>,
+        workspace_root: PathBuf,
+        agents: &[AgentConfig],
+    ) -> Self {
+        Self {
             store,
             context,
             croft,
             scm,
             workspace_root,
-            agent_repos,
-            agents: agents.to_vec(),
-            agent_mcp,
-            agent_event_plugins,
+            state: StdRwLock::new(ToolRouterAgents::from_agents(agents)),
             mcp_plugins: None,
             allowed_protected_branches: HashMap::new(),
         }
+    }
+
+    pub fn reload_config(&self, agents: &[AgentConfig]) {
+        *self.state.write().unwrap() = ToolRouterAgents::from_agents(agents);
     }
 
     pub fn from_config(
@@ -1208,12 +1246,13 @@ impl HostAndCroftToolRouter {
         self
     }
 
-    fn resolve_repo_config<'a>(
-        &'a self,
+    fn resolve_repo_config(
+        &self,
         agent_id: &str,
         requested_repo_id: Option<&str>,
-    ) -> Result<Option<&'a RepoConfig>> {
-        let Some(repos) = self.agent_repos.get(agent_id) else {
+    ) -> Result<Option<RepoConfig>> {
+        let guard = self.state.read().unwrap();
+        let Some(repos) = guard.agent_repos.get(agent_id) else {
             return Ok(None);
         };
         if repos.is_empty() {
@@ -1224,9 +1263,9 @@ impl HostAndCroftToolRouter {
                 .iter()
                 .find(|r| r.id == rid)
                 .ok_or_else(|| anyhow!("unknown repo_id '{rid}' for agent '{agent_id}'"))?;
-            return Ok(Some(found));
+            return Ok(Some(found.clone()));
         }
-        Ok(repos.first())
+        Ok(repos.first().cloned())
     }
 
     fn is_branch_protected(
@@ -1426,7 +1465,7 @@ impl HostAndCroftToolRouter {
             .or(ctx.repo_id.as_deref());
         let repo_cfg = self.resolve_repo_config(&ctx.agent_id, req_repo_id)?;
 
-        if self.is_branch_protected(&ctx.agent_id, repo_cfg, branch) {
+        if self.is_branch_protected(&ctx.agent_id, repo_cfg.as_ref(), branch) {
             bail!(
                 "refusing to push directly to protected/watched default branch '{branch}'"
             );
@@ -1438,7 +1477,7 @@ impl HostAndCroftToolRouter {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let push_target = match (repo_cfg, requested_remote) {
+        let push_target = match (repo_cfg.as_ref(), requested_remote) {
             (Some(cfg), None | Some("origin")) => cfg.remote.clone(),
             (Some(cfg), Some(rem)) if rem == cfg.remote => cfg.remote.clone(),
             (Some(cfg), Some(other)) => {
@@ -1496,7 +1535,7 @@ impl HostAndCroftToolRouter {
 
         // Also refresh the local bare mirror if configured so subsequent readonly worktrees see the pushed ref.
         if let Some(cfg) = repo_cfg {
-            let _ = self.context.refresh_repo(&ctx.agent_id, cfg).await;
+            let _ = self.context.refresh_repo(&ctx.agent_id, &cfg).await;
         }
 
         let out = serde_json::to_string(&json!({
@@ -1617,7 +1656,14 @@ impl ToolRouter for HostAndCroftToolRouter {
         let mut mcp_specs = Vec::new();
         let mut has_events_capable = false;
         if let Some(ref mgr) = self.mcp_plugins {
-            if let Some(configured) = self.agent_mcp.get(agent_id) {
+            let (configured_opt, ev_plugins_opt) = {
+                let guard = self.state.read().unwrap();
+                (
+                    guard.agent_mcp.get(agent_id).cloned(),
+                    guard.agent_event_plugins.get(agent_id).cloned(),
+                )
+            };
+            if let Some(configured) = configured_opt.as_deref() {
                 let attachments = mgr.agent_attachments(agent_id, configured);
                 for att in &attachments {
                     match mgr
@@ -1640,7 +1686,7 @@ impl ToolRouter for HostAndCroftToolRouter {
                 }
             }
             if !has_events_capable
-                && let Some(ev_plugins) = self.agent_event_plugins.get(agent_id)
+                && let Some(ev_plugins) = ev_plugins_opt.as_deref()
             {
                 for pid in ev_plugins {
                     if mgr.plugin_supports_events(pid).await {
@@ -1698,8 +1744,8 @@ impl ToolRouter for HostAndCroftToolRouter {
             | "memory.search_episodes"
             | "memory.upsert"
             | "memory.archive" => {
-                let budgets: Vec<_> = self
-                    .agents
+                let agents = self.state.read().unwrap().agents.clone();
+                let budgets: Vec<_> = agents
                     .iter()
                     .map(crate::memory::CoreBudget::from_agent)
                     .collect();
@@ -1709,7 +1755,7 @@ impl ToolRouter for HostAndCroftToolRouter {
                 let primary = primary_workspace_dir(&self.workspace_root, &ctx.agent_id);
                 let workspace = ctx.readonly_worktree.as_deref().unwrap_or(&primary);
                 let native_macos = cfg!(target_os = "macos")
-                    && self.agents.iter().any(|agent| {
+                    && self.state.read().unwrap().agents.iter().any(|agent| {
                         agent.id == ctx.agent_id
                             && agent.croft.kind == feno_protocol::CroftKind::Native
                     });
@@ -1728,12 +1774,15 @@ impl ToolRouter for HostAndCroftToolRouter {
                 let mgr = self.mcp_plugins.as_ref().ok_or_else(|| {
                     anyhow!("no host MCP plugin manager configured to dispatch '{tool_name}'")
                 })?;
-                let attachments = self
+                let configured = self
+                    .state
+                    .read()
+                    .unwrap()
                     .agent_mcp
                     .get(&ctx.agent_id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let attachments = mgr.agent_attachments(&ctx.agent_id, attachments);
+                    .cloned()
+                    .unwrap_or_default();
+                let attachments = mgr.agent_attachments(&ctx.agent_id, &configured);
                 let out = mgr
                     .dispatch(&attachments, ctx.mode, tool_name, args)
                     .await?;

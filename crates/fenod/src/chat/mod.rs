@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     str::FromStr,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -47,15 +47,42 @@ struct AgentChatProfile {
     step_budget: usize,
 }
 
+struct ChatRuntimeSnapshot {
+    chat_cfg: ChatConfig,
+    rbac: ChatRbacEvaluator,
+    agents: HashMap<String, AgentChatProfile>,
+    default_agent_id: Option<String>,
+}
+
+impl ChatRuntimeSnapshot {
+    fn build(chat_cfg: ChatConfig, agent_configs: &[AgentConfig]) -> Self {
+        let mut agents = HashMap::with_capacity(agent_configs.len());
+        let default_agent_id = agent_configs.first().map(|a| a.id.clone());
+        for a in agent_configs {
+            agents.insert(
+                a.id.clone(),
+                AgentChatProfile {
+                    route: a.chat.clone(),
+                    step_budget: a.max_steps_per_wake,
+                },
+            );
+        }
+        let rbac = ChatRbacEvaluator::from_config(&chat_cfg.rbac);
+        Self {
+            chat_cfg,
+            rbac,
+            agents,
+            default_agent_id,
+        }
+    }
+}
+
 pub struct ChatCoordinator {
     store: StateStore,
     ingress: Arc<IngressEngine>,
     orchestrator: Arc<Orchestrator>,
     mcp_plugins: Arc<McpPluginManager>,
-    chat_cfg: ChatConfig,
-    rbac: ChatRbacEvaluator,
-    agents: HashMap<String, AgentChatProfile>,
-    default_agent_id: Option<String>,
+    snapshot: StdRwLock<ChatRuntimeSnapshot>,
     coalescer: StdMutex<StatusCoalescer>,
     outbox_notify: Arc<Notify>,
     inbound_tx: mpsc::Sender<VerifiedInboundChatEvent>,
@@ -79,38 +106,28 @@ impl ChatCoordinator {
             live_edit_plugins.insert(plugin_id, pcfg.supports_live_edits);
         }
 
-        let mut agents = HashMap::with_capacity(agent_configs.len());
-        let default_agent_id = agent_configs.first().map(|a| a.id.clone());
-        for a in agent_configs {
-            agents.insert(
-                a.id.clone(),
-                AgentChatProfile {
-                    route: a.chat.clone(),
-                    step_budget: a.max_steps_per_wake,
-                },
-            );
-        }
-
         let coalescer = StatusCoalescer::new(
             Duration::from_millis(chat_cfg.status_edit_interval_ms.max(1)),
             live_edit_plugins,
         );
-        let rbac = ChatRbacEvaluator::from_config(&chat_cfg.rbac);
+        let snapshot = ChatRuntimeSnapshot::build(chat_cfg, agent_configs);
 
         Arc::new(Self {
             store,
             ingress,
             orchestrator,
             mcp_plugins,
-            chat_cfg,
-            rbac,
-            agents,
-            default_agent_id,
+            snapshot: StdRwLock::new(snapshot),
             coalescer: StdMutex::new(coalescer),
             outbox_notify: Arc::new(Notify::new()),
             inbound_tx,
             inbound_rx: StdMutex::new(Some(inbound_rx)),
         })
+    }
+
+    pub fn reload_config(&self, cfg: &FenoConfig) {
+        *self.snapshot.write().unwrap() =
+            ChatRuntimeSnapshot::build(cfg.chat.clone(), &cfg.agents);
     }
 
     pub fn from_config(
@@ -271,7 +288,12 @@ impl ChatCoordinator {
                     return Ok(());
                 }
 
-                let role = self.rbac.role_for_actor(&canonical_actor);
+                let role = self
+                    .snapshot
+                    .read()
+                    .unwrap()
+                    .rbac
+                    .role_for_actor(&canonical_actor);
                 let effective_mode = match (role, *mode) {
                     (ChatRole::None | ChatRole::Viewer, _) => {
                         self.deny_with_ack(&ev, "viewer/unlisted actor cannot trigger runs")
@@ -342,7 +364,13 @@ impl ChatCoordinator {
                 approved,
                 note,
             } => {
-                if !self.rbac.can_decide_approval(&canonical_actor) {
+                let can_decide = self
+                    .snapshot
+                    .read()
+                    .unwrap()
+                    .rbac
+                    .can_decide_approval(&canonical_actor);
+                if !can_decide {
                     self.deny_with_ack(&ev, "actor is not an authorized approver")
                         .await;
                     return Ok(());
@@ -364,10 +392,13 @@ impl ChatCoordinator {
                 let run_mode = RunMode::from_str(&run_sum.mode).unwrap_or(RunMode::Mutating);
                 let owner = self.lookup_run_owner(run_id).await?;
 
-                if !self
+                let can_cancel = self
+                    .snapshot
+                    .read()
+                    .unwrap()
                     .rbac
-                    .can_steer_or_cancel(&canonical_actor, run_mode, owner.as_deref())
-                {
+                    .can_steer_or_cancel(&canonical_actor, run_mode, owner.as_deref());
+                if !can_cancel {
                     self.deny_with_ack(&ev, "actor not permitted to cancel run")
                         .await;
                     return Ok(());
@@ -429,7 +460,13 @@ impl ChatCoordinator {
                 .await?
         {
             if let Some(cmd) = parse_approval_text_command(effective_text) {
-                if !self.rbac.can_decide_approval(canonical_actor) {
+                let can_decide = self
+                    .snapshot
+                    .read()
+                    .unwrap()
+                    .rbac
+                    .can_decide_approval(canonical_actor);
+                if !can_decide {
                     self.deny_with_ack(ev, "actor is not an authorized approver")
                         .await;
                     return Ok(());
@@ -485,7 +522,13 @@ impl ChatCoordinator {
         {
             let pending = self.store.list_pending_approvals(Some(&run_id)).await?;
             if let Some(first_approval) = pending.first() {
-                if !self.rbac.can_decide_approval(canonical_actor) {
+                let can_decide = self
+                    .snapshot
+                    .read()
+                    .unwrap()
+                    .rbac
+                    .can_decide_approval(canonical_actor);
+                if !can_decide {
                     self.deny_with_ack(ev, "actor is not an authorized approver")
                         .await;
                     return Ok(());
@@ -505,10 +548,13 @@ impl ChatCoordinator {
         // Step 4: Mid-Run Steering Injection
         let run_mode = RunMode::from_str(&run_sum.mode).unwrap_or(RunMode::Mutating);
         let owner = self.lookup_run_owner(&run_id).await?;
-        if !self
+        let can_steer = self
+            .snapshot
+            .read()
+            .unwrap()
             .rbac
-            .can_steer_or_cancel(canonical_actor, run_mode, owner.as_deref())
-        {
+            .can_steer_or_cancel(canonical_actor, run_mode, owner.as_deref());
+        if !can_steer {
             self.deny_with_ack(ev, "actor not permitted to steer run")
                 .await;
             return Ok(());
@@ -599,14 +645,15 @@ impl ChatCoordinator {
         plugin_id: &str,
         channel_id: &str,
     ) -> Option<String> {
+        let guard = self.snapshot.read().unwrap();
         if let Some(id) = explicit_agent.map(str::trim).filter(|s| !s.is_empty())
-            && self.agents.contains_key(id)
+            && guard.agents.contains_key(id)
         {
             return Some(id.to_string());
         }
 
         let route_key = format!("{plugin_id}:{channel_id}");
-        for (agent_id, prof) in &self.agents {
+        for (agent_id, prof) in &guard.agents {
             if prof
                 .route
                 .announce_channels
@@ -617,7 +664,7 @@ impl ChatCoordinator {
             }
         }
 
-        self.default_agent_id.clone()
+        guard.default_agent_id.clone()
     }
 
     async fn deny_with_ack(&self, ev: &VerifiedInboundChatEvent, reason: &str) {
@@ -731,7 +778,7 @@ impl ChatCoordinator {
             return Ok(existing);
         }
 
-        let Some(prof) = self.agents.get(agent_id) else {
+        let Some(prof) = self.snapshot.read().unwrap().agents.get(agent_id).cloned() else {
             return Ok(Vec::new());
         };
         let routine_override_channels = self
@@ -869,19 +916,28 @@ impl ChatCoordinator {
         let approval: ApprovalItem = serde_json::from_str(&rec.payload_json)?;
         let raw_args_str = serde_json::to_string(&approval.tool_args).unwrap_or_default();
         let tool_args_preview = truncate_chars(&raw_args_str, 500);
+        let (diff_max, mention_gate) = {
+            let guard = self.snapshot.read().unwrap();
+            (
+                guard.chat_cfg.diff_preview_max_chars,
+                guard
+                    .agents
+                    .get(&rec.agent_id)
+                    .is_none_or(|p| p.route.mention_approvers_on_gate),
+            )
+        };
         let diff_preview = approval
             .diff_preview
             .as_deref()
-            .map(|d| truncate_chars(d, self.chat_cfg.diff_preview_max_chars));
-
-        let mention_gate = self
-            .agents
-            .get(&rec.agent_id)
-            .is_none_or(|p| p.route.mention_approvers_on_gate);
+            .map(|d| truncate_chars(d, diff_max));
 
         for mut binding in bindings {
             let mention_actor_ids = if mention_gate {
-                self.rbac.approver_actor_ids_for_platform(&binding.platform)
+                self.snapshot
+                    .read()
+                    .unwrap()
+                    .rbac
+                    .approver_actor_ids_for_platform(&binding.platform)
             } else {
                 Vec::new()
             };
@@ -1136,7 +1192,10 @@ impl ChatCoordinator {
     }
 
     fn agent_step_budget(&self, agent_id: &str) -> usize {
-        self.agents
+        self.snapshot
+            .read()
+            .unwrap()
+            .agents
             .get(agent_id)
             .map(|p| p.step_budget)
             .unwrap_or(25)

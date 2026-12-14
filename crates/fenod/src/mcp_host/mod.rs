@@ -7,6 +7,10 @@ pub mod stdio;
 pub use http::HttpMcpTransport;
 pub use stdio::{StdioMcpTransport, backoff_delay_for_failure};
 
+pub fn load_secrets_map(path: &Path) -> Result<BTreeMap<String, String>> {
+    Ok(secrets::read(path)?.values)
+}
+
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};

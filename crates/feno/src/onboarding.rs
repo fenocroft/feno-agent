@@ -1355,6 +1355,277 @@ async fn command_version_first_line(program: &str, args: &[&str]) -> Result<Stri
         .to_string())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupReport {
+    pub config_path: String,
+    pub bootstrapped: bool,
+    pub service_message: Option<String>,
+    pub daemon_running: bool,
+    pub web_url: Option<String>,
+    pub pairing_url: Option<String>,
+    pub doctor: DoctorReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiLaunchReport {
+    pub web_url: String,
+    pub pairing_url: String,
+    pub role: String,
+    pub restarted: bool,
+}
+
+pub async fn run_setup(
+    client: &ControlClient,
+    enable_service: bool,
+    enable_web: bool,
+    bind: &str,
+    role: feno_protocol::ui_api::CallerRole,
+    expires_in: Option<&str>,
+) -> Result<SetupReport> {
+    let paths = PlatformPaths::discover();
+    let config_path = paths.config_file();
+    let (_, bootstrapped) = FenoConfig::load_or_bootstrap(&config_path, &paths)?;
+
+    let service_message = if enable_service {
+        Some(crate::service::install(true).await?)
+    } else {
+        None
+    };
+
+    let mut daemon_running = wait_for_daemon_health(client, Duration::from_secs(5)).await;
+    let mut web_url = None;
+    let mut pairing_url = None;
+
+    if enable_web {
+        if !daemon_running {
+            anyhow::bail!(
+                "fenod is not reachable over the local socket; start it first or omit --no-enable"
+            );
+        }
+        let ui = ensure_web_ui_access(client, bind, role, expires_in).await?;
+        web_url = Some(ui.web_url);
+        pairing_url = Some(ui.pairing_url);
+        daemon_running = wait_for_daemon_health(client, Duration::from_secs(5)).await;
+    }
+
+    let doctor = run_doctor(client, &config_path).await;
+    Ok(SetupReport {
+        config_path: config_path.display().to_string(),
+        bootstrapped,
+        service_message,
+        daemon_running,
+        web_url,
+        pairing_url,
+        doctor,
+    })
+}
+
+pub async fn run_ui(
+    client: &ControlClient,
+    bind: &str,
+    role: feno_protocol::ui_api::CallerRole,
+    expires_in: Option<&str>,
+    open_browser: bool,
+) -> Result<UiLaunchReport> {
+    let paths = PlatformPaths::discover();
+    let config_path = paths.config_file();
+    let _ = FenoConfig::load_or_bootstrap(&config_path, &paths)?;
+
+    if client.health().await.is_err() {
+        let _ = crate::service::install(true).await?;
+        if !wait_for_daemon_health(client, Duration::from_secs(5)).await {
+            anyhow::bail!(
+                "started fenod.service, but the local control socket did not respond in time; check `feno service status`"
+            );
+        }
+    }
+
+    let report = ensure_web_ui_access(client, bind, role, expires_in).await?;
+    if open_browser {
+        open_url_in_browser(&report.pairing_url);
+    }
+    Ok(report)
+}
+
+async fn ensure_web_ui_access(
+    client: &ControlClient,
+    default_bind: &str,
+    role: feno_protocol::ui_api::CallerRole,
+    expires_in: Option<&str>,
+) -> Result<UiLaunchReport> {
+    use feno_protocol::ui_api::{
+        CreateTokenRequest, CreatedToken, DaemonConfigResponse, DaemonInfo, RestartDaemonResponse,
+        UpdateDaemonSettingsRequest,
+    };
+    use http::Method;
+    use std::time::SystemTime;
+
+    let info: DaemonInfo = client
+        .request_json::<(), _>(Method::GET, "/v1/daemon/info", None)
+        .await
+        .context("failed querying daemon info over local control socket")?;
+
+    let mut effective_bind = info
+        .control_tcp_bind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut needs_restart = !info.tcp_listening || info.restart_required;
+    if effective_bind.is_none() {
+        let bind_val = default_bind.trim();
+        let _: std::net::SocketAddr = bind_val
+            .parse()
+            .with_context(|| format!("invalid --bind address '{bind_val}'"))?;
+        let current_cfg: DaemonConfigResponse = client
+            .request_json::<(), _>(Method::GET, "/v1/config", None)
+            .await?;
+        let update = UpdateDaemonSettingsRequest {
+            control_tcp_bind: Some(bind_val.to_string()),
+            public_webhook_base_url: current_cfg.daemon.public_webhook_base_url,
+            webhook_secret_env: current_cfg.daemon.webhook_secret_env,
+            routines_dir: current_cfg.daemon.routines_dir,
+        };
+        let updated: DaemonConfigResponse = client
+            .request_json(Method::PUT, "/v1/config/daemon", Some(&update))
+            .await
+            .context("failed updating daemon control_tcp_bind")?;
+        effective_bind = updated.daemon.control_tcp_bind;
+        needs_restart = true;
+    }
+
+    let bind_addr = effective_bind.unwrap_or_else(|| default_bind.to_string());
+    let expires_at = expires_in
+        .map(|period| -> Result<i64> {
+            let expiry = SystemTime::now()
+                .checked_add(feno_protocol::parse_duration_str(period)?)
+                .context("token expiration is too far in the future")?;
+            Ok(i64::try_from(
+                expiry.duration_since(SystemTime::UNIX_EPOCH)?.as_millis(),
+            )?)
+        })
+        .transpose()?;
+
+    let token_req = CreateTokenRequest {
+        name: "browser-ui".to_string(),
+        role,
+        expires_at,
+    };
+    let created: CreatedToken = client
+        .request_json(Method::POST, "/v1/auth/tokens", Some(&token_req))
+        .await
+        .context("failed minting browser access token")?;
+
+    let mut restarted = false;
+    if needs_restart {
+        let api_restart: Result<RestartDaemonResponse> = client
+            .request_json::<(), _>(Method::POST, "/v1/daemon/restart", None)
+            .await;
+        match api_restart {
+            Ok(resp) if resp.restarting => {
+                restarted = true;
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            _ => {
+                if crate::service::restart().await.is_ok() {
+                    restarted = true;
+                }
+            }
+        }
+        if restarted {
+            let _ = wait_for_daemon_health(client, Duration::from_secs(6)).await;
+        }
+    }
+
+    let web_url = format!("http://{bind_addr}/");
+    let pairing_url = format!("{web_url}#token={}", created.token);
+    let role_str = match role {
+        feno_protocol::ui_api::CallerRole::Viewer => "viewer",
+        feno_protocol::ui_api::CallerRole::Operator => "operator",
+        feno_protocol::ui_api::CallerRole::Approver => "approver",
+        feno_protocol::ui_api::CallerRole::Admin => "admin",
+    }
+    .to_string();
+
+    Ok(UiLaunchReport {
+        web_url,
+        pairing_url,
+        role: role_str,
+        restarted,
+    })
+}
+
+async fn wait_for_daemon_health(client: &ControlClient, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if client.health().await.is_ok() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+fn open_url_in_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let cmd = "open";
+    #[cfg(not(target_os = "macos"))]
+    let cmd = "xdg-open";
+    let _ = std::process::Command::new(cmd)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+pub fn format_setup_report(report: &SetupReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(if report.bootstrapped {
+        format!("Bootstrapped config: {}", report.config_path)
+    } else {
+        format!("Using existing config: {}", report.config_path)
+    });
+    if let Some(ref svc) = report.service_message {
+        lines.push(format!("Service: {svc}"));
+    }
+    lines.push(String::new());
+    lines.push(crate::format::format_doctor_report(&report.doctor));
+    if let Some(ref pairing) = report.pairing_url {
+        lines.push(String::new());
+        lines.push(format!("Browser UI pairing link (treat as a secret):"));
+        lines.push(format!("  {pairing}"));
+    } else if report.daemon_running {
+        lines.push(String::new());
+        lines.push(
+            "Next: open feno-desktop to finish setup in the UI, or run `feno ui` for a browser pairing link."
+                .to_string(),
+        );
+    }
+    lines.join("\n")
+}
+
+pub fn format_ui_report(report: &UiLaunchReport) -> String {
+    let mut lines = vec![
+        format!("Browser UI: {}", report.web_url),
+        format!("Role: {}", report.role),
+        String::new(),
+        "One-click pairing link (treat as a credential):".to_string(),
+        format!("  {}", report.pairing_url),
+    ];
+    if !report.restarted {
+        lines.push(String::new());
+        lines.push(
+            "If the browser cannot reach the port yet, restart fenod (`systemctl --user restart fenod`)."
+                .to_string(),
+        );
+    }
+    lines.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

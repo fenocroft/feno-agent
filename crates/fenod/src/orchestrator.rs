@@ -28,7 +28,7 @@ use std::{
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock},
     time::{Duration, Instant},
 };
 use thiserror::Error;
@@ -84,10 +84,14 @@ fn default_system_instructions(agent_id: &str) -> String {
     )
 }
 
-pub struct Orchestrator {
-    store: StateStore,
+struct OrchestratorAgents {
     agents: HashMap<String, Arc<AgentOrchestratorProfile>>,
     agent_order: Vec<String>,
+}
+
+pub struct Orchestrator {
+    store: StateStore,
+    agents: StdRwLock<OrchestratorAgents>,
     context: Arc<dyn ContextProvider>,
     croft: Arc<dyn CroftManager>,
     tool_router: Arc<dyn ToolRouter>,
@@ -101,6 +105,10 @@ pub struct Orchestrator {
 }
 
 impl Orchestrator {
+    pub fn http_client(&self) -> &Client {
+        &self.http_client
+    }
+
     pub(crate) fn primary_workspace(&self, agent_id: &str) -> PathBuf {
         primary_workspace_dir(&self.workspace_root, agent_id)
     }
@@ -165,8 +173,10 @@ impl Orchestrator {
 
         Self {
             store,
-            agents,
-            agent_order,
+            agents: StdRwLock::new(OrchestratorAgents {
+                agents,
+                agent_order,
+            }),
             context,
             croft,
             tool_router,
@@ -180,17 +190,11 @@ impl Orchestrator {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_config(
-        store: StateStore,
+    fn build_profiles(
         cfg: &FenoConfig,
         providers: &HashMap<String, Arc<dyn ModelProvider>>,
-        context: Arc<dyn ContextProvider>,
-        croft: Arc<dyn CroftManager>,
-        tool_router: Arc<dyn ToolRouter>,
-        http_client: Client,
-        wake_signal: Arc<Notify>,
-    ) -> Result<Self> {
+        tool_router: &Arc<dyn ToolRouter>,
+    ) -> Result<Vec<AgentOrchestratorProfile>> {
         let mut profiles = Vec::with_capacity(cfg.agents.len());
         for agent in &cfg.agents {
             let worker_model = providers
@@ -269,7 +273,41 @@ impl Orchestrator {
                 policy,
             });
         }
+        Ok(profiles)
+    }
 
+    pub fn reload_config(
+        &self,
+        cfg: &FenoConfig,
+        providers: &HashMap<String, Arc<dyn ModelProvider>>,
+    ) -> Result<()> {
+        let profiles = Self::build_profiles(cfg, providers, &self.tool_router)?;
+        let mut agents = HashMap::with_capacity(profiles.len());
+        let mut agent_order = Vec::with_capacity(profiles.len());
+        for profile in profiles {
+            let id = profile.agent.id.clone();
+            agent_order.push(id.clone());
+            agents.insert(id, Arc::new(profile));
+        }
+        *self.agents.write().unwrap() = OrchestratorAgents {
+            agents,
+            agent_order,
+        };
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_config(
+        store: StateStore,
+        cfg: &FenoConfig,
+        providers: &HashMap<String, Arc<dyn ModelProvider>>,
+        context: Arc<dyn ContextProvider>,
+        croft: Arc<dyn CroftManager>,
+        tool_router: Arc<dyn ToolRouter>,
+        http_client: Client,
+        wake_signal: Arc<Notify>,
+    ) -> Result<Self> {
+        let profiles = Self::build_profiles(cfg, providers, &tool_router)?;
         Ok(Self::new(
             store,
             profiles,
@@ -406,13 +444,19 @@ impl Orchestrator {
             notified.as_mut().enable();
 
             let mut spawned_any = false;
-            for agent_id in &self.agent_order {
+            let ordered_profiles: Vec<(String, Arc<AgentOrchestratorProfile>)> = {
+                let guard = self.agents.read().unwrap();
+                guard
+                    .agent_order
+                    .iter()
+                    .filter_map(|id| guard.agents.get(id).cloned().map(|p| (id.clone(), p)))
+                    .collect()
+            };
+            for (agent_id, profile) in ordered_profiles {
                 if shutdown.is_cancelled() {
                     break;
                 }
-                let Some(profile) = self.agents.get(agent_id).cloned() else {
-                    continue;
-                };
+                let agent_id = &agent_id;
 
                 loop {
                     if shutdown.is_cancelled() {

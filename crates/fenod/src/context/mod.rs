@@ -11,30 +11,19 @@ use feno_protocol::{AgentConfig, FenoConfig, RepoConfig, expand_path};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, RwLock as StdRwLock},
 };
 use tokio::sync::Mutex;
 
 const MAX_INDEXABLE_BLOB_BYTES: usize = 512 * 1024;
 
-/// Zero-vector context engine backed by bare Git mirrors, compiled-in Tree-sitter symbol ranking,
-/// and SQLite FTS5 (`porter unicode61`) BM25 lexical search.
-pub struct ZeroVectorContextEngine {
-    store: StateStore,
-    mirror_dir: PathBuf,
-    worktree_dir: PathBuf,
+struct ContextRepoMaps {
     agent_repos: HashMap<String, Vec<RepoConfig>>,
     repos_by_id: HashMap<String, RepoConfig>,
-    repo_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
-impl ZeroVectorContextEngine {
-    pub fn new(
-        store: StateStore,
-        mirror_dir: PathBuf,
-        worktree_dir: PathBuf,
-        agents: &[AgentConfig],
-    ) -> Self {
+impl ContextRepoMaps {
+    fn from_agents(agents: &[AgentConfig]) -> Self {
         let mut agent_repos: HashMap<String, Vec<RepoConfig>> = HashMap::new();
         let mut repos_by_id: HashMap<String, RepoConfig> = HashMap::new();
 
@@ -48,11 +37,34 @@ impl ZeroVectorContextEngine {
         }
 
         Self {
+            agent_repos,
+            repos_by_id,
+        }
+    }
+}
+
+/// Zero-vector context engine backed by bare Git mirrors, compiled-in Tree-sitter symbol ranking,
+/// and SQLite FTS5 (`porter unicode61`) BM25 lexical search.
+pub struct ZeroVectorContextEngine {
+    store: StateStore,
+    mirror_dir: PathBuf,
+    worktree_dir: PathBuf,
+    maps: StdRwLock<ContextRepoMaps>,
+    repo_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl ZeroVectorContextEngine {
+    pub fn new(
+        store: StateStore,
+        mirror_dir: PathBuf,
+        worktree_dir: PathBuf,
+        agents: &[AgentConfig],
+    ) -> Self {
+        Self {
             store,
             mirror_dir,
             worktree_dir,
-            agent_repos,
-            repos_by_id,
+            maps: StdRwLock::new(ContextRepoMaps::from_agents(agents)),
             repo_locks: Mutex::new(HashMap::new()),
         }
     }
@@ -64,6 +76,10 @@ impl ZeroVectorContextEngine {
             expand_path(&cfg.daemon.worktree_dir),
             &cfg.agents,
         )
+    }
+
+    pub fn reload_config(&self, agents: &[AgentConfig]) {
+        *self.maps.write().unwrap() = ContextRepoMaps::from_agents(agents);
     }
 
     async fn lock_for_repo(&self, repo_id: &str) -> Arc<Mutex<()>> {
@@ -165,12 +181,12 @@ impl ContextProvider for ZeroVectorContextEngine {
     }
 
     async fn current_repomap(&self, agent_id: &str) -> Result<String> {
-        let Some(repos) = self.agent_repos.get(agent_id) else {
+        let Some(repos) = self.maps.read().unwrap().agent_repos.get(agent_id).cloned() else {
             return Ok(String::new());
         };
 
         let mut sections = Vec::new();
-        for repo in repos {
+        for repo in &repos {
             let snap = match self.store.get_repo_snapshot(&repo.id).await? {
                 Some(existing) => Some(existing),
                 None => {
@@ -198,10 +214,11 @@ impl ContextProvider for ZeroVectorContextEngine {
         let repo_mutex = self.lock_for_repo(repo_id).await;
         let _guard = repo_mutex.lock().await;
 
+        let configured_repo = self.maps.read().unwrap().repos_by_id.get(repo_id).cloned();
         let (mirror_path, head_sha) =
             if let Some(snap) = self.store.get_repo_snapshot(repo_id).await? {
                 (snap.mirror_path, snap.indexed_head_sha)
-            } else if let Some(cfg) = self.repos_by_id.get(repo_id) {
+            } else if let Some(cfg) = configured_repo {
                 let mp =
                     git_mirror::sync_bare_mirror(&self.mirror_dir, &cfg.id, &cfg.remote).await?;
                 let sha = git_mirror::resolve_target_sha(&mp, &cfg.watch_branches).await?;
@@ -245,11 +262,14 @@ impl ContextProvider for ZeroVectorContextEngine {
         agent_id: &str,
         workspace_dir: &Path,
     ) -> Result<Option<String>> {
-        let Some(repo) = self
+        let first_repo = self
+            .maps
+            .read()
+            .unwrap()
             .agent_repos
             .get(agent_id)
-            .and_then(|repos| repos.first())
-        else {
+            .and_then(|repos| repos.first().cloned());
+        let Some(repo) = first_repo else {
             tokio::fs::create_dir_all(workspace_dir).await?;
             return Ok(None);
         };

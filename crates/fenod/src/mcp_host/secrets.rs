@@ -29,6 +29,23 @@ pub(crate) fn valid_value(value: &str) -> bool {
     !value.contains(['\r', '\n', '\0'])
 }
 
+pub(crate) fn resolve_value(secrets: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(val) = secrets.get(trimmed) {
+        let v = val.trim();
+        if !v.is_empty() {
+            return Some(v.to_string());
+        }
+    }
+    std::env::var(trimmed)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 pub(crate) fn read(path: &Path) -> Result<SecretFile> {
     let file = match OpenOptions::new()
         .read(true)

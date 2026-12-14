@@ -31,7 +31,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, Weak},
     time::Duration,
 };
 use tokio::{
@@ -72,11 +72,15 @@ pub struct RoutineTickOutcome {
     pub skipped_misfires: usize,
 }
 
-pub struct RoutineEngine {
-    store: StateStore,
+struct RoutineAgentsSnapshot {
     agents: HashMap<String, AgentConfig>,
     agent_configs_list: Vec<AgentConfig>,
     gate_models: HashMap<String, Arc<dyn ModelProvider>>,
+}
+
+pub struct RoutineEngine {
+    store: StateStore,
+    snapshot: StdRwLock<RoutineAgentsSnapshot>,
     routines_dir: Option<PathBuf>,
     wake_signal: Arc<Notify>,
     flush_notify: Arc<Notify>,
@@ -117,9 +121,11 @@ impl RoutineEngine {
         }
         Arc::new(Self {
             store,
-            agents: agent_map,
-            agent_configs_list: agents.to_vec(),
-            gate_models,
+            snapshot: StdRwLock::new(RoutineAgentsSnapshot {
+                agents: agent_map,
+                agent_configs_list: agents.to_vec(),
+                gate_models,
+            }),
             routines_dir,
             wake_signal,
             flush_notify: Arc::new(Notify::new()),
@@ -127,6 +133,32 @@ impl RoutineEngine {
             orchestrator: StdMutex::new(None),
             options,
         })
+    }
+
+    pub fn reload_config(
+        &self,
+        cfg: &FenoConfig,
+        providers: &HashMap<String, Arc<dyn ModelProvider>>,
+    ) -> Result<()> {
+        let mut agent_map = HashMap::with_capacity(cfg.agents.len());
+        let mut gate_models = HashMap::with_capacity(cfg.agents.len());
+        for agent in &cfg.agents {
+            let prov = providers.get(&agent.gate_model).cloned().ok_or_else(|| {
+                anyhow!(
+                    "agent '{}' gate_model '{}' missing from provider registry",
+                    agent.id,
+                    agent.gate_model
+                )
+            })?;
+            agent_map.insert(agent.id.clone(), agent.clone());
+            gate_models.insert(agent.id.clone(), prov);
+        }
+        *self.snapshot.write().unwrap() = RoutineAgentsSnapshot {
+            agents: agent_map,
+            agent_configs_list: cfg.agents.clone(),
+            gate_models,
+        };
+        Ok(())
     }
 
     pub fn from_config(
@@ -185,7 +217,10 @@ impl RoutineEngine {
     }
 
     fn default_repo_for_agent(&self, agent_id: &str) -> Option<String> {
-        self.agents
+        self.snapshot
+            .read()
+            .unwrap()
+            .agents
             .get(agent_id)
             .and_then(|a| a.repos.first().map(|r| r.id.clone()))
     }
@@ -199,7 +234,7 @@ impl RoutineEngine {
         if routine.execution.preload_skills.is_empty() {
             return false;
         }
-        let Some(agent) = self.agents.get(&routine.agent_id) else {
+        let Some(agent) = self.snapshot.read().unwrap().agents.get(&routine.agent_id).cloned() else {
             return false;
         };
         let workspace = self
@@ -210,7 +245,7 @@ impl RoutineEngine {
             && agent.croft.kind == feno_protocol::CroftKind::Native;
         let (tail, used_repo_skill) = crate::skills::render_preloaded_skills_tail(
             self.store.platform_paths(),
-            agent,
+            &agent,
             effective_mode,
             workspace.as_deref(),
             native_macos,
@@ -229,8 +264,8 @@ impl RoutineEngine {
     /// Synchronizes inline `[[agents.routines]]` (`origin = 'toml'`) and `routines_dir` `*.md`
     /// playbooks (`origin = 'file'`) into SQLite.
     pub async fn sync_all_static(&self, now_ms: i64) -> Result<usize> {
-        let mut total =
-            sync_toml_routines_once(&self.store, &self.agent_configs_list, now_ms).await?;
+        let agent_configs = self.snapshot.read().unwrap().agent_configs_list.clone();
+        let mut total = sync_toml_routines_once(&self.store, &agent_configs, now_ms).await?;
         if let Some(ref dir) = self.routines_dir {
             total += sync_routines_dir_once(&self.store, dir, now_ms).await?;
         }
@@ -855,7 +890,14 @@ impl RoutineEngine {
         routine: &RoutineRecord,
         batch: &RoutineBatchRecord,
     ) -> Result<bool> {
-        let Some(gate_model) = self.gate_models.get(&routine.agent_id) else {
+        let Some(gate_model) = self
+            .snapshot
+            .read()
+            .unwrap()
+            .gate_models
+            .get(&routine.agent_id)
+            .cloned()
+        else {
             return Ok(true);
         };
         let xml = render_untrusted_event_batch_xml(

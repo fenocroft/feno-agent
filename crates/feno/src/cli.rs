@@ -13,7 +13,9 @@ use crate::{
         format_routines_list, format_run_detail, format_runs_list, format_steer,
     },
     knowledge::{MemoryCommands, SkillCommands},
-    onboarding::{run_doctor, run_init},
+    onboarding::{
+        format_setup_report, format_ui_report, run_doctor, run_init, run_setup, run_ui,
+    },
     service::{self, ServiceAction},
 };
 use anyhow::{Context, Result, bail};
@@ -175,6 +177,48 @@ pub enum Commands {
         /// Optional initial agent ID filter.
         #[arg(long)]
         agent: Option<String>,
+    },
+
+    /// One-step onboarding: bootstrap config, start `fenod`, run checks, and optionally enable the browser UI.
+    Setup {
+        /// Enable loopback browser UI (`control_tcp_bind`) and print a one-time pairing link.
+        #[arg(long)]
+        web: bool,
+
+        /// Loopback TCP address used with `--web`.
+        #[arg(long, default_value = "127.0.0.1:9470")]
+        bind: String,
+
+        /// Role for the minted browser token when `--web` is passed.
+        #[arg(long, value_enum, default_value = "admin")]
+        role: token::TokenRole,
+
+        /// Expiration period for the browser token when `--web` is passed (e.g. `24h`).
+        #[arg(long, default_value = "24h")]
+        expires_in: String,
+
+        /// Skip installing/starting the user service.
+        #[arg(long)]
+        no_enable: bool,
+    },
+
+    /// Start the daemon if needed, enable loopback web UI access, and print a browser pairing link.
+    Ui {
+        /// Loopback TCP address for the embedded web UI.
+        #[arg(long, default_value = "127.0.0.1:9470")]
+        bind: String,
+
+        /// Role for the minted browser access token.
+        #[arg(long, value_enum, default_value = "admin")]
+        role: token::TokenRole,
+
+        /// Validity period for the minted token (e.g. `24h`, `7d`).
+        #[arg(long, default_value = "24h")]
+        expires_in: String,
+
+        /// Open the pairing link in the system browser.
+        #[arg(long)]
+        open: bool,
     },
 
     /// Scaffold starter `fenod.toml`, default agent prompt, and user systemd service unit.
@@ -549,6 +593,40 @@ where
         Commands::Tui { refresh_ms, agent } => {
             crate::tui::run_tui(client, *refresh_ms, agent.clone()).await?;
         }
+        Commands::Setup {
+            web,
+            bind,
+            role,
+            expires_in,
+            no_enable,
+        } => {
+            let report = run_setup(
+                client,
+                !*no_enable,
+                *web,
+                bind,
+                (*role).into(),
+                Some(expires_in.as_str()),
+            )
+            .await?;
+            write_output(out, json_mode, &report, format_setup_report)?;
+        }
+        Commands::Ui {
+            bind,
+            role,
+            expires_in,
+            open,
+        } => {
+            let report = run_ui(
+                client,
+                bind,
+                (*role).into(),
+                Some(expires_in.as_str()),
+                *open,
+            )
+            .await?;
+            write_output(out, json_mode, &report, format_ui_report)?;
+        }
         Commands::Init {
             config_dir,
             systemd_dir,
@@ -566,7 +644,7 @@ where
             )?;
             write_output(out, json_mode, &report, format_init_report)?;
             if !json_mode {
-                writeln!(out, "Edit fenod.toml, then run `feno doctor` and `feno service install --enable`.")?;
+                writeln!(out, "Run `feno setup` (or `feno ui` for browser access) to start fenod and finish configuration in the UI.")?;
             }
         }
         Commands::Doctor { config } => {

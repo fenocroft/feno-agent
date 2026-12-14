@@ -65,11 +65,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 mod auth;
+pub mod config;
+mod doctor;
 mod plugins;
 mod runs;
 mod sse;
 mod static_ui;
 mod studios;
+
+pub use config::RuntimeConfigManager;
 
 pub struct ControlState {
     pub store: StateStore,
@@ -79,8 +83,9 @@ pub struct ControlState {
     pub chat: Option<Arc<ChatCoordinator>>,
     pub mcp_events: Option<Arc<McpEventSupervisor>>,
     pub routines: Option<Arc<RoutineEngine>>,
+    pub config_manager: Option<Arc<RuntimeConfigManager>>,
     pub started_at: Instant,
-    token_budgets_per_agent: BTreeMap<String, AgentTokenBudget>,
+    token_budgets_per_agent: std::sync::RwLock<BTreeMap<String, AgentTokenBudget>>,
     credential_changes: watch::Sender<()>,
 }
 
@@ -99,8 +104,9 @@ impl ControlState {
             chat: None,
             mcp_events: None,
             routines: None,
+            config_manager: None,
             started_at: Instant::now(),
-            token_budgets_per_agent: BTreeMap::new(),
+            token_budgets_per_agent: std::sync::RwLock::new(BTreeMap::new()),
             credential_changes: watch::channel(()).0,
         }
     }
@@ -120,18 +126,42 @@ impl ControlState {
         self
     }
 
-    pub fn with_token_budgets(mut self, config: &feno_protocol::FenoConfig) -> Self {
-        // These are startup estimates; actual prompt contents vary across repositories and runs.
+    pub fn with_config_manager(mut self, config_manager: Arc<RuntimeConfigManager>) -> Self {
+        self.config_manager = Some(config_manager);
+        self
+    }
+
+    pub fn current_config(&self) -> feno_protocol::FenoConfig {
+        self.config_manager
+            .as_ref()
+            .map(|m| m.current())
+            .unwrap_or_else(|| feno_protocol::FenoConfig {
+                daemon: DaemonConfig::default(),
+                providers: BTreeMap::new(),
+                models: BTreeMap::new(),
+                mcp_plugins: BTreeMap::new(),
+                chat: feno_protocol::ChatConfig::default(),
+                agents: self.ingress.agent_configs().collect(),
+            })
+    }
+
+    pub fn config_path(&self) -> Option<PathBuf> {
+        self.config_manager
+            .as_ref()
+            .map(|m| m.config_path().to_path_buf())
+    }
+
+    pub fn refresh_token_budgets(&self, config: &feno_protocol::FenoConfig) {
         let tool_specs = crate::policy::host_tool_specs(feno_protocol::RunMode::Mutating);
         let schema_tokens =
             serde_json::to_vec(&tool_specs).map_or(0, |tools| tools.len().div_ceil(4));
-        self.token_budgets_per_agent = config
+        let budgets: BTreeMap<String, AgentTokenBudget> = config
             .agents
             .iter()
             .filter_map(|agent| {
                 config.models.get(&agent.worker_model).map(|model| {
                     let skill_tokens = skill_view(
-                        &self,
+                        self,
                         &SkillQuery {
                             agent: Some(agent.id.clone()),
                         },
@@ -152,6 +182,11 @@ impl ControlState {
                 })
             })
             .collect();
+        *self.token_budgets_per_agent.write().unwrap() = budgets;
+    }
+
+    pub fn with_token_budgets(self, config: &feno_protocol::FenoConfig) -> Self {
+        self.refresh_token_budgets(config);
         self
     }
 }
@@ -253,6 +288,8 @@ fn build_cli_control_routes() -> Router<Arc<ControlState>> {
         .route("/v1/memory/history", get(handle_memory_history))
         .route("/v1/memory/{id}/{action}", post(handle_review_memory))
         .merge(auth::routes())
+        .merge(config::routes())
+        .merge(doctor::routes())
         .merge(sse::routes())
         .merge(studios::routes())
         .merge(plugins::routes())
@@ -283,15 +320,16 @@ fn skill_view(state: &ControlState, query: &SkillQuery) -> Result<SkillView, Api
         state.ingress.agent_configs().next()
     };
     let workspace = agent
+        .as_ref()
         .filter(|agent| agent.allow_repo_skills)
         .map(|agent| state.orchestrator.primary_workspace(&agent.id));
     let paths = state.store.platform_paths().clone();
     let mut skills = crate::skills::discover(&paths, workspace.as_deref());
-    if let Some(agent) = agent.filter(|_| query.agent.is_some()) {
+    if let Some(agent) = agent.as_ref().filter(|_| query.agent.is_some()) {
         crate::skills::filter_skills(&mut skills, agent, None, None)?;
     }
     let native_macos = cfg!(target_os = "macos")
-        && agent.is_some_and(|agent| agent.croft.kind == feno_protocol::CroftKind::Native);
+        && agent.as_ref().is_some_and(|agent| agent.croft.kind == feno_protocol::CroftKind::Native);
     Ok(SkillView {
         skills,
         paths,
@@ -375,9 +413,9 @@ async fn handle_review_memory(
     State(state): State<Arc<ControlState>>,
     Path((id, action)): Path<(String, String)>,
 ) -> Result<Json<feno_protocol::memory::MemoryEntry>, ApiError> {
-    let budgets: Vec<_> = state
-        .ingress
-        .agent_configs()
+    let agents: Vec<_> = state.ingress.agent_configs().collect();
+    let budgets: Vec<_> = agents
+        .iter()
         .map(crate::memory::CoreBudget::from_agent)
         .collect();
     Ok(Json(
@@ -524,6 +562,9 @@ pub async fn serve_control_plane(
         .context("Unix control server exited with error")
     }));
 
+    if let Some(ref mgr) = state.config_manager {
+        mgr.set_tcp_listening(tcp_listener.is_some());
+    }
     if let Some((tcp_listener, legacy_digest)) = tcp_listener {
         let tcp_router = build_transport_router(
             state,
@@ -677,6 +718,24 @@ async fn handle_daemon_info(
     } else {
         "unknown".to_string()
     };
+    let (setup_needed, restart_required, control_tcp_bind, tcp_listening, supervised) =
+        if let Some(ref mgr) = state.config_manager {
+            (
+                mgr.setup_needed(),
+                mgr.restart_required(),
+                mgr.current().daemon.control_tcp_bind,
+                mgr.tcp_listening(),
+                mgr.is_supervised(),
+            )
+        } else {
+            (
+                state.ingress.agent_configs().next().is_none(),
+                false,
+                None,
+                false,
+                config::detect_supervised_runtime(),
+            )
+        };
     Ok(Json(DaemonInfo {
         instance_id,
         hostname,
@@ -687,7 +746,12 @@ async fn handle_daemon_info(
         caller_role: caller.role,
         active_runs_count: active_runs as usize,
         pending_approvals_count: pending_approvals as usize,
-        token_budgets_per_agent: state.token_budgets_per_agent.clone(),
+        token_budgets_per_agent: state.token_budgets_per_agent.read().unwrap().clone(),
+        setup_needed,
+        restart_required,
+        control_tcp_bind,
+        tcp_listening,
+        supervised,
     }))
 }
 
@@ -1246,7 +1310,7 @@ async fn handle_fire_routine(
             && agent.croft.kind == feno_protocol::CroftKind::Native;
         let (tail, untrusted) = crate::skills::render_preloaded_skills_tail(
             state.store.platform_paths(),
-            agent,
+            &agent,
             routine.mode,
             workspace.as_deref(),
             native_macos,

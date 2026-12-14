@@ -173,7 +173,7 @@ pub fn build_webhook_router(
     let daemon_webhook_secret_env = daemon_webhook_secret_env_override
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| ingress.daemon_webhook_secret_env().map(str::to_string));
+        .or_else(|| ingress.daemon_webhook_secret_env());
 
     let state = Arc::new(WebhookIngressState {
         ingress,
@@ -348,11 +348,11 @@ fn repo_matches_path_fallback(
     })
 }
 
-fn resolve_webhook_target<'a>(
-    ingress: &'a IngressEngine,
+fn resolve_webhook_target(
+    ingress: &IngressEngine,
     explicit_agent_id: Option<&str>,
     payload: &Value,
-) -> Option<(&'a AgentConfig, Option<&'a RepoConfig>)> {
+) -> Option<(AgentConfig, Option<RepoConfig>)> {
     let payload_ids = extract_payload_repo_identities(payload);
 
     if let Some(agent_id) = explicit_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -361,6 +361,7 @@ fn resolve_webhook_target<'a>(
             .repos
             .iter()
             .find(|r| repo_matches_exact_host_and_path(r, &payload_ids))
+            .cloned()
         {
             return Some((agent, Some(exact)));
         }
@@ -368,11 +369,13 @@ fn resolve_webhook_target<'a>(
             .repos
             .iter()
             .find(|r| repo_matches_path_fallback(r, &payload_ids))
+            .cloned()
         {
             return Some((agent, Some(fallback)));
         }
         if payload_ids.is_empty() || agent.repos.len() == 1 {
-            return Some((agent, agent.repos.first()));
+            let first = agent.repos.first().cloned();
+            return Some((agent, first));
         }
         return Some((agent, None));
     }
@@ -387,6 +390,7 @@ fn resolve_webhook_target<'a>(
             .repos
             .iter()
             .find(|r| repo_matches_exact_host_and_path(r, &payload_ids))
+            .cloned()
         {
             return Some((agent, Some(repo)));
         }
@@ -398,6 +402,7 @@ fn resolve_webhook_target<'a>(
             .repos
             .iter()
             .find(|r| repo_matches_path_fallback(r, &payload_ids))
+            .cloned()
         {
             return Some((agent, Some(repo)));
         }
@@ -865,8 +870,13 @@ async fn handle_forge_webhook(
 
     match target {
         Some((agent, matched_repo)) => {
-            let verified =
-                verify_request_signature(&state, forge, &headers, &raw_body, matched_repo)?;
+            let verified = verify_request_signature(
+                &state,
+                forge,
+                &headers,
+                &raw_body,
+                matched_repo.as_ref(),
+            )?;
             if is_ping {
                 return Ok((StatusCode::OK, Json(json!({ "pong": true }))).into_response());
             }
@@ -877,11 +887,11 @@ async fn handle_forge_webhook(
                 forge,
                 &event_type,
                 &delivery_id,
-                matched_repo.map(|r| r.id.as_str()),
+                matched_repo.as_ref().map(|r| r.id.as_str()),
                 &payload,
             );
             let trusted_origin = verified
-                && matched_repo.is_some_and(|repo| {
+                && matched_repo.as_ref().is_some_and(|repo| {
                     is_watched_branch_push(&event_type, &payload, repo)
                         && repo_matches_exact_host_and_path(
                             repo,

@@ -411,9 +411,9 @@ fn append_skill_mounts(argv: &mut Vec<String>, skills: &[(PathBuf, String)]) -> 
 pub struct PodmanCroftManager {
     workspace_root: PathBuf,
     socket_dir: PathBuf,
-    guest_binary_path: Option<PathBuf>,
+    guest_binary_path: StdRwLock<Option<PathBuf>>,
     platform_paths: feno_protocol::paths::PlatformPaths,
-    agents: HashMap<String, Arc<AgentCroftSlot>>,
+    agents: StdRwLock<HashMap<String, Arc<AgentCroftSlot>>>,
     runner: Arc<dyn CommandRunner>,
     dns_resolver: Arc<dyn DnsResolver>,
     native_platform: Option<NativePlatformKind>,
@@ -432,15 +432,66 @@ impl PodmanCroftManager {
     pub fn from_config(cfg: &FenoConfig) -> Result<Self> {
         let workspace_root = expand_path(&cfg.daemon.worktree_dir);
         let socket_dir = expand_path(&cfg.daemon.socket_dir);
-        let mut manager = Self::new(workspace_root, socket_dir, cfg.agents.clone())?;
+        let manager = Self::new(workspace_root, socket_dir, cfg.agents.clone())?;
         if cfg
             .agents
             .iter()
             .any(|agent| matches!(agent.croft.kind, CroftKind::Podman | CroftKind::Microvm))
         {
-            manager.guest_binary_path = feno_protocol::paths::PlatformPaths::guest_binary()?;
+            *manager.guest_binary_path.write().unwrap() =
+                feno_protocol::paths::PlatformPaths::guest_binary()?;
         }
         Ok(manager)
+    }
+
+    fn build_agent_slot(agent: AgentConfig) -> Result<Arc<AgentCroftSlot>> {
+        if agent.croft.kind == CroftKind::Kvm {
+            bail!(
+                "agent '{}' uses croft.kind = 'kvm' which is reserved for v2",
+                agent.id
+            );
+        }
+        let max_workers = agent.croft.max_ephemeral_workers.max(1);
+        Ok(Arc::new(AgentCroftSlot {
+            agent_id: agent.id.clone(),
+            config: agent.croft.clone(),
+            agent,
+            primary_mutex: Mutex::new(()),
+            primary_instance: Mutex::new(None),
+            ephemeral_semaphore: Arc::new(Semaphore::new(max_workers)),
+            ephemeral_init_mutex: Mutex::new(()),
+            ephemeral_workers: Mutex::new(HashMap::new()),
+            proxy_server: Mutex::new(None),
+            tools_cache: RwLock::new(None),
+            local_endpoint: StdRwLock::new(None),
+        }))
+    }
+
+    pub fn reload_config(&self, cfg: &FenoConfig) -> Result<()> {
+        if cfg
+            .agents
+            .iter()
+            .any(|agent| matches!(agent.croft.kind, CroftKind::Podman | CroftKind::Microvm))
+            && self.guest_binary_path.read().unwrap().is_none()
+        {
+            *self.guest_binary_path.write().unwrap() =
+                feno_protocol::paths::PlatformPaths::guest_binary()?;
+        }
+        let existing = self.agents.read().unwrap().clone();
+        let mut next = HashMap::with_capacity(cfg.agents.len());
+        for agent in &cfg.agents {
+            if let Some(prev) = existing.get(&agent.id)
+                && prev.config == agent.croft
+                && prev.agent.skills == agent.skills
+                && prev.agent.repos == agent.repos
+            {
+                next.insert(agent.id.clone(), Arc::clone(prev));
+            } else {
+                next.insert(agent.id.clone(), Self::build_agent_slot(agent.clone())?);
+            }
+        }
+        *self.agents.write().unwrap() = next;
+        Ok(())
     }
 
     pub fn new(
@@ -450,27 +501,8 @@ impl PodmanCroftManager {
     ) -> Result<Self> {
         let mut agents = HashMap::with_capacity(agent_configs.len());
         for agent in agent_configs {
-            if agent.croft.kind == CroftKind::Kvm {
-                bail!(
-                    "agent '{}' uses croft.kind = 'kvm' which is reserved for v2",
-                    agent.id
-                );
-            }
-            let max_workers = agent.croft.max_ephemeral_workers.max(1);
-            let slot = Arc::new(AgentCroftSlot {
-                agent_id: agent.id.clone(),
-                config: agent.croft.clone(),
-                agent: agent.clone(),
-                primary_mutex: Mutex::new(()),
-                primary_instance: Mutex::new(None),
-                ephemeral_semaphore: Arc::new(Semaphore::new(max_workers)),
-                ephemeral_init_mutex: Mutex::new(()),
-                ephemeral_workers: Mutex::new(HashMap::new()),
-                proxy_server: Mutex::new(None),
-                tools_cache: RwLock::new(None),
-                local_endpoint: StdRwLock::new(None),
-            });
-            agents.insert(agent.id, slot);
+            let id = agent.id.clone();
+            agents.insert(id, Self::build_agent_slot(agent)?);
         }
 
         let default_ipc = MicrovmIpcMode::default();
@@ -483,9 +515,9 @@ impl PodmanCroftManager {
         Ok(Self {
             workspace_root,
             socket_dir,
-            guest_binary_path: None,
+            guest_binary_path: StdRwLock::new(None),
             platform_paths: feno_protocol::paths::PlatformPaths::discover(),
-            agents,
+            agents: StdRwLock::new(agents),
             runner: Arc::new(SystemCommandRunner),
             dns_resolver: Arc::new(SystemDnsResolver),
             native_platform: None,
@@ -506,14 +538,14 @@ impl PodmanCroftManager {
         self
     }
 
-    pub fn with_guest_binary_path(mut self, binary: &Path) -> Result<Self> {
+    pub fn with_guest_binary_path(self, binary: &Path) -> Result<Self> {
         if !feno_protocol::paths::is_static_linux_guest(binary) {
             bail!(
                 "guest binary is not a static Linux executable for this architecture: {}",
                 binary.display()
             );
         }
-        self.guest_binary_path = Some(binary.canonicalize()?);
+        *self.guest_binary_path.write().unwrap() = Some(binary.canonicalize()?);
         Ok(self)
     }
 
@@ -571,6 +603,8 @@ impl PodmanCroftManager {
 
     fn agent_slot(&self, agent_id: &str) -> Result<Arc<AgentCroftSlot>> {
         self.agents
+            .read()
+            .unwrap()
             .get(agent_id)
             .cloned()
             .ok_or_else(|| anyhow!("unknown agent '{agent_id}' in PodmanCroftManager"))
@@ -887,12 +921,13 @@ impl PodmanCroftManager {
         }
         append_skill_mounts(&mut argv, &self.skill_mounts(slot, RunMode::Mutating)?)?;
 
+        let guest_binary = self.guest_binary_path.read().unwrap().clone();
         append_guest_entrypoint_args(
             &mut argv,
             &slot.config,
             &rpc_binding.guest_listen_uri,
             &network_plan,
-            self.guest_binary_path.as_deref(),
+            guest_binary.as_deref(),
         )?;
 
         Ok(PodmanRunSpec {
@@ -948,12 +983,13 @@ impl PodmanCroftManager {
         }
         append_skill_mounts(&mut argv, &self.skill_mounts(slot, RunMode::Readonly)?)?;
 
+        let guest_binary = self.guest_binary_path.read().unwrap().clone();
         append_guest_entrypoint_args(
             &mut argv,
             &slot.config,
             &rpc_binding.guest_listen_uri,
             &network_plan,
-            self.guest_binary_path.as_deref(),
+            guest_binary.as_deref(),
         )?;
 
         Ok(PodmanRunSpec {
@@ -1713,7 +1749,8 @@ impl PodmanCroftManager {
 
     /// Gracefully stops all active ephemeral workers, primary sandboxes/containers, and allowlist proxies.
     pub async fn shutdown(&self) -> Result<()> {
-        for slot in self.agents.values() {
+        let slots: Vec<Arc<AgentCroftSlot>> = self.agents.read().unwrap().values().cloned().collect();
+        for slot in slots {
             let drained_workers: Vec<Arc<EphemeralWorkerInstance>> = {
                 let mut workers = slot.ephemeral_workers.lock().await;
                 workers.drain().map(|(_, w)| w).collect()

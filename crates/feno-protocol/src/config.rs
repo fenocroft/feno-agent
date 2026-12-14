@@ -11,6 +11,7 @@ use std::{
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FenoConfig {
+    #[serde(default)]
     pub daemon: DaemonConfig,
     #[serde(default)]
     pub providers: BTreeMap<String, ProviderConfig>,
@@ -87,6 +88,23 @@ fn default_socket_dir() -> String {
         .socket_dir
         .to_string_lossy()
         .into()
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            state_db: default_state_db(),
+            mirror_dir: default_mirror_dir(),
+            worktree_dir: default_worktree_dir(),
+            socket_dir: default_socket_dir(),
+            control_unix_socket: String::new(),
+            control_tcp_bind: None,
+            control_bearer_token_env: None,
+            webhook_secret_env: None,
+            public_webhook_base_url: None,
+            routines_dir: default_routines_dir(),
+        }
+    }
 }
 
 impl DaemonConfig {
@@ -594,6 +612,59 @@ impl FenoConfig {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
         Self::from_toml_str(&raw)
+    }
+
+    /// Generates a minimal, valid `fenod.toml` with zero providers/models/agents so `fenod`
+    /// can start immediately on a fresh install and be configured through the UI or CLI.
+    pub fn bootstrap_minimal_toml(paths: &PlatformPaths) -> String {
+        let routines_dir = toml::Value::String(
+            paths
+                .config_dir
+                .join("routines")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        format!(
+            "# FenoCroft daemon configuration (auto-bootstrapped).\n\
+             # Configure providers, models, agents, and settings via the FenoCroft UI or edit this file.\n\n\
+             [daemon]\n\
+             routines_dir = {routines_dir}\n"
+        )
+    }
+
+    /// Loads `fenod.toml` from `path`, or creates a minimal config and private runtime directories
+    /// when `path` does not yet exist. Returns `(config, was_bootstrapped)`.
+    pub fn load_or_bootstrap(path: &Path, paths: &PlatformPaths) -> Result<(Self, bool)> {
+        if path.exists() {
+            return Ok((Self::load_from_path(path)?, false));
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            PlatformPaths::ensure_private_dir(parent)?;
+        }
+        PlatformPaths::ensure_private_dir(&paths.config_dir.join("prompts"))?;
+        PlatformPaths::ensure_private_dir(&paths.config_dir.join("routines"))?;
+        let raw = Self::bootstrap_minimal_toml(paths);
+        let cfg = Self::from_toml_str(&raw)?;
+        #[cfg(unix)]
+        {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| format!("failed to create {}", path.display()))?;
+            file.write_all(raw.as_bytes())?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(path, raw)
+                .with_context(|| format!("failed to create {}", path.display()))?;
+        }
+        Ok((cfg, true))
     }
 
     pub fn validate(&self) -> Result<()> {

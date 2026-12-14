@@ -7,7 +7,7 @@ use fenod::{
     chat::ChatCoordinator,
     cli::Cli,
     context::ZeroVectorContextEngine,
-    control::{ControlState, serve_control_plane},
+    control::{ControlState, RuntimeConfigManager, serve_control_plane},
     croft::PodmanCroftManager,
     ingress::{
         IngressEngine, mcp_events::McpEventSupervisor, schedulers::spawn_ingress_schedulers,
@@ -15,7 +15,7 @@ use fenod::{
     mcp_host::McpPluginManager,
     orchestrator::{Orchestrator, load_system_instructions},
     policy::{HostAndCroftToolRouter, MultiForgeScmProvider, host_tool_specs},
-    providers::{build_provider_registry, compute_static_prefix_sha},
+    providers::{build_provider_registry_with_secrets, compute_static_prefix_sha},
     routines::RoutineEngine,
     store::StateStore,
 };
@@ -46,12 +46,25 @@ async fn main() -> Result<()> {
         .with_target(true)
         .init();
 
-    let config_path = cli
-        .config
-        .map(|p| expand_path(&p.to_string_lossy()))
-        .unwrap_or_else(|| PlatformPaths::discover().config_file());
-    info!(config = %config_path.display(), "Loading fenod configuration");
-    let cfg = FenoConfig::load_from_path(&config_path)?;
+    let paths = PlatformPaths::discover();
+    let (config_path, cfg) = if let Some(explicit) = cli.config {
+        let path = expand_path(&explicit.to_string_lossy());
+        info!(config = %path.display(), "Loading fenod configuration");
+        let cfg = FenoConfig::load_from_path(&path)?;
+        (path, cfg)
+    } else {
+        let path = paths.config_file();
+        let (cfg, bootstrapped) = FenoConfig::load_or_bootstrap(&path, &paths)?;
+        if bootstrapped {
+            info!(
+                config = %path.display(),
+                "Bootstrapped minimal fenod configuration; configure providers and agents via the UI or CLI"
+            );
+        } else {
+            info!(config = %path.display(), "Loading fenod configuration");
+        }
+        (path, cfg)
+    };
 
     let state_db_path = expand_path(&cfg.daemon.state_db);
     let mirror_dir = expand_path(&cfg.daemon.mirror_dir);
@@ -74,17 +87,24 @@ async fn main() -> Result<()> {
         .build()
         .context("failed building HTTP client")?;
 
-    let providers = build_provider_registry(&cfg, http_client.clone())?;
-    let context: Arc<dyn ContextProvider> =
-        Arc::new(ZeroVectorContextEngine::from_config(store.clone(), &cfg));
+    let secrets_path = store.platform_paths().config_dir.join("secrets.env");
+    let startup_secrets = fenod::mcp_host::load_secrets_map(&secrets_path).unwrap_or_else(|err| {
+        warn!(error = ?err, "Failed loading managed secrets.env on startup; falling back to process env");
+        Default::default()
+    });
+    let providers = build_provider_registry_with_secrets(&cfg, http_client.clone(), &startup_secrets)?;
+    let context_engine = Arc::new(ZeroVectorContextEngine::from_config(store.clone(), &cfg));
+    let context: Arc<dyn ContextProvider> = context_engine.clone();
     let podman_croft = Arc::new(PodmanCroftManager::from_config(&cfg)?);
     let croft: Arc<dyn CroftManager> = podman_croft.clone();
-    let scm: Arc<dyn ScmProvider> = Arc::new(MultiForgeScmProvider::new(http_client.clone()));
+    let scm: Arc<dyn ScmProvider> = Arc::new(
+        MultiForgeScmProvider::new(http_client.clone()).with_secrets_path(secrets_path),
+    );
     let mcp_plugins = Arc::new(
         McpPluginManager::from_configs(&cfg.mcp_plugins, http_client.clone())?
             .with_control_paths(config_path.clone(), store.platform_paths())?,
     );
-    let tool_router: Arc<dyn ToolRouter> = Arc::new(
+    let host_tool_router = Arc::new(
         HostAndCroftToolRouter::from_config(
             store.clone(),
             Arc::clone(&context),
@@ -94,6 +114,7 @@ async fn main() -> Result<()> {
         )
         .with_mcp_plugins(Arc::clone(&mcp_plugins)),
     );
+    let tool_router: Arc<dyn ToolRouter> = host_tool_router.clone();
 
     // Register configured agents in SQLite with initial static_prefix_sha & heartbeat schedule.
     let now_ms = StateStore::now_ms();
@@ -171,6 +192,14 @@ async fn main() -> Result<()> {
         &cfg,
     );
 
+    let config_manager = Arc::new(
+        RuntimeConfigManager::new(config_path.clone(), cfg.clone())
+            .with_context_engine(context_engine)
+            .with_croft_manager(podman_croft.clone())
+            .with_tool_router(host_tool_router)
+            .with_shutdown_token(shutdown.clone()),
+    );
+
     let control_state = Arc::new(
         ControlState::new(
             store.clone(),
@@ -181,6 +210,7 @@ async fn main() -> Result<()> {
         .with_chat_coordinator(Arc::clone(&chat_coordinator))
         .with_mcp_event_supervisor(Arc::clone(&mcp_event_supervisor))
         .with_routine_engine(Arc::clone(&routine_engine))
+        .with_config_manager(config_manager)
         .with_token_budgets(&cfg),
     );
 

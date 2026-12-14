@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
-use feno_protocol::paths::{PlatformPaths, is_executable_file};
+use feno_protocol::{
+    FenoConfig,
+    paths::{PlatformPaths, is_executable_file},
+};
 use std::{
     env,
     path::{Path, PathBuf},
@@ -68,7 +71,10 @@ pub async fn run(action: &ServiceAction) -> Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-async fn install(enable: bool) -> Result<String> {
+pub(crate) async fn install(enable: bool) -> Result<String> {
+    let paths = PlatformPaths::discover();
+    let config_path = paths.config_file();
+    let (_, bootstrapped) = FenoConfig::load_or_bootstrap(&config_path, &paths)?;
     let unit = PlatformPaths::systemd_user_dir().join("fenod.service");
     if !packaged_unit_present() && !unit.exists() {
         let bin = daemon_binary();
@@ -76,7 +82,7 @@ async fn install(enable: bool) -> Result<String> {
             is_executable_file(&bin),
             "cannot locate fenod; install it alongside feno"
         );
-        let contents = systemd_unit(&bin, &PlatformPaths::discover().config_file());
+        let contents = systemd_unit(&bin, &config_path);
         crate::onboarding::write_scaffold_file(
             &unit,
             &contents,
@@ -89,10 +95,23 @@ async fn install(enable: bool) -> Result<String> {
     if enable {
         checked(Command::new("systemctl").args(["--user", "enable", "--now", "fenod.service"]))
             .await?;
-        Ok("fenod.service enabled and started".into())
+        if bootstrapped {
+            Ok(format!(
+                "Bootstrapped {} and started fenod.service",
+                config_path.display()
+            ))
+        } else {
+            Ok("fenod.service enabled and started".into())
+        }
     } else {
         Ok("fenod.service installed; use `feno service install --enable` to start it".into())
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) async fn restart() -> Result<String> {
+    checked(Command::new("systemctl").args(["--user", "restart", "fenod.service"])).await?;
+    Ok("fenod.service restarted".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -120,7 +139,10 @@ fn launch_domain() -> String {
 }
 
 #[cfg(target_os = "macos")]
-async fn install(enable: bool) -> Result<String> {
+pub(crate) async fn install(enable: bool) -> Result<String> {
+    let paths = PlatformPaths::discover();
+    let config_path = paths.config_file();
+    let _ = FenoConfig::load_or_bootstrap(&config_path, &paths)?;
     let home = env::var_os("HOME").context("HOME is not set")?;
     let path = PathBuf::from(home)
         .join("Library/LaunchAgents")
@@ -138,7 +160,7 @@ async fn install(enable: bool) -> Result<String> {
     }
     let contents = include_str!("../../../packaging/macos/dev.fenocroft.fenod.plist")
         .replace("@FENOD@", &xml(&bin))
-        .replace("@CONFIG@", &xml(&PlatformPaths::discover().config_file()));
+        .replace("@CONFIG@", &xml(&config_path));
     crate::onboarding::write_scaffold_file(
         &path,
         &contents,
@@ -167,6 +189,13 @@ async fn install(enable: bool) -> Result<String> {
     } else {
         Ok(format!("Installed LaunchAgent at {}", path.display()))
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn restart() -> Result<String> {
+    let target = format!("{}/{LABEL}", launch_domain());
+    checked(Command::new("launchctl").args(["kickstart", "-k", &target])).await?;
+    Ok(format!("{LABEL} restarted"))
 }
 
 #[cfg(target_os = "macos")]

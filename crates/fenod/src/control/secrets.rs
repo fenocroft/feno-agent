@@ -26,26 +26,63 @@ fn path(state: &ControlState) -> PathBuf {
 
 async fn list(State(state): State<Arc<ControlState>>) -> Result<Json<Vec<SecretStatus>>, ApiError> {
     let secrets = secret_file::read(&path(&state)).map_err(|_| file_error())?;
-    let mut keys: BTreeSet<_> = secrets.values.keys().cloned().collect();
+    let mut keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for key in secrets.values.keys() {
+        keys.entry(key.clone()).or_default();
+    }
     if let Some(manager) = manager(&state) {
         for config in manager.plugin_configs().values() {
-            keys.extend(
-                config
-                    .env_from_host
-                    .values()
-                    .chain(&config.bearer_token_env)
-                    .map(|key| key.trim())
-                    .filter(|key| secret_file::valid_key(key))
-                    .map(str::to_owned),
-            );
+            for key in config
+                .env_from_host
+                .values()
+                .chain(&config.bearer_token_env)
+                .map(|key| key.trim())
+                .filter(|key| secret_file::valid_key(key))
+            {
+                keys.entry(key.to_owned())
+                    .or_default()
+                    .insert("plugin".to_owned());
+            }
         }
+    }
+    let cfg = state.current_config();
+    for provider in cfg.providers.values() {
+        let key = provider.api_key_env.trim();
+        if secret_file::valid_key(key) {
+            keys.entry(key.to_owned())
+                .or_default()
+                .insert("provider".to_owned());
+        }
+    }
+    for agent in &cfg.agents {
+        for repo in &agent.repos {
+            for raw in [&repo.scm_token_env, &repo.webhook_secret_env] {
+                if let Some(key) = raw.as_deref().map(str::trim)
+                    && secret_file::valid_key(key)
+                {
+                    keys.entry(key.to_owned())
+                        .or_default()
+                        .insert("repo".to_owned());
+                }
+            }
+        }
+    }
+    if let Some(key) = cfg.daemon.webhook_secret_env.as_deref().map(str::trim)
+        && secret_file::valid_key(key)
+    {
+        keys.entry(key.to_owned())
+            .or_default()
+            .insert("daemon".to_owned());
     }
     Ok(Json(statuses(keys, &secrets)))
 }
 
-fn statuses(keys: BTreeSet<String>, secrets: &secret_file::SecretFile) -> Vec<SecretStatus> {
+fn statuses(
+    keys: BTreeMap<String, BTreeSet<String>>,
+    secrets: &secret_file::SecretFile,
+) -> Vec<SecretStatus> {
     keys.into_iter()
-        .map(|key| {
+        .map(|(key, sources)| {
             let managed = secrets.values.get(&key);
             let configured = match managed {
                 Some(value) => !value.trim().is_empty(),
@@ -55,6 +92,7 @@ fn statuses(keys: BTreeSet<String>, secrets: &secret_file::SecretFile) -> Vec<Se
                 key,
                 configured,
                 updated_at: managed.and(secrets.updated_at),
+                sources: sources.into_iter().collect(),
             }
         })
         .collect()
@@ -137,6 +175,7 @@ async fn change(
                 }
             })
             .await;
+        super::super::config::reload_after_secret_change(&state).await;
         Ok(StatusCode::NO_CONTENT)
     })
     .await

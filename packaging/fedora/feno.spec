@@ -1,4 +1,4 @@
-%{!?feno_version:%global feno_version 0.4.0}
+%{!?feno_version:%global feno_version 0.5.0}
 %global debug_package %{nil}
 %global _build_id_links none
 Name:           feno
@@ -103,6 +103,9 @@ fi
 %{_docdir}/feno/
 
 %changelog
+* Wed Dec 16 2026 feno contributors <fenocroft@users.noreply.github.com> - 0.5.0-1
+- Add live model discovery with TTL caching across OpenAI-compatible, Ollama, Anthropic, and ACP providers, GET /v1/models/discover and GET /v1/config/providers/{id}/models endpoints, feno models CLI, and model availability verification in doctor.
+
 * Wed Dec 16 2026 feno contributors <fenocroft@users.noreply.github.com> - 0.4.0-1
 - Add Agent Client Protocol (ACP) provider support (stdio in croft/host, HTTP+SSE, WebSocket), Host MCP & credential-injecting upstream proxies, opt-in croft config mounts, Official ACP Registry managed adapter installer, and feno acp CLI.
 

@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     routing::{get, post, put},
 };
 use feno_protocol::{
@@ -20,15 +20,15 @@ use feno_protocol::{
     ScmKind, expand_path, parse_duration_str,
     paths::PlatformPaths,
     ui_api::{
-        AgentConfigDto, ChatSettingsDto, DaemonConfigResponse, DaemonSettingsDto, ModelProfileDto,
+        AgentConfigDto, ChatSettingsDto, DaemonConfigResponse, DaemonSettingsDto,
+        ListDiscoveredModelsResponse, ModelProfileDto, ProviderModelsDiscoveryDto,
         ProviderSummaryDto, RepoConfigDto, RestartDaemonResponse, TestProviderRequest,
         TestProviderResponse, UiSseEvent, UpdateDaemonSettingsRequest, UpsertAgentRequest,
         UpsertModelProfileRequest, UpsertProviderRequest,
     },
 };
-use serde_json::Value;
+use serde::Deserialize;
 use std::{
-    collections::BTreeSet,
     fs,
     io::Write,
     net::SocketAddr,
@@ -38,7 +38,7 @@ use std::{
         Arc, RwLock as StdRwLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::Mutex as TokioMutex;
 use tokio_util::sync::CancellationToken;
@@ -153,6 +153,12 @@ pub(crate) fn detect_supervised_runtime() -> bool {
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct DiscoverModelsQuery {
+    #[serde(default)]
+    refresh: bool,
+}
+
 pub(super) fn routes() -> Router<Arc<ControlState>> {
     Router::new()
         .route("/v1/config", get(handle_get_config))
@@ -161,7 +167,12 @@ pub(super) fn routes() -> Router<Arc<ControlState>> {
             "/v1/config/providers/{id}",
             put(handle_upsert_provider).delete(handle_delete_provider),
         )
+        .route(
+            "/v1/config/providers/{id}/models",
+            get(handle_discover_provider_models),
+        )
         .route("/v1/config/providers/test", post(handle_test_provider))
+        .route("/v1/models/discover", get(handle_discover_all_models))
         .route(
             "/v1/config/models/{id}",
             put(handle_upsert_model).delete(handle_delete_model),
@@ -407,6 +418,49 @@ async fn handle_delete_provider(
     Ok(Json(build_config_response(&state, mgr, &new_cfg)))
 }
 
+async fn handle_discover_all_models(
+    State(state): State<Arc<ControlState>>,
+    Query(query): Query<DiscoverModelsQuery>,
+) -> Result<Json<ListDiscoveredModelsResponse>, ApiError> {
+    let cfg = state.current_config();
+    let secrets_path = state.store.platform_paths().config_dir.join("secrets.env");
+    let secrets = secret_file::read(&secrets_path)
+        .map(|f| f.values)
+        .unwrap_or_default();
+    let resp = state
+        .model_discovery
+        .discover_all(&cfg, &secrets, state.store.platform_paths(), query.refresh)
+        .await;
+    Ok(Json(resp))
+}
+
+async fn handle_discover_provider_models(
+    State(state): State<Arc<ControlState>>,
+    Path(id): Path<String>,
+    Query(query): Query<DiscoverModelsQuery>,
+) -> Result<Json<ProviderModelsDiscoveryDto>, ApiError> {
+    validate_identifier(&id, "provider")?;
+    let cfg = state.current_config();
+    let Some(prov) = cfg.providers.get(&id) else {
+        return Err(ApiError::NotFound(format!("provider '{id}' not found")));
+    };
+    let secrets_path = state.store.platform_paths().config_dir.join("secrets.env");
+    let secrets = secret_file::read(&secrets_path)
+        .map(|f| f.values)
+        .unwrap_or_default();
+    let resp = state
+        .model_discovery
+        .discover_provider(
+            &id,
+            prov,
+            &secrets,
+            state.store.platform_paths(),
+            query.refresh,
+        )
+        .await;
+    Ok(Json(resp))
+}
+
 async fn handle_test_provider(
     State(state): State<Arc<ControlState>>,
     Json(req): Json<TestProviderRequest>,
@@ -418,6 +472,12 @@ async fn handle_test_provider(
     let secrets = secret_file::read(&secrets_path)
         .map(|f| f.values)
         .unwrap_or_default();
+
+    let current_cfg = state.current_config();
+    let saved_prov = req
+        .provider_id
+        .as_deref()
+        .and_then(|pid| current_cfg.providers.get(pid));
 
     let resolved_key = req
         .api_key
@@ -431,149 +491,45 @@ async fn handle_test_provider(
                 .and_then(|env_key| secret_file::resolve_value(&secrets, env_key))
         })
         .or_else(|| {
-            let pid = req.provider_id.as_deref()?;
-            let cfg = state.current_config();
-            let prov = cfg.providers.get(pid)?;
-            secret_file::resolve_value(&secrets, &prov.api_key_env)
+            saved_prov.and_then(|prov| secret_file::resolve_value(&secrets, &prov.api_key_env))
         });
 
-    if protocol == ProviderProtocol::Acp {
-        let acp_cfg = if let Some(dto) = req.acp.clone() {
-            acp_dto_to_config(dto)
-        } else if let Some(pid) = req.provider_id.as_deref() {
-            state
-                .current_config()
-                .providers
-                .get(pid)
-                .and_then(|p| p.acp.clone())
-                .ok_or_else(|| ApiError::BadRequest("missing ACP configuration to probe".into()))?
+    let extra_headers = req
+        .extra_headers
+        .clone()
+        .or_else(|| saved_prov.map(|p| p.extra_headers.clone()))
+        .unwrap_or_default();
+
+    let acp_cfg = if protocol == ProviderProtocol::Acp {
+        if let Some(dto) = req.acp.clone() {
+            Some(acp_dto_to_config(dto))
+        } else if let Some(acp) = saved_prov.and_then(|p| p.acp.clone()) {
+            Some(acp)
         } else {
             return Err(ApiError::BadRequest(
                 "protocol = 'acp' requires an 'acp' configuration object to test".into(),
             ));
-        };
-        let extra_headers = req
-            .provider_id
-            .as_deref()
-            .and_then(|pid| {
-                state
-                    .current_config()
-                    .providers
-                    .get(pid)
-                    .map(|p| p.extra_headers.clone())
-            })
-            .unwrap_or_default();
-        let probe = crate::providers::probe_acp_provider(
-            &base_url,
-            resolved_key.as_deref(),
-            &extra_headers,
-            &acp_cfg,
-            &secrets,
-            state.store.platform_paths(),
-        )
-        .await;
-        return Ok(Json(probe));
-    }
-
-    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-        return Err(ApiError::BadRequest(
-            "provider base_url must start with http:// or https://".into(),
-        ));
-    }
-
-    let probe_url = match protocol {
-        ProviderProtocol::AnthropicMessages => {
-            if base_url.ends_with("/v1") {
-                format!("{base_url}/models")
-            } else {
-                format!("{base_url}/v1/models")
-            }
         }
-        ProviderProtocol::OpenaiChat | ProviderProtocol::OpenaiResponses => {
-            format!("{base_url}/models")
+    } else {
+        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+            return Err(ApiError::BadRequest(
+                "provider base_url must start with http:// or https://".into(),
+            ));
         }
-        ProviderProtocol::Acp => unreachable!("handled above"),
+        None
     };
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .map_err(|err| ApiError::Internal(format!("failed building probe HTTP client: {err}")))?;
-
-    let mut request = client.get(&probe_url);
-    match protocol {
-        ProviderProtocol::AnthropicMessages => {
-            request = request.header("anthropic-version", "2023-06-01");
-            if let Some(ref key) = resolved_key {
-                request = request.header("x-api-key", key);
-            }
-        }
-        ProviderProtocol::OpenaiChat | ProviderProtocol::OpenaiResponses => {
-            if let Some(ref key) = resolved_key {
-                request = request.bearer_auth(key);
-            }
-        }
-        ProviderProtocol::Acp => unreachable!("handled above"),
-    }
-
-    let started = Instant::now();
-    let resp = match request.send().await {
-        Ok(r) => r,
-        Err(err) => {
-            return Ok(Json(TestProviderResponse {
-                reachable: false,
-                status_code: None,
-                latency_ms: started.elapsed().as_millis() as u64,
-                models: Vec::new(),
-                message: format!("Could not reach {probe_url}: {err}"),
-                acp_agent: None,
-            }));
-        }
-    };
-    let latency_ms = started.elapsed().as_millis() as u64;
-    let status = resp.status();
-    let body = resp.text().await.unwrap_or_default();
-
-    if status.is_success() {
-        let models = parse_discovered_models(&body);
-        let message = if models.is_empty() {
-            format!("Connected (HTTP {}, {}ms).", status.as_u16(), latency_ms)
-        } else {
-            format!(
-                "Connected (HTTP {}, {}ms) — discovered {} model(s).",
-                status.as_u16(),
-                latency_ms,
-                models.len()
-            )
-        };
-        return Ok(Json(TestProviderResponse {
-            reachable: true,
-            status_code: Some(status.as_u16()),
-            latency_ms,
-            models,
-            message,
-            acp_agent: None,
-        }));
-    }
-
-    let message = match status.as_u16() {
-        401 | 403 => format!(
-            "Endpoint reached (HTTP {}), but authentication failed — check your API key.",
-            status.as_u16()
-        ),
-        404 => format!(
-            "Endpoint reached (HTTP 404 at {probe_url}) — verify base_url includes /v1 if required."
-        ),
-        code => format!("Endpoint returned HTTP {code} ({latency_ms}ms)."),
-    };
-    Ok(Json(TestProviderResponse {
-        reachable: false,
-        status_code: Some(status.as_u16()),
-        latency_ms,
-        models: Vec::new(),
-        message,
-        acp_agent: None,
-    }))
+    let probe = crate::providers::discovery::probe_provider_models(
+        protocol,
+        &base_url,
+        resolved_key.as_deref(),
+        &extra_headers,
+        acp_cfg.as_ref(),
+        &secrets,
+        state.store.platform_paths(),
+    )
+    .await;
+    Ok(Json(probe))
 }
 
 async fn handle_upsert_model(
@@ -1127,6 +1083,7 @@ pub(super) async fn apply_reloaded_config(
     }
 
     *mgr.current.write().unwrap() = new_cfg.clone();
+    state.model_discovery.invalidate_all();
     state.refresh_token_budgets(&new_cfg);
 
     let restart_required = mgr.restart_required();
@@ -1146,6 +1103,7 @@ pub(super) async fn apply_reloaded_config(
 }
 
 pub(crate) async fn reload_after_secret_change(state: &ControlState) {
+    state.model_discovery.invalidate_all();
     let Some(mgr) = state.config_manager.as_ref() else {
         return;
     };
@@ -1629,38 +1587,10 @@ fn scm_kind_as_str(kind: ScmKind) -> &'static str {
     }
 }
 
-fn parse_discovered_models(body: &str) -> Vec<String> {
-    let Ok(val) = serde_json::from_str::<Value>(body) else {
-        return Vec::new();
-    };
-    let mut found = BTreeSet::new();
-    if let Some(arr) = val.get("data").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(id) = item.get("id").and_then(Value::as_str)
-                && !id.trim().is_empty()
-            {
-                found.insert(id.trim().to_string());
-            }
-        }
-    }
-    if let Some(arr) = val.get("models").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(name) = item
-                .get("name")
-                .or_else(|| item.get("id"))
-                .and_then(Value::as_str)
-                && !name.trim().is_empty()
-            {
-                found.insert(name.trim().to_string());
-            }
-        }
-    }
-    found.into_iter().take(100).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use crate::{
         control::{ControlState, build_transport_router, auth::Transport},
         ingress::IngressEngine,
@@ -1918,5 +1848,97 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(res["reachable"], false);
         assert_eq!(res["status_code"], 401);
+    }
+
+    #[tokio::test]
+    async fn discover_endpoints_return_models_availability_and_doctor_warns_on_missing_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, _, _) = make_bootstrapped_router(tmp.path()).await;
+
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    { "id": "qwen3:30b", "max_model_len": 65536 },
+                    { "id": "llama-3.3-70b" }
+                ]
+            })))
+            .mount(&mock)
+            .await;
+
+        let (st, _) = send_json(
+            &app,
+            "PUT",
+            "/v1/config/providers/local",
+            Some(json!({
+                "protocol": "openai_chat",
+                "base_url": format!("{}/v1", mock.uri()),
+                "max_concurrency": 2
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = send_json(
+            &app,
+            "PUT",
+            "/v1/config/models/ok_profile",
+            Some(json!({
+                "provider": "local",
+                "model": "qwen3:30b",
+                "max_context_tokens": 65536
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = send_json(
+            &app,
+            "PUT",
+            "/v1/config/models/stale_profile",
+            Some(json!({
+                "provider": "local",
+                "model": "missing-model",
+                "max_context_tokens": 32768
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Single-provider discovery
+        let (st, single) = send_json(&app, "GET", "/v1/config/providers/local/models", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(single["reachable"], true);
+        assert_eq!(single["cached"], false);
+        assert_eq!(single["models"].as_array().unwrap().len(), 2);
+
+        // Unknown provider returns 404
+        let (st, _) = send_json(&app, "GET", "/v1/config/providers/unknown/models", None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        // All-provider discovery hits cache and computes profile_availability
+        let (st, all) = send_json(&app, "GET", "/v1/models/discover", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(all["providers"][0]["cached"], true);
+        assert_eq!(all["profile_availability"]["ok_profile"], "available");
+        assert_eq!(all["profile_availability"]["stale_profile"], "unavailable");
+
+        // /v1/doctor emits a warn check for `models`
+        let (st, doc) = send_json(&app, "GET", "/v1/doctor", None).await;
+        assert_eq!(st, StatusCode::OK);
+        let models_check = doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "models")
+            .expect("doctor must include models check");
+        assert_eq!(models_check["status"], "warn");
+        assert!(
+            models_check["detail"]
+                .as_str()
+                .unwrap()
+                .contains("stale_profile")
+        );
     }
 }

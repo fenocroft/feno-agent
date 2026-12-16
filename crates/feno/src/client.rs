@@ -8,7 +8,10 @@ use feno_protocol::{
     ListRoutinesQuery, ListRoutinesResponse, ListRunsQuery, ListRunsResponse, PostEventRequest,
     PostEventResponse, RoutineDetailResponse, RoutineMutationResponse, RoutineSummaryDto,
     RunDetailResponse, SteerRequest, SteerResponse,
-    ui_api::{InstallAcpAgentRequest, InstallAcpAgentResponse, ListAcpRegistryResponse},
+    ui_api::{
+        DaemonConfigResponse, InstallAcpAgentRequest, InstallAcpAgentResponse,
+        ListAcpRegistryResponse, ListDiscoveredModelsResponse, ProviderModelsDiscoveryDto,
+    },
 };
 use http::{Method, Request, header};
 use http_body_util::{BodyExt, Full};
@@ -335,6 +338,36 @@ impl ControlClient {
             let preview = String::from_utf8_lossy(&resp_bytes);
             format!("failed to parse JSON response from DELETE {path}: {preview}")
         })
+    }
+
+    pub async fn get_config(&self) -> Result<DaemonConfigResponse> {
+        self.request_json::<(), DaemonConfigResponse>(Method::GET, "/v1/config", None)
+            .await
+    }
+
+    pub async fn discover_models(&self, refresh: bool) -> Result<ListDiscoveredModelsResponse> {
+        let path = if refresh {
+            "/v1/models/discover?refresh=true"
+        } else {
+            "/v1/models/discover"
+        };
+        self.request_json::<(), ListDiscoveredModelsResponse>(Method::GET, path, None)
+            .await
+    }
+
+    pub async fn discover_provider_models(
+        &self,
+        provider_id: &str,
+        refresh: bool,
+    ) -> Result<ProviderModelsDiscoveryDto> {
+        let encoded = encode_uri_component(provider_id);
+        let path = if refresh {
+            format!("/v1/config/providers/{encoded}/models?refresh=true")
+        } else {
+            format!("/v1/config/providers/{encoded}/models")
+        };
+        self.request_json::<(), ProviderModelsDiscoveryDto>(Method::GET, &path, None)
+            .await
     }
 
     /// `GET /v1/runs/{id}/events?after_seq={n}` (Server-Sent Events stream)

@@ -139,6 +139,8 @@ export type DaemonSettingsDto = { config_path: string, control_unix_socket: stri
  */
 export type DeltaKind = "reasoning" | "text" | "tool_call";
 
+export type DiscoveredModelDto = { id: string, display_name?: string, description?: string, owned_by?: string, context_window?: number, max_output_tokens?: number, is_default: boolean, };
+
 export type DoctorCheckItem = { name: string, status: DoctorCheckStatus, detail: string, };
 
 export type DoctorCheckStatus = "ok" | "warn" | "fail";
@@ -181,6 +183,8 @@ export type ListAgentsResponse = { agents: Array<AgentSummary>, };
 
 export type ListApprovalsResponse = { approvals: Array<ApprovalItem>, };
 
+export type ListDiscoveredModelsResponse = { providers: Array<ProviderModelsDiscoveryDto>, profile_availability: Record<string, ModelProfileAvailability>, };
+
 export type ListPluginsResponse = { plugins: Array<PluginRow>, source: string | null, generated_at: string | null, };
 
 export type ListRoutinesQuery = { agent_id?: string, status?: string, origin?: string, };
@@ -209,6 +213,8 @@ export type MemoryScope = { "kind": "global" } | { "kind": "agent", "id": string
 export type MessageRole = "user" | "assistant";
 
 export type MisfirePolicy = { "policy": "skip" } | { "policy": "fire_once_within", window_ms: number, };
+
+export type ModelProfileAvailability = "available" | "unavailable" | "unknown";
 
 export type ModelProfileDto = { id: string, provider: string, model: string, max_context_tokens: number, max_output_tokens: number, temperature: number | null, };
 
@@ -240,6 +246,8 @@ export type PostEventResponse = { event_id: string, deduplicated: boolean, run_i
 export type Predicate = { path: string, op: PredicateOp, value: JsonValue, };
 
 export type PredicateOp = "eq" | "ne" | "in" | "contains" | "matches" | "exists";
+
+export type ProviderModelsDiscoveryDto = { provider_id: string, protocol: string, reachable: boolean, status_code: number | null, latency_ms: number, fetched_at_ms: number, cached: boolean, models: Array<DiscoveredModelDto>, error?: string, acp_agent?: AcpAgentProbeInfo, };
 
 export type ProviderSummaryDto = { id: string, protocol: string, base_url: string, api_key_env: string, api_key_configured: boolean, max_concurrency: number, enable_explicit_cache_breakpoints: boolean, extra_headers: Record<string, string>, acp?: AcpProviderDto, };
 
@@ -332,9 +340,9 @@ export type SteerRequest = { author: string, message: string, };
 
 export type SteerResponse = { steering_id: string, run_state: string, };
 
-export type TestProviderRequest = { provider_id?: string, protocol: string, base_url: string, api_key_env?: string, api_key?: string, acp?: AcpProviderDto, };
+export type TestProviderRequest = { provider_id?: string, protocol: string, base_url: string, api_key_env?: string, api_key?: string, extra_headers?: Record<string, string>, acp?: AcpProviderDto, };
 
-export type TestProviderResponse = { reachable: boolean, status_code: number | null, latency_ms: number, models: Array<string>, message: string, acp_agent?: AcpAgentProbeInfo, };
+export type TestProviderResponse = { reachable: boolean, status_code: number | null, latency_ms: number, models: Array<string>, discovered_models?: Array<DiscoveredModelDto>, message: string, acp_agent?: AcpAgentProbeInfo, };
 
 export type TestSkillRequest = { command: string, args?: Array<string>, agent_id?: string, };
 

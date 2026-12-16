@@ -37,7 +37,9 @@ use feno_protocol::{
     ContextPayload, DeltaKind, FenoAcpExecRequest, GUEST_HOST_BRIDGE_URL, ModelOutput, Role,
     RunMode, RunStreamEvent, StopReason, TokenUsage,
     paths::PlatformPaths,
-    ui_api::{AcpAgentProbeInfo, TestProviderResponse, UiDeltaKind, UiSseEvent},
+    ui_api::{
+        AcpAgentProbeInfo, DiscoveredModelDto, TestProviderResponse, UiDeltaKind, UiSseEvent,
+    },
 };
 use reqwest::Client as HttpClient;
 use serde_json::json;
@@ -1115,7 +1117,7 @@ where
 }
 
 /// Probes an ACP provider (`initialize` + optional `session/new` model discovery) for
-/// `POST /v1/config/providers/test`.
+/// `POST /v1/config/providers/test` and `GET /v1/models/discover`.
 pub async fn probe_acp_provider(
     base_url: &str,
     api_key: Option<&str>,
@@ -1125,7 +1127,7 @@ pub async fn probe_acp_provider(
     paths: &PlatformPaths,
 ) -> TestProviderResponse {
     let started = Instant::now();
-    let probe_timeout = Duration::from_secs(10);
+    let probe_timeout = Duration::from_secs(12);
     let security_posture = acp.security_posture().to_string();
 
     let resolved_toolchain_mounts = if acp.transport == AcpTransportKind::Stdio
@@ -1144,6 +1146,7 @@ pub async fn probe_acp_provider(
                     status_code: None,
                     latency_ms: started.elapsed().as_millis() as u64,
                     models: Vec::new(),
+                    discovered_models: Vec::new(),
                     message: format!("ACP toolchain/mount validation failed: {err:#}"),
                     acp_agent: None,
                 };
@@ -1163,12 +1166,14 @@ pub async fn probe_acp_provider(
                         status_code: None,
                         latency_ms: started.elapsed().as_millis() as u64,
                         models: Vec::new(),
+                        discovered_models: Vec::new(),
                         message: format!("Could not create temp probe directory: {err}"),
                         acp_agent: None,
                     };
                 }
             };
-            let (transport, guard) = match spawn_host_stdio_transport(acp, tmp.path(), secrets) {
+            let (eff_acp, eff_secrets) = prepare_stdio_probe_env(acp, api_key, secrets);
+            let (transport, guard) = match spawn_host_stdio_transport(&eff_acp, tmp.path(), &eff_secrets) {
                 Ok(pair) => pair,
                 Err(err) => {
                     return TestProviderResponse {
@@ -1176,6 +1181,7 @@ pub async fn probe_acp_provider(
                         status_code: None,
                         latency_ms: started.elapsed().as_millis() as u64,
                         models: Vec::new(),
+                        discovered_models: Vec::new(),
                         message: format!("Could not spawn ACP command: {err:#}"),
                         acp_agent: None,
                     };
@@ -1209,7 +1215,10 @@ pub async fn probe_acp_provider(
 
     let latency_ms = started.elapsed().as_millis() as u64;
     match probe_res {
-        Ok((agent_name, agent_version, auth_methods, models)) => {
+        Ok((agent_name, agent_version, auth_methods, discovered_models)) => {
+            let discovered_models =
+                crate::providers::discovery::normalize_discovered_models(discovered_models);
+            let models: Vec<String> = discovered_models.iter().map(|m| m.id.clone()).collect();
             let mut summary = format!("Connected to ACP agent '{agent_name}'");
             if let Some(ref v) = agent_version {
                 summary.push_str(&format!(" v{v}"));
@@ -1229,6 +1238,7 @@ pub async fn probe_acp_provider(
                 status_code: Some(200),
                 latency_ms,
                 models,
+                discovered_models,
                 message: summary,
                 acp_agent: Some(AcpAgentProbeInfo {
                     name: agent_name,
@@ -1244,10 +1254,47 @@ pub async fn probe_acp_provider(
             status_code: None,
             latency_ms,
             models: Vec::new(),
+            discovered_models: Vec::new(),
             message: format!("ACP connection probe failed ({latency_ms}ms): {err:#}"),
             acp_agent: None,
         },
     }
+}
+
+fn prepare_stdio_probe_env(
+    acp: &AcpProviderConfig,
+    api_key: Option<&str>,
+    secrets: &BTreeMap<String, String>,
+) -> (AcpProviderConfig, BTreeMap<String, String>) {
+    let mut eff = acp.clone();
+    let mut eff_secrets = secrets.clone();
+
+    if let (Some(key_var), Some(key_val)) = (acp.upstream_env_key_var.as_deref(), api_key)
+        && !key_var.trim().is_empty()
+        && !key_val.is_empty()
+    {
+        eff.env_from_host
+            .entry(key_var.to_string())
+            .or_insert_with(|| key_var.to_string());
+        eff_secrets
+            .entry(key_var.to_string())
+            .or_insert_with(|| key_val.to_string());
+    }
+
+    // For host-mode or opt-in credential-mounted subscription CLIs, include HOME and
+    // XDG_CONFIG_HOME alongside PATH when env_passthrough is empty so the adapter can
+    // locate its local login state during host-side model discovery.
+    if eff.env_passthrough.is_empty()
+        && (acp.effective_sandbox() == AcpSandboxMode::Host || acp.has_credentials_in_croft())
+    {
+        eff.env_passthrough = vec![
+            "PATH".to_string(),
+            "HOME".to_string(),
+            "XDG_CONFIG_HOME".to_string(),
+        ];
+    }
+
+    (eff, eff_secrets)
 }
 
 async fn run_acp_probe_connection<T>(
@@ -1255,7 +1302,7 @@ async fn run_acp_probe_connection<T>(
     cwd: PathBuf,
     auth_method_id: Option<String>,
     timeout: Duration,
-) -> Result<(String, Option<String>, Vec<String>, Vec<String>)>
+) -> Result<(String, Option<String>, Vec<String>, Vec<DiscoveredModelDto>)>
 where
     T: ConnectTo<Client> + 'static,
 {
@@ -1308,7 +1355,7 @@ where
 
             // Best-effort `session/new` to discover selectable models from `config_options`.
             let models = match tokio::time::timeout(
-                Duration::from_secs(4),
+                Duration::from_secs(6),
                 connection
                     .send_request(NewSessionRequest::new(cwd))
                     .block_task(),
@@ -1354,7 +1401,7 @@ fn find_model_config_option_id(
         .map(|opt| opt.id.clone())
 }
 
-fn extract_models_from_config_options(options: &[SessionConfigOption]) -> Vec<String> {
+fn extract_models_from_config_options(options: &[SessionConfigOption]) -> Vec<DiscoveredModelDto> {
     let mut models = Vec::new();
     for opt in options {
         let is_model = matches!(opt.category, Some(SessionConfigOptionCategory::Model))
@@ -1363,16 +1410,51 @@ fn extract_models_from_config_options(options: &[SessionConfigOption]) -> Vec<St
             continue;
         }
         if let SessionConfigKind::Select(select) = &opt.kind {
+            let current = select.current_value.0.as_ref();
             match &select.options {
                 SessionConfigSelectOptions::Ungrouped(items) => {
                     for item in items {
-                        models.push(item.value.0.to_string());
+                        let id = item.value.0.to_string();
+                        let display_name = (!item.name.trim().is_empty() && item.name.trim() != id)
+                            .then(|| item.name.trim().to_string());
+                        models.push(DiscoveredModelDto {
+                            is_default: id == current,
+                            id,
+                            display_name,
+                            description: item
+                                .description
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string),
+                            owned_by: None,
+                            context_window: None,
+                            max_output_tokens: None,
+                        });
                     }
                 }
                 SessionConfigSelectOptions::Grouped(groups) => {
                     for g in groups {
+                        let group_name = (!g.name.trim().is_empty()).then(|| g.name.trim().to_string());
                         for item in &g.options {
-                            models.push(item.value.0.to_string());
+                            let id = item.value.0.to_string();
+                            let display_name =
+                                (!item.name.trim().is_empty() && item.name.trim() != id)
+                                    .then(|| item.name.trim().to_string());
+                            models.push(DiscoveredModelDto {
+                                is_default: id == current,
+                                id,
+                                display_name,
+                                description: item
+                                    .description
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string),
+                                owned_by: group_name.clone(),
+                                context_window: None,
+                                max_output_tokens: None,
+                            });
                         }
                     }
                 }

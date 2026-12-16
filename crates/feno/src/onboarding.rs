@@ -243,6 +243,7 @@ pub async fn run_doctor(client: &ControlClient, config_arg: &Path) -> DoctorRepo
         microvm_check,
         mcp_plugins_check,
         providers_check,
+        models_check,
         daemon_check,
         guest_payload_check,
         linger_check,
@@ -255,6 +256,7 @@ pub async fn run_doctor(client: &ControlClient, config_arg: &Path) -> DoctorRepo
         check_microvm_krun(loaded_cfg.as_ref()),
         check_mcp_plugins(loaded_cfg.as_ref()),
         check_providers(loaded_cfg.as_ref()),
+        check_models(client, loaded_cfg.as_ref()),
         check_daemon(client),
         check_guest_payload(loaded_cfg.as_ref()),
         check_ssh_linger(),
@@ -271,6 +273,7 @@ pub async fn run_doctor(client: &ControlClient, config_arg: &Path) -> DoctorRepo
         microvm_check,
         mcp_plugins_check,
         providers_check,
+        models_check,
         daemon_check,
         guest_payload_check,
         linger_check,
@@ -1234,6 +1237,91 @@ async fn check_providers(cfg: Option<&FenoConfig>) -> DoctorCheck {
         name: "providers".to_string(),
         status: if any_warn { "warn" } else { "ok" }.to_string(),
         detail: summaries.join("; "),
+    }
+}
+
+async fn check_models(client: &ControlClient, cfg: Option<&FenoConfig>) -> DoctorCheck {
+    let Some(cfg) = cfg else {
+        return DoctorCheck {
+            name: "models".to_string(),
+            status: "warn".to_string(),
+            detail: "skipped model verification (no valid config loaded)".to_string(),
+        };
+    };
+
+    if cfg.models.is_empty() {
+        return DoctorCheck {
+            name: "models".to_string(),
+            status: "warn".to_string(),
+            detail: "no [models.*] entries configured".to_string(),
+        };
+    }
+
+    let discovery = match tokio::time::timeout(
+        Duration::from_secs(5),
+        client.discover_models(false),
+    )
+    .await
+    {
+        Ok(Ok(d)) => d,
+        _ => {
+            return DoctorCheck {
+                name: "models".to_string(),
+                status: "ok".to_string(),
+                detail: format!(
+                    "{} model profile(s) configured (live verification skipped; fenod unreachable or timed out)",
+                    cfg.models.len()
+                ),
+            };
+        }
+    };
+
+    let mut missing = Vec::new();
+    let mut verified = 0usize;
+    for (profile_id, profile) in &cfg.models {
+        match discovery.profile_availability.get(profile_id) {
+            Some(feno_protocol::ui_api::ModelProfileAvailability::Available) => verified += 1,
+            Some(feno_protocol::ui_api::ModelProfileAvailability::Unavailable) => {
+                let advertised = discovery
+                    .providers
+                    .iter()
+                    .find(|p| p.provider_id == profile.provider)
+                    .map_or(0, |p| p.models.len());
+                missing.push(format!(
+                    "{profile_id}: model '{}' not advertised by provider '{}' ({advertised} model(s) discovered)",
+                    profile.model, profile.provider
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if !missing.is_empty() {
+        return DoctorCheck {
+            name: "models".to_string(),
+            status: "warn".to_string(),
+            detail: missing.join("; "),
+        };
+    }
+
+    if verified > 0 {
+        DoctorCheck {
+            name: "models".to_string(),
+            status: "ok".to_string(),
+            detail: format!(
+                "{verified}/{} model profile(s) verified against provider model lists",
+                cfg.models.len()
+            ),
+        }
+    } else {
+        DoctorCheck {
+            name: "models".to_string(),
+            status: "ok".to_string(),
+            detail: format!(
+                "{} model profile(s) configured (provider model lists unavailable for verification)",
+                cfg.models.len()
+            ),
+        }
     }
 }
 

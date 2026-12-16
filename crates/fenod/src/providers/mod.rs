@@ -1,10 +1,12 @@
 pub mod acp;
 pub mod anthropic;
+pub mod discovery;
 pub mod openai;
 
 pub use crate::ModelProvider;
 pub use acp::{AcpProvider, probe_acp_provider};
 pub use anthropic::AnthropicProvider;
+pub use discovery::ModelDiscoveryCache;
 pub use openai::{
     OpenAiChatProvider, OpenAiCompatibleProvider, OpenAiProvider, OpenAiResponsesProvider,
 };

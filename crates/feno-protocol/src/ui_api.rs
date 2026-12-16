@@ -815,8 +815,68 @@ pub struct TestProviderRequest {
     #[ts(optional)]
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "Record<string, string>", optional)]
+    pub extra_headers: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub acp: Option<AcpProviderDto>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DiscoveredModelDto {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub owned_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(as = "Option<f64>", optional)]
+    pub context_window: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelProfileAvailability {
+    Available,
+    Unavailable,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ProviderModelsDiscoveryDto {
+    pub provider_id: String,
+    pub protocol: String,
+    pub reachable: bool,
+    pub status_code: Option<u16>,
+    #[ts(type = "number")]
+    pub latency_ms: u64,
+    #[ts(type = "number")]
+    pub fetched_at_ms: i64,
+    pub cached: bool,
+    pub models: Vec<DiscoveredModelDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub acp_agent: Option<AcpAgentProbeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ListDiscoveredModelsResponse {
+    pub providers: Vec<ProviderModelsDiscoveryDto>,
+    #[ts(type = "Record<string, ModelProfileAvailability>")]
+    pub profile_availability: BTreeMap<String, ModelProfileAvailability>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -826,6 +886,9 @@ pub struct TestProviderResponse {
     #[ts(type = "number")]
     pub latency_ms: u64,
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<DiscoveredModelDto>>", optional)]
+    pub discovered_models: Vec<DiscoveredModelDto>,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -1181,5 +1244,52 @@ mod tests {
         .unwrap();
         assert_eq!(result.tools[0].description, None);
         assert_eq!(result.events[0].description, None);
+    }
+
+    #[test]
+    fn discovered_models_dtos_roundtrip_and_preserve_legacy_test_provider_shape() {
+        let legacy: TestProviderResponse = serde_json::from_value(json!({
+            "reachable": true,
+            "status_code": 200,
+            "latency_ms": 14,
+            "models": ["qwen3:30b"],
+            "message": "Connected"
+        }))
+        .unwrap();
+        assert!(legacy.discovered_models.is_empty());
+        let serialized_legacy = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized_legacy.get("discovered_models").is_none());
+
+        let resp = ListDiscoveredModelsResponse {
+            providers: vec![ProviderModelsDiscoveryDto {
+                provider_id: "anthropic".into(),
+                protocol: "anthropic_messages".into(),
+                reachable: true,
+                status_code: Some(200),
+                latency_ms: 42,
+                fetched_at_ms: 1_700_000_000_000,
+                cached: false,
+                models: vec![DiscoveredModelDto {
+                    id: "claude-sonnet-4-5".into(),
+                    display_name: Some("Claude Sonnet 4.5".into()),
+                    description: None,
+                    owned_by: Some("anthropic".into()),
+                    context_window: Some(200_000),
+                    max_output_tokens: Some(8192),
+                    is_default: true,
+                }],
+                error: None,
+                acp_agent: None,
+            }],
+            profile_availability: BTreeMap::from([
+                ("primary".into(), ModelProfileAvailability::Available),
+                ("stale".into(), ModelProfileAvailability::Unavailable),
+            ]),
+        };
+        let encoded = serde_json::to_value(&resp).unwrap();
+        assert_eq!(encoded["profile_availability"]["primary"], "available");
+        assert_eq!(encoded["profile_availability"]["stale"], "unavailable");
+        let decoded: ListDiscoveredModelsResponse = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, resp);
     }
 }

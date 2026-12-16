@@ -2,6 +2,7 @@ use crate::{
     client::ControlClient,
     commands::{
         acp::{self, AcpCommands},
+        models::{self, ModelsArgs},
         plugin::{self, PluginCommands},
         routine as routine_cmd,
         skills as skills_cmd,
@@ -259,6 +260,10 @@ pub enum Commands {
         #[command(subcommand)]
         action: AcpCommands,
     },
+
+    /// List configured model profiles and live discovered models across providers.
+    #[command(visible_alias = "model")]
+    Models(ModelsArgs),
 
     /// Discover, install, and configure curated MCP plugins.
     Plugin {
@@ -700,6 +705,9 @@ where
         Commands::Memory { action } => {
             let value = action.execute(client).await?;
             write_output(out, json_mode, &value, crate::knowledge::format_memory)?;
+        }
+        Commands::Models(args) => {
+            models::run(client, args, json_mode, out).await?;
         }
     }
 

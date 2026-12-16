@@ -4,7 +4,7 @@ use axum::{Json, Router, extract::State, routing::get};
 use feno_protocol::{
     AcpSandboxMode, AcpTransportKind, CroftKind, FenoConfig, NetworkMode, ProviderProtocol,
     expand_path, paths::PlatformPaths, routines::parse_routine_playbook_markdown,
-    ui_api::{DoctorCheckItem, DoctorCheckStatus, DoctorResponse},
+    ui_api::{DoctorCheckItem, DoctorCheckStatus, DoctorResponse, ModelProfileAvailability},
 };
 use std::{
     collections::HashSet,
@@ -23,17 +23,117 @@ async fn handle_doctor(
     State(state): State<Arc<ControlState>>,
 ) -> Result<Json<DoctorResponse>, ApiError> {
     let cfg = state.current_config();
+    let cfg_for_models = cfg.clone();
     let config_path = state.config_path();
     let secrets_path = state.store.platform_paths().config_dir.join("secrets.env");
+    let secrets_path_for_models = secrets_path.clone();
     let wal_ok = state.store.wal_health_check().await.unwrap_or(false);
 
-    let report = tokio::task::spawn_blocking(move || {
+    let mut report = tokio::task::spawn_blocking(move || {
         run_daemon_doctor(&cfg, config_path.as_deref(), &secrets_path, wal_ok)
     })
     .await
     .map_err(|err| ApiError::Internal(format!("doctor task failed: {err}")))?;
 
+    let models_check =
+        check_models_availability(&state, &cfg_for_models, &secrets_path_for_models).await;
+    if let Some(pos) = report.checks.iter().position(|c| c.name == "providers") {
+        report.checks.insert(pos + 1, models_check);
+    } else {
+        report.checks.push(models_check);
+    }
+    report.ok = report
+        .checks
+        .iter()
+        .all(|c| c.status != DoctorCheckStatus::Fail);
+
     Ok(Json(report))
+}
+
+async fn check_models_availability(
+    state: &ControlState,
+    cfg: &FenoConfig,
+    secrets_path: &Path,
+) -> DoctorCheckItem {
+    if cfg.models.is_empty() {
+        return DoctorCheckItem {
+            name: "models".into(),
+            status: DoctorCheckStatus::Warn,
+            detail: "no model profiles configured yet".into(),
+        };
+    }
+
+    let secrets = secret_file::read(secrets_path)
+        .map(|f| f.values)
+        .unwrap_or_default();
+    let discovery = match tokio::time::timeout(
+        Duration::from_secs(5),
+        state
+            .model_discovery
+            .discover_all(cfg, &secrets, state.store.platform_paths(), false),
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(_) => {
+            return DoctorCheckItem {
+                name: "models".into(),
+                status: DoctorCheckStatus::Ok,
+                detail: format!(
+                    "{} model profile(s) configured (model discovery timed out)",
+                    cfg.models.len()
+                ),
+            };
+        }
+    };
+
+    let mut missing = Vec::new();
+    let mut verified = 0usize;
+    for (profile_id, profile) in &cfg.models {
+        match discovery.profile_availability.get(profile_id) {
+            Some(ModelProfileAvailability::Available) => verified += 1,
+            Some(ModelProfileAvailability::Unavailable) => {
+                let advertised = discovery
+                    .providers
+                    .iter()
+                    .find(|p| p.provider_id == profile.provider)
+                    .map_or(0, |p| p.models.len());
+                missing.push(format!(
+                    "{profile_id}: model '{}' not advertised by provider '{}' ({advertised} model(s) discovered)",
+                    profile.model, profile.provider
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    if !missing.is_empty() {
+        return DoctorCheckItem {
+            name: "models".into(),
+            status: DoctorCheckStatus::Warn,
+            detail: missing.join("; "),
+        };
+    }
+
+    if verified > 0 {
+        DoctorCheckItem {
+            name: "models".into(),
+            status: DoctorCheckStatus::Ok,
+            detail: format!(
+                "{verified}/{} model profile(s) verified against provider model lists",
+                cfg.models.len()
+            ),
+        }
+    } else {
+        DoctorCheckItem {
+            name: "models".into(),
+            status: DoctorCheckStatus::Ok,
+            detail: format!(
+                "{} model profile(s) configured (provider model lists unavailable for verification)",
+                cfg.models.len()
+            ),
+        }
+    }
 }
 
 pub(crate) fn run_daemon_doctor(

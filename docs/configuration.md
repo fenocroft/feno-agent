@@ -64,14 +64,33 @@ The data directory defaults to `$XDG_DATA_HOME/feno` or `~/.local/share/feno` on
 
 ## Providers
 
-`[providers.<id>]` defines an external inference endpoint. `fenod` sends requests and limits concurrency; start and manage the inference server separately.
+`[providers.<id>]` defines an external inference endpoint or an [Agent Client Protocol (ACP)](@/docs/acp-providers.md) coding agent. `fenod` sends requests and limits concurrency; start and manage external HTTP inference servers separately.
 
-- `protocol` — required string: `openai_chat`, `openai_responses`, or `anthropic_messages`.
-- `base_url` — required, nonblank string. Include the API prefix, often `/v1`. The adapters append `/chat/completions`, `/responses`, or `/messages`, respectively.
-- `api_key_env` — string; default `""`. Name of the API key variable in the daemon environment. Omit it for an unauthenticated local endpoint. An unset variable supplies no usable key; validation does not test credentials.
+- `protocol` — required string: `openai_chat`, `openai_responses`, `anthropic_messages`, or `acp`.
+- `base_url` — required, nonblank string for HTTP providers and remote ACP (`http`/`websocket`); leave empty for `acp` with `transport = "stdio"`. For HTTP inference adapters, include the API prefix (often `/v1`); the adapters append `/chat/completions`, `/responses`, or `/messages`, respectively.
+- `api_key_env` — string; default `""`. Name of the API key or bearer token variable in `secrets.env` or the daemon environment. Omit it for an unauthenticated local endpoint. An unset variable supplies no usable key; validation does not test credentials.
 - `max_concurrency` — integer ≥ 1; default `2`. Simultaneous requests shared by all model profiles using this provider.
 - `enable_explicit_cache_breakpoints` — boolean; default `false`. Enables explicit prompt-cache breakpoints for Anthropic Messages.
 - `extra_headers` — string-to-string table; default `{}`. Additional headers on provider requests, written as an inline table or `[providers.<id>.extra_headers]`.
+
+### ACP provider settings
+
+When `protocol = "acp"`, configure `[providers.<id>.acp]` (see [ACP providers](@/docs/acp-providers.md) for examples and security modes):
+
+- `transport` — string: `stdio` (default), `http` (Streamable HTTP+SSE), or `websocket`.
+- `sandbox` — optional string: `croft` (default for `stdio`) or `host` (automatic for `http`/`websocket`, opt-in for `stdio`).
+- `command` — required for `transport = "stdio"`; executable name on `$PATH` or absolute path (including adapters installed via `feno acp install <id>`).
+- `args` — array of strings; default `[]`. Arguments passed to `command` (e.g. `["acp"]` or `["--acp"]`).
+- `upstream_url`, `upstream_auth_header`, `upstream_auth_prefix`, `upstream_env_url_var`, `upstream_env_key_var` — optional host credential-injecting reverse proxy settings for `sandbox = "croft"` (`https://` upstream URL). Keeps API keys on the host while passing a dummy placeholder and `http://127.0.0.1:8119/upstream` to the guest.
+- `allow_credentials_in_croft` — boolean; default `false`. Required explicit opt-in before `config_mounts` or `env_from_host` may be used in `sandbox = "croft"`.
+- `config_mounts` — array of `{ host_path, guest_path = "", readonly = false }` tables; requires `allow_credentials_in_croft = true`. Defaults `guest_path` to `/tmp/feno-home/<basename>`.
+- `ro_mounts` — array of additional read-only host paths mounted into native crofts beyond automatic toolchain prefix resolution.
+- `env_passthrough` — array of host environment variable names forwarded in `sandbox = "host"` stdio mode after `env_clear()`.
+- `env_from_host` — string-to-string table mapping child env vars to secret/host env keys (requires `allow_credentials_in_croft = true` in croft mode).
+- `expose_mcp_bridge` — optional boolean; defaults to `true` for `stdio` and `false` for remote `http`/`websocket`. Exposes FenoCroft's policy-gated Host MCP Bridge in `session/new.mcpServers`.
+- `auth_method_id` — optional ACP `authenticate` method ID advertised by the agent.
+- `config_options` — string-to-string table of extra ACP `session/set_config_option` pairs applied after `session/new`.
+- `startup_timeout_ms`, `prompt_timeout_ms` — positive integers; defaults `15000` ms and `1800000` ms.
 
 ## Model profiles
 

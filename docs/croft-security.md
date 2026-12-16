@@ -24,3 +24,9 @@ The daemon keeps inference keys, repository credentials, MCP tokens, webhook sec
 | `unrestricted` | Permit network access without a destination filter. |
 
 Set `network_mode` under `[agents.croft]`, and `allowed_domains` for allowlist mode. Treat `[agents.policy]` as an independent control: configure `autonomous`, `require_approval`, and `deny` tool globs for the agent's job. A routine can narrow that policy; it cannot grant extra privileges. Host-side [MCP plugins](@/docs/mcp-plugins.md) run with host privileges, so only attach plugins you trust and tools the agent needs.
+
+## ACP providers inside crofts
+
+Local `stdio` [ACP providers](@/docs/acp-providers.md) default to `sandbox = "croft"`. When configured with `upstream_url` and `api_key_env`, the host reverse proxy (`127.0.0.1:8119/upstream`) injects the real API key on the host so secrets never enter the sandbox. Managed ACP adapters installed under `<data_dir>/acp/<id>/<version>` and resolved binary toolchain prefixes are mounted read-only without exposing `<data_dir>`, `state.db`, or `secrets.env`.
+
+If you opt into mounting a subscription CLI's credential directory (such as `~/.claude`, `~/.codex`, or `~/.gemini`) via `config_mounts`, you must explicitly set `allow_credentials_in_croft = true`. This deliberately bypasses the *Zero Secrets in the Croft* invariant for that provider and is flagged in the UI and `feno doctor`.

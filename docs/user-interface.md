@@ -127,7 +127,7 @@ Open **Plugins** to inspect **Agent context budgets** and search the **Plugin ca
 In **Daemon settings**, an administrator can configure the daemon without editing `fenod.toml` by hand:
 
 - **Overview & doctor:** inspect daemon version, platform, and live host diagnostics (`git`, `rg`, `bwrap`, `podman`, `krun`, `feno-croft`, providers, and routines), launch the **Setup wizard**, or restart a systemd-supervised daemon when bind settings change.
-- **Providers & models:** add, edit, or test AI providers (Ollama, vLLM, llama.cpp, Anthropic, OpenAI, or custom endpoints), discover models automatically, store write-only API keys in `secrets.env`, and manage model profiles. Changes hot-reload live.
+- **Providers & models:** add, edit, or test AI providers (Ollama, vLLM, llama.cpp, Anthropic, OpenAI, [ACP coding agents](@/docs/acp-providers.md), or custom endpoints), browse and install adapters from the collapsible **Official ACP Registry**, review ACP security posture badges, discover models automatically, store write-only API keys in `secrets.env`, and manage model profiles. Changes hot-reload live.
 - **Agents & repos:** create or edit agents, assign gate/worker/escalation models, configure croft backends and network egress modes, edit system prompts, adjust tool approval globs, and attach Git repositories. Changes hot-reload live.
 - **Daemon & network:** toggle the embedded browser UI TCP listener (`127.0.0.1:9470`), configure webhook URLs and routines directory, and manage chat approval RBAC (`approvers`, `steerers`, `viewers`).
 - **Secrets vault:** set or rotate write-only secrets for AI providers, repositories, webhooks, and enabled MCP plugins. Values are write-only: do not expect to retrieve them after saving.

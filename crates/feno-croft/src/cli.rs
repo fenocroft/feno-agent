@@ -22,6 +22,15 @@ pub struct CliArgs {
     #[arg(long, default_value = "127.0.0.1:8118")]
     pub proxy_listen: SocketAddr,
 
+    /// Optional upstream FenoCroft host bridge endpoint (`unix:///path`, `tcp://host:port`, `vsock://[cid:]port`)
+    /// exposing the per-run Host MCP Bridge and Credential-Injecting Upstream Proxy.
+    #[arg(long)]
+    pub host_bridge: Option<String>,
+
+    /// Local guest TCP address bound when `--host-bridge` is enabled.
+    #[arg(long, default_value = "127.0.0.1:8119")]
+    pub host_bridge_listen: SocketAddr,
+
     /// Workspace root directory inside the croft.
     #[arg(long, default_value = "/workspace")]
     pub workspace: PathBuf,
@@ -51,6 +60,14 @@ pub async fn run_with_cli(args: CliArgs) -> anyhow::Result<()> {
         None => None,
     };
 
+    let host_bridge_upstream = match args.host_bridge.as_deref() {
+        Some(raw) => Some(
+            Endpoint::parse(raw)
+                .with_context(|| format!("invalid --host-bridge endpoint '{raw}'"))?,
+        ),
+        None => None,
+    };
+
     let shutdown = CancellationToken::new();
     spawn_signal_watcher(shutdown.clone());
 
@@ -59,6 +76,16 @@ pub async fn run_with_cli(args: CliArgs) -> anyhow::Result<()> {
             spawn_proxy_bridge(args.proxy_listen, upstream, shutdown.clone())
                 .await
                 .context("failed to bind local --proxy-bridge listener")?,
+        )
+    } else {
+        None
+    };
+
+    let host_bridge_handle = if let Some(upstream) = host_bridge_upstream {
+        Some(
+            spawn_proxy_bridge(args.host_bridge_listen, upstream, shutdown.clone())
+                .await
+                .context("failed to bind local --host-bridge listener")?,
         )
     } else {
         None
@@ -78,6 +105,9 @@ pub async fn run_with_cli(args: CliArgs) -> anyhow::Result<()> {
     shutdown.cancel();
     if let Some(proxy) = proxy_handle {
         let _ = proxy.task.await;
+    }
+    if let Some(bridge) = host_bridge_handle {
+        let _ = bridge.task.await;
     }
 
     Ok(())

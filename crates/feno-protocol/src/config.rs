@@ -128,11 +128,13 @@ pub enum ProviderProtocol {
     OpenaiChat,
     OpenaiResponses,
     AnthropicMessages,
+    Acp,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub protocol: ProviderProtocol,
+    #[serde(default)]
     pub base_url: String,
     #[serde(default)]
     pub api_key_env: String,
@@ -142,6 +144,8 @@ pub struct ProviderConfig {
     pub extra_headers: BTreeMap<String, String>,
     #[serde(default)]
     pub enable_explicit_cache_breakpoints: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp: Option<crate::acp::AcpProviderConfig>,
 }
 
 fn default_max_concurrency() -> usize {
@@ -689,12 +693,37 @@ impl FenoConfig {
             }
         }
 
+        let discovered_paths = PlatformPaths::discover();
         for (prov_name, prov) in &self.providers {
-            if prov.base_url.trim().is_empty() {
-                bail!("provider '{prov_name}' base_url cannot be empty");
-            }
             if prov.max_concurrency == 0 {
                 bail!("provider '{prov_name}' max_concurrency must be >= 1");
+            }
+            match prov.protocol {
+                ProviderProtocol::OpenaiChat
+                | ProviderProtocol::OpenaiResponses
+                | ProviderProtocol::AnthropicMessages => {
+                    if prov.base_url.trim().is_empty() {
+                        bail!("provider '{prov_name}' base_url cannot be empty");
+                    }
+                    if prov.acp.is_some() {
+                        bail!(
+                            "provider '{prov_name}' has an [providers.{prov_name}.acp] block but protocol is not 'acp'"
+                        );
+                    }
+                }
+                ProviderProtocol::Acp => {
+                    let acp = prov.acp.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "provider '{prov_name}' uses protocol = 'acp' and requires a [providers.{prov_name}.acp] section"
+                        )
+                    })?;
+                    crate::acp::validate_acp_provider(
+                        prov_name,
+                        &prov.base_url,
+                        acp,
+                        &discovered_paths,
+                    )?;
+                }
             }
         }
 

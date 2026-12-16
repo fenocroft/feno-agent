@@ -1254,6 +1254,35 @@ async fn probe_single_provider(name: &str, prov: &ProviderConfig) -> (bool, Stri
         }
     }
 
+    if prov.protocol == feno_protocol::ProviderProtocol::Acp {
+        if let Some(ref acp) = prov.acp {
+            match acp.transport {
+                feno_protocol::AcpTransportKind::Stdio => {
+                    let cmd = acp.command.as_deref().unwrap_or_default().trim();
+                    let found = if cmd.contains('/') || cmd.starts_with('~') {
+                        expand_path(cmd).is_file()
+                    } else {
+                        std::env::var_os("PATH").is_some_and(|p| {
+                            std::env::split_paths(&p).any(|d| d.join(cmd).is_file())
+                        })
+                    };
+                    if found {
+                        notes.push(format!("acp stdio '{cmd}' found ({})", acp.security_posture()));
+                    } else {
+                        ok = false;
+                        notes.push(format!("acp stdio '{cmd}' not found"));
+                    }
+                    if acp.has_credentials_in_croft() {
+                        notes.push("credentials mounted in croft (policy bypass)".to_string());
+                    }
+                    return (ok, format!("{name} [{}]", notes.join(", ")));
+                }
+                feno_protocol::AcpTransportKind::Http
+                | feno_protocol::AcpTransportKind::Websocket => {}
+            }
+        }
+    }
+
     match parse_url_host_port(&prov.base_url) {
         Ok((host, port)) => {
             let connect_res = tokio::time::timeout(
@@ -1292,8 +1321,8 @@ pub fn parse_url_host_port(raw_url: &str) -> Result<(String, u16)> {
         .with_context(|| format!("failed to parse URI '{raw_url}'"))?;
     let scheme = uri.scheme_str().unwrap_or("http");
     let default_port = match scheme {
-        "https" => 443,
-        "http" => 80,
+        "https" | "wss" => 443,
+        "http" | "ws" => 80,
         other => anyhow::bail!("unsupported URL scheme '{other}'"),
     };
     let authority = uri

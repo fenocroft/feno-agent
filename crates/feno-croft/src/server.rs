@@ -5,10 +5,10 @@ use crate::{
     truncate::persist_and_truncate,
 };
 use feno_protocol::{
-    CancelledNotificationParams, DEFAULT_TOOLS_TTL_MS, JSONRPC_INTERNAL_ERROR,
-    JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR,
-    JSONRPC_REQUEST_CANCELLED, JsonRpcId, JsonRpcRequest, JsonRpcResponse, PingResult,
-    ToolCallParams, ToolCallResult, ToolsListResult,
+    CancelledNotificationParams, DEFAULT_TOOLS_TTL_MS, FENO_ACP_EXEC_METHOD, FenoAcpExecRequest,
+    FenoAcpExecResponse, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS, JSONRPC_INVALID_REQUEST,
+    JSONRPC_METHOD_NOT_FOUND, JSONRPC_PARSE_ERROR, JSONRPC_REQUEST_CANCELLED, JsonRpcId,
+    JsonRpcRequest, JsonRpcResponse, PingResult, ToolCallParams, ToolCallResult, ToolsListResult,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -253,18 +253,20 @@ impl CroftServer {
     ) -> CroftResult<()> {
         let (reader_half, writer_half) = tokio::io::split(stream);
         let writer = Arc::new(AsyncMutex::new(writer_half));
-        let mut lines = BufReader::new(reader_half).lines();
+        let mut reader = BufReader::new(reader_half);
+        let mut line = String::new();
         let mut conn_requests: Vec<Arc<ActiveRequest>> = Vec::new();
 
         loop {
-            let next_line = tokio::select! {
+            line.clear();
+            let n = tokio::select! {
                 _ = shutdown.cancelled() => break,
-                res = lines.next_line() => res?,
+                res = reader.read_line(&mut line) => res?,
             };
 
-            let Some(line) = next_line else {
+            if n == 0 {
                 break;
-            };
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -336,6 +338,14 @@ impl CroftServer {
             }
 
             let id = req.id.clone().expect("checked is_some");
+
+            // Dedicated stream-upgrade method for sandboxed ACP stdio tunneling.
+            if req.method == FENO_ACP_EXEC_METHOD {
+                return self
+                    .upgrade_to_acp_stdio(id, req.params, reader, writer, shutdown)
+                    .await;
+            }
+
             let (active, guard) = self.in_flight.register(id.clone());
             conn_requests.push(Arc::clone(&active));
 
@@ -479,6 +489,141 @@ impl CroftServer {
             ),
         }
     }
+
+    async fn upgrade_to_acp_stdio(
+        &self,
+        id: JsonRpcId,
+        params: Value,
+        mut reader: BufReader<tokio::io::ReadHalf<BoxedStream>>,
+        writer: Arc<AsyncMutex<tokio::io::WriteHalf<BoxedStream>>>,
+        shutdown: CancellationToken,
+    ) -> CroftResult<()> {
+        let req: FenoAcpExecRequest = match serde_json::from_value(params) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let resp = JsonRpcResponse::err(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    format!("invalid {FENO_ACP_EXEC_METHOD} params: {err}"),
+                );
+                let _ = write_frame(&writer, &resp).await;
+                return Ok(());
+            }
+        };
+
+        let command = req.command.trim();
+        if command.is_empty() || command.contains('\0') {
+            let resp = JsonRpcResponse::err(
+                id,
+                JSONRPC_INVALID_PARAMS,
+                "feno/acp_exec command cannot be empty",
+            );
+            let _ = write_frame(&writer, &resp).await;
+            return Ok(());
+        }
+
+        let cwd_path = {
+            let trimmed = req.cwd.trim();
+            if trimmed.is_empty() || trimmed == "/workspace" || trimmed == "." {
+                self.ctx.workspace_dir().to_path_buf()
+            } else {
+                let candidate = if PathBuf::from(trimmed).is_absolute() {
+                    PathBuf::from(trimmed)
+                } else {
+                    self.ctx.workspace_dir().join(trimmed)
+                };
+                match std::fs::canonicalize(&candidate) {
+                    Ok(canon) if canon.starts_with(self.ctx.workspace_dir()) => canon,
+                    _ => {
+                        let resp = JsonRpcResponse::err(
+                            id,
+                            JSONRPC_INVALID_PARAMS,
+                            format!("feno/acp_exec cwd '{}' escapes workspace", req.cwd),
+                        );
+                        let _ = write_frame(&writer, &resp).await;
+                        return Ok(());
+                    }
+                }
+            }
+        };
+
+        let mut cmd = tokio::process::Command::new(command);
+        cmd.args(&req.args)
+            .current_dir(&cwd_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .process_group(0);
+
+        for (k, v) in &req.env {
+            cmd.env(k, v);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                let resp = JsonRpcResponse::err(
+                    id,
+                    JSONRPC_INTERNAL_ERROR,
+                    format!("failed spawning ACP command '{command}' inside croft: {err}"),
+                );
+                let _ = write_frame(&writer, &resp).await;
+                return Ok(());
+            }
+        };
+
+        let pid = child.id();
+        let pgid = pid.unwrap_or(0) as libc::pid_t;
+        let Some(mut child_stdin) = child.stdin.take() else {
+            let _ = crate::tools::shell::terminate_pgid_and_reap(&mut child, pgid).await;
+            return Ok(());
+        };
+        let Some(mut child_stdout) = child.stdout.take() else {
+            let _ = crate::tools::shell::terminate_pgid_and_reap(&mut child, pgid).await;
+            return Ok(());
+        };
+        let child_stderr = child.stderr.take();
+
+        let ack = JsonRpcResponse::ok(id, &FenoAcpExecResponse { ok: true, pid });
+        write_frame(&writer, &ack).await?;
+
+        let stderr_task = child_stderr.map(|stderr| {
+            let cmd_label = command.to_string();
+            tokio::spawn(async move {
+                let mut err_lines = BufReader::new(stderr).lines();
+                while let Ok(Some(err_line)) = err_lines.next_line().await {
+                    tracing::debug!(acp_command = %cmd_label, line = %err_line, "croft ACP stderr");
+                }
+            })
+        });
+
+        let mut writer_guard = writer.lock().await;
+        let to_child = async {
+            let res = tokio::io::copy(&mut reader, &mut child_stdin).await;
+            let _ = child_stdin.shutdown().await;
+            res
+        };
+        let from_child = async {
+            let res = tokio::io::copy(&mut child_stdout, &mut *writer_guard).await;
+            let _ = writer_guard.flush().await;
+            res
+        };
+
+        tokio::select! {
+            _ = shutdown.cancelled() => {
+                tracing::debug!(acp_command = %command, "shutting down croft ACP tunnel");
+            }
+            _ = to_child => {}
+            _ = from_child => {}
+        }
+
+        let _ = crate::tools::shell::terminate_pgid_and_reap(&mut child, pgid).await;
+        if let Some(handle) = stderr_task {
+            let _ = tokio::time::timeout(Duration::from_millis(200), handle).await;
+        }
+        Ok(())
+    }
 }
 
 fn extract_id_fallback(val: &Value) -> Option<JsonRpcId> {
@@ -611,6 +756,65 @@ mod tests {
         let unstreamed: ToolCallResult =
             serde_json::from_value(unstreamed.result.unwrap()).unwrap();
         assert_eq!(streamed, unstreamed);
+        writer.shutdown().await.unwrap();
+        server_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn acp_exec_upgrades_stream_to_bidirectional_stdio_tunnel() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = CroftServer::new(CroftConfig {
+            workspace_dir: dir.path().to_owned(),
+            artifact_dir: dir.path().join("artifacts"),
+        })
+        .unwrap();
+        let (client, peer) = tokio::io::duplex(4096);
+        let shutdown = CancellationToken::new();
+        let server_task = tokio::spawn(server.serve_stream(Box::new(peer), shutdown.clone()));
+
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut lines = BufReader::new(reader).lines();
+
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": "acp-1",
+            "method": FENO_ACP_EXEC_METHOD,
+            "params": {
+                "command": "cat",
+                "args": [],
+                "env": { "FENO_TEST_VAR": "ok" },
+                "cwd": "/workspace"
+            }
+        });
+        let mut frame = serde_json::to_vec(&req).unwrap();
+        frame.push(b'\n');
+        writer.write_all(&frame).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let ack_line = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let ack: JsonRpcResponse = serde_json::from_str(&ack_line).unwrap();
+        let ack_body: FenoAcpExecResponse = serde_json::from_value(ack.result.unwrap()).unwrap();
+        assert!(ack_body.ok);
+        assert!(ack_body.pid.is_some());
+
+        let acp_line = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        writer
+            .write_all(format!("{acp_line}\n").as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let echoed = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed, acp_line);
+
         writer.shutdown().await.unwrap();
         server_task.await.unwrap().unwrap();
     }

@@ -152,6 +152,9 @@ fn render() -> String {
         UpsertAgentRequest,
         ChatSettingsDto,
         RestartDaemonResponse,
+        ListAcpRegistryResponse,
+        InstallAcpAgentRequest,
+        InstallAcpAgentResponse,
         UiEventsQuery,
         UiSseEvent,
     );

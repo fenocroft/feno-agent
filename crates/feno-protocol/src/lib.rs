@@ -1,3 +1,4 @@
+pub mod acp;
 pub mod api;
 pub mod canonical;
 pub mod catalog;
@@ -12,6 +13,7 @@ pub mod routines;
 pub mod skills;
 pub mod ui_api;
 
+pub use acp::*;
 pub use api::*;
 pub use canonical::*;
 pub use chat::*;

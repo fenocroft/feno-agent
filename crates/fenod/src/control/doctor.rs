@@ -2,8 +2,8 @@ use super::{ApiError, ControlState};
 use crate::mcp_host::secrets as secret_file;
 use axum::{Json, Router, extract::State, routing::get};
 use feno_protocol::{
-    CroftKind, FenoConfig, NetworkMode, expand_path, paths::PlatformPaths,
-    routines::parse_routine_playbook_markdown,
+    AcpSandboxMode, AcpTransportKind, CroftKind, FenoConfig, NetworkMode, ProviderProtocol,
+    expand_path, paths::PlatformPaths, routines::parse_routine_playbook_markdown,
     ui_api::{DoctorCheckItem, DoctorCheckStatus, DoctorResponse},
 };
 use std::{
@@ -375,12 +375,88 @@ fn check_providers(
         };
     }
     let mut warnings = Vec::new();
+    let paths = PlatformPaths::discover();
     for (name, prov) in &cfg.providers {
         if !prov.api_key_env.trim().is_empty()
             && secret_file::resolve_value(secrets, &prov.api_key_env).is_none()
         {
             warnings.push(format!("{name}: missing secret/env {}", prov.api_key_env));
         }
+
+        if prov.protocol == ProviderProtocol::Acp {
+            if let Some(ref acp) = prov.acp {
+                match acp.transport {
+                    AcpTransportKind::Stdio => {
+                        let cmd = acp.command.as_deref().unwrap_or_default().trim();
+                        if !command_available_on_host(cmd) {
+                            warnings.push(format!("{name}: ACP command '{cmd}' not found on PATH"));
+                        } else if acp.effective_sandbox() == AcpSandboxMode::Croft
+                            && let Err(err) = crate::croft::resolve_acp_toolchain_mounts(
+                                cmd,
+                                &acp.ro_mounts,
+                                &paths,
+                            )
+                        {
+                            warnings.push(format!("{name}: ACP mount error ({err:#})"));
+                        }
+                        if acp.has_credentials_in_croft() {
+                            for m in &acp.config_mounts {
+                                let expanded = expand_path(&m.host_path);
+                                if !expanded.exists() {
+                                    warnings.push(format!(
+                                        "{name}: ACP config_mount '{}' does not exist",
+                                        expanded.display()
+                                    ));
+                                }
+                            }
+                            warnings.push(format!(
+                                "{name}: croft · credentials mounted (explicit Zero-Secrets policy bypass)"
+                            ));
+                            if !acp.uses_credential_proxy() {
+                                let attached_none = cfg.agents.iter().any(|a| {
+                                    a.croft.network_mode == NetworkMode::None
+                                        && [
+                                            a.worker_model.as_str(),
+                                            a.gate_model.as_str(),
+                                        ]
+                                        .into_iter()
+                                        .any(|m| {
+                                            cfg.models
+                                                .get(m)
+                                                .is_some_and(|mp| mp.provider == *name)
+                                        })
+                                });
+                                if attached_none {
+                                    warnings.push(format!(
+                                        "{name}: subscription ACP in croft without upstream_url is attached to an agent with network_mode = 'none'"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    AcpTransportKind::Http | AcpTransportKind::Websocket => {
+                        if let Some(host_port) = extract_host_port(&prov.base_url) {
+                            let reachable = host_port
+                                .to_socket_addrs()
+                                .ok()
+                                .and_then(|mut it| it.next())
+                                .is_some_and(|addr| {
+                                    std::net::TcpStream::connect_timeout(
+                                        &addr,
+                                        Duration::from_millis(500),
+                                    )
+                                    .is_ok()
+                                });
+                            if !reachable {
+                                warnings.push(format!("{name}: {host_port} unreachable"));
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
         if let Some(host_port) = extract_host_port(&prov.base_url) {
             let reachable = host_port
                 .to_socket_addrs()
@@ -505,4 +581,15 @@ fn extract_host_port(url: &str) -> Option<String> {
     let host = parsed.host_str()?;
     let port = parsed.port_or_known_default()?;
     Some(format!("{host}:{port}"))
+}
+
+fn command_available_on_host(cmd: &str) -> bool {
+    if cmd.is_empty() {
+        return false;
+    }
+    if cmd.contains('/') || cmd.starts_with('~') {
+        return expand_path(cmd).is_file();
+    }
+    std::env::var_os("PATH")
+        .is_some_and(|p| std::env::split_paths(&p).any(|dir| dir.join(cmd).is_file()))
 }

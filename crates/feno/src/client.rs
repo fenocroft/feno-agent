@@ -8,6 +8,7 @@ use feno_protocol::{
     ListRoutinesQuery, ListRoutinesResponse, ListRunsQuery, ListRunsResponse, PostEventRequest,
     PostEventResponse, RoutineDetailResponse, RoutineMutationResponse, RoutineSummaryDto,
     RunDetailResponse, SteerRequest, SteerResponse,
+    ui_api::{InstallAcpAgentRequest, InstallAcpAgentResponse, ListAcpRegistryResponse},
 };
 use http::{Method, Request, header};
 use http_body_util::{BodyExt, Full};
@@ -337,6 +338,26 @@ impl ControlClient {
     }
 
     /// `GET /v1/runs/{id}/events?after_seq={n}` (Server-Sent Events stream)
+    pub async fn list_acp_registry(&self, refresh: bool) -> Result<ListAcpRegistryResponse> {
+        let path = if refresh {
+            "/v1/acp/registry?refresh=true"
+        } else {
+            "/v1/acp/registry"
+        };
+        self.request_json::<(), ListAcpRegistryResponse>(Method::GET, path, None)
+            .await
+    }
+
+    pub async fn install_acp_agent(
+        &self,
+        id: &str,
+        req: &InstallAcpAgentRequest,
+    ) -> Result<InstallAcpAgentResponse> {
+        let encoded = encode_uri_component(id);
+        let path = format!("/v1/acp/registry/{encoded}/install");
+        self.request_json(Method::POST, &path, Some(req)).await
+    }
+
     pub async fn stream_run_events(
         &self,
         run_id: &str,

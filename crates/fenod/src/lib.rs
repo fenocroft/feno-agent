@@ -38,6 +38,18 @@ pub trait ModelProvider: Send + Sync {
     fn max_context_tokens(&self) -> i64;
     async fn complete(&self, payload: &ContextPayload) -> Result<ModelOutput>;
 
+    /// Returns the underlying `AcpProvider` when this model profile is backed by `protocol = "acp"`,
+    /// allowing `Orchestrator` to run an ACP-native session loop for worker runs.
+    fn as_acp_provider(&self) -> Option<&crate::providers::acp::AcpProvider> {
+        None
+    }
+
+    /// Acquires the provider's shared concurrency semaphore permit (if wrapped in `SemaphoreProvider`)
+    /// for long-running ACP worker sessions.
+    async fn acquire_concurrency_permit(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        Ok(None)
+    }
+
     /// Streams incremental reasoning/text/tool-call deltas via `on_delta` while assembling
     /// the final atomic `ModelOutput`. Defaults to `complete()` for non-streaming/mock providers.
     async fn complete_streaming(
@@ -151,6 +163,22 @@ pub trait CroftManager: Send + Sync {
 
     /// Returns `(active_primary_crofts, active_ephemeral_crofts)` for `/v1/health`.
     fn active_counts(&self) -> (usize, usize);
+
+    /// Launches or connects to a run-scoped croft sandbox configured with `options` and upgrades
+    /// an RPC stream into a raw bidirectional ACP stdio tunnel via `feno/acp_exec`.
+    #[allow(clippy::too_many_arguments)]
+    async fn open_acp_stream(
+        &self,
+        _agent_id: &str,
+        _run_id: &str,
+        _mode: RunMode,
+        _readonly_worktree: Option<&Path>,
+        _exec_req: &feno_protocol::FenoAcpExecRequest,
+        _options: &crate::croft::AcpCroftOptions,
+        _startup_timeout: std::time::Duration,
+    ) -> Result<crate::croft::CroftAcpStream> {
+        anyhow::bail!("CroftManager implementation does not support sandboxed ACP streams")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

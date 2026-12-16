@@ -698,6 +698,68 @@ pub struct UpdateDaemonSettingsRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AcpProviderDto {
+    pub transport: crate::acp::AcpTransportKind,
+    pub sandbox: crate::acp::AcpSandboxMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
+    #[serde(default)]
+    #[ts(type = "Record<string, string>")]
+    pub env_from_host: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allow_credentials_in_croft: bool,
+    #[serde(default)]
+    pub config_mounts: Vec<crate::acp::AcpConfigMount>,
+    #[serde(default)]
+    pub ro_mounts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_auth_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_auth_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_env_url_var: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_env_key_var: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auth_method_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub expose_mcp_bridge: Option<bool>,
+    #[serde(default)]
+    #[ts(type = "Record<string, string>")]
+    pub config_options: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub security_posture: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AcpAgentProbeInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub auth_methods: Vec<String>,
+    #[serde(default)]
+    pub resolved_toolchain_mounts: Vec<String>,
+    pub security_posture: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ProviderSummaryDto {
     pub id: String,
     pub protocol: String,
@@ -708,11 +770,15 @@ pub struct ProviderSummaryDto {
     pub enable_explicit_cache_breakpoints: bool,
     #[ts(type = "Record<string, string>")]
     pub extra_headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub acp: Option<AcpProviderDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct UpsertProviderRequest {
     pub protocol: String,
+    #[serde(default)]
     pub base_url: String,
     #[serde(default)]
     #[ts(optional)]
@@ -729,6 +795,9 @@ pub struct UpsertProviderRequest {
     #[serde(default)]
     #[ts(type = "Record<string, string>", optional)]
     pub extra_headers: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub acp: Option<AcpProviderDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -737,6 +806,7 @@ pub struct TestProviderRequest {
     #[ts(optional)]
     pub provider_id: Option<String>,
     pub protocol: String,
+    #[serde(default)]
     pub base_url: String,
     #[serde(default)]
     #[ts(optional)]
@@ -744,6 +814,9 @@ pub struct TestProviderRequest {
     #[serde(default)]
     #[ts(optional)]
     pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub acp: Option<AcpProviderDto>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -754,6 +827,9 @@ pub struct TestProviderResponse {
     pub latency_ms: u64,
     pub models: Vec<String>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub acp_agent: Option<AcpAgentProbeInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -904,6 +980,119 @@ pub struct RestartDaemonResponse {
     pub restarting: bool,
     pub supervised: bool,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpInstallMethod {
+    #[default]
+    Auto,
+    Binary,
+    Npx,
+    Uvx,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AcpProviderPresetHint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_auth_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_auth_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_env_url_var: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub upstream_env_key_var: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub config_host_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AcpRegistryEntryDto {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub website: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub license: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub icon: Option<String>,
+    pub supported_methods: Vec<String>,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub installed_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub installed_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub installed_command: Option<String>,
+    #[serde(default)]
+    pub installed_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub on_path_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preset_hint: Option<AcpProviderPresetHint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ListAcpRegistryResponse {
+    pub version: String,
+    pub source: String,
+    #[ts(type = "number")]
+    pub fetched_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub refresh_error: Option<String>,
+    pub agents: Vec<AcpRegistryEntryDto>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct InstallAcpAgentRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub method: Option<AcpInstallMethod>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct InstallAcpAgentResponse {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub method: String,
+    pub install_dir: String,
+    pub command: String,
+    pub args: Vec<String>,
+    #[ts(type = "Record<string, string>")]
+    pub env: BTreeMap<String, String>,
+    pub suggested_acp: AcpProviderDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub suggested_api_key_env: Option<String>,
 }
 
 #[cfg(test)]

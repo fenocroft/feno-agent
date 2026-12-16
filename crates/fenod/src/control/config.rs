@@ -15,7 +15,8 @@ use axum::{
     routing::{get, post, put},
 };
 use feno_protocol::{
-    AgentConfig, CroftKind, DaemonConfig, FenoConfig, NetworkMode, ProviderProtocol, RunMode,
+    AcpProviderConfig, AcpSandboxMode, AcpTransportKind, AgentConfig, CroftKind, DaemonConfig,
+    FenoConfig, NetworkMode, ProviderProtocol, RunMode,
     ScmKind, expand_path, parse_duration_str,
     paths::PlatformPaths,
     ui_api::{
@@ -250,11 +251,29 @@ async fn handle_upsert_provider(
     validate_identifier(&id, "provider")?;
     let protocol = parse_provider_protocol(&req.protocol)?;
     let base_url = req.base_url.trim().to_string();
-    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-        return Err(ApiError::BadRequest(
-            "provider base_url must start with http:// or https://".into(),
-        ));
-    }
+    let acp_cfg = if protocol == ProviderProtocol::Acp {
+        let dto = req.acp.clone().ok_or_else(|| {
+            ApiError::BadRequest(
+                "protocol = 'acp' requires an 'acp' configuration object".into(),
+            )
+        })?;
+        let cfg = acp_dto_to_config(dto);
+        feno_protocol::validate_acp_provider(
+            &id,
+            &base_url,
+            &cfg,
+            state.store.platform_paths(),
+        )
+        .map_err(|err| ApiError::BadRequest(format!("{err:#}")))?;
+        Some(cfg)
+    } else {
+        if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+            return Err(ApiError::BadRequest(
+                "provider base_url must start with http:// or https://".into(),
+            ));
+        }
+        None
+    };
     let max_concurrency = req.max_concurrency.unwrap_or(2);
     if max_concurrency == 0 {
         return Err(ApiError::BadRequest(
@@ -329,6 +348,11 @@ async fn handle_upsert_provider(
                 }
                 entry.insert("extra_headers", Item::Table(hdrs));
             }
+            if let Some(acp) = acp_cfg {
+                write_acp_provider_table(entry, &acp);
+            } else {
+                entry.remove("acp");
+            }
             Ok(())
         })
     })
@@ -389,11 +413,6 @@ async fn handle_test_provider(
 ) -> Result<Json<TestProviderResponse>, ApiError> {
     let protocol = parse_provider_protocol(&req.protocol)?;
     let base_url = req.base_url.trim().trim_end_matches('/').to_string();
-    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-        return Err(ApiError::BadRequest(
-            "provider base_url must start with http:// or https://".into(),
-        ));
-    }
 
     let secrets_path = state.store.platform_paths().config_dir.join("secrets.env");
     let secrets = secret_file::read(&secrets_path)
@@ -418,6 +437,50 @@ async fn handle_test_provider(
             secret_file::resolve_value(&secrets, &prov.api_key_env)
         });
 
+    if protocol == ProviderProtocol::Acp {
+        let acp_cfg = if let Some(dto) = req.acp.clone() {
+            acp_dto_to_config(dto)
+        } else if let Some(pid) = req.provider_id.as_deref() {
+            state
+                .current_config()
+                .providers
+                .get(pid)
+                .and_then(|p| p.acp.clone())
+                .ok_or_else(|| ApiError::BadRequest("missing ACP configuration to probe".into()))?
+        } else {
+            return Err(ApiError::BadRequest(
+                "protocol = 'acp' requires an 'acp' configuration object to test".into(),
+            ));
+        };
+        let extra_headers = req
+            .provider_id
+            .as_deref()
+            .and_then(|pid| {
+                state
+                    .current_config()
+                    .providers
+                    .get(pid)
+                    .map(|p| p.extra_headers.clone())
+            })
+            .unwrap_or_default();
+        let probe = crate::providers::probe_acp_provider(
+            &base_url,
+            resolved_key.as_deref(),
+            &extra_headers,
+            &acp_cfg,
+            &secrets,
+            state.store.platform_paths(),
+        )
+        .await;
+        return Ok(Json(probe));
+    }
+
+    if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
+        return Err(ApiError::BadRequest(
+            "provider base_url must start with http:// or https://".into(),
+        ));
+    }
+
     let probe_url = match protocol {
         ProviderProtocol::AnthropicMessages => {
             if base_url.ends_with("/v1") {
@@ -429,6 +492,7 @@ async fn handle_test_provider(
         ProviderProtocol::OpenaiChat | ProviderProtocol::OpenaiResponses => {
             format!("{base_url}/models")
         }
+        ProviderProtocol::Acp => unreachable!("handled above"),
     };
 
     let client = reqwest::Client::builder()
@@ -449,6 +513,7 @@ async fn handle_test_provider(
                 request = request.bearer_auth(key);
             }
         }
+        ProviderProtocol::Acp => unreachable!("handled above"),
     }
 
     let started = Instant::now();
@@ -461,6 +526,7 @@ async fn handle_test_provider(
                 latency_ms: started.elapsed().as_millis() as u64,
                 models: Vec::new(),
                 message: format!("Could not reach {probe_url}: {err}"),
+                acp_agent: None,
             }));
         }
     };
@@ -486,6 +552,7 @@ async fn handle_test_provider(
             latency_ms,
             models,
             message,
+            acp_agent: None,
         }));
     }
 
@@ -505,6 +572,7 @@ async fn handle_test_provider(
         latency_ms,
         models: Vec::new(),
         message,
+        acp_agent: None,
     }))
 }
 
@@ -1128,6 +1196,7 @@ fn build_config_response(
             max_concurrency: p.max_concurrency,
             enable_explicit_cache_breakpoints: p.enable_explicit_cache_breakpoints,
             extra_headers: p.extra_headers.clone(),
+            acp: p.acp.as_ref().map(acp_config_to_dto),
         })
         .collect();
 
@@ -1329,8 +1398,9 @@ fn parse_provider_protocol(raw: &str) -> Result<ProviderProtocol, ApiError> {
         "openai_chat" => Ok(ProviderProtocol::OpenaiChat),
         "openai_responses" => Ok(ProviderProtocol::OpenaiResponses),
         "anthropic_messages" => Ok(ProviderProtocol::AnthropicMessages),
+        "acp" => Ok(ProviderProtocol::Acp),
         other => Err(ApiError::BadRequest(format!(
-            "unknown provider protocol '{other}' (expected openai_chat, openai_responses, or anthropic_messages)"
+            "unknown provider protocol '{other}' (expected openai_chat, openai_responses, anthropic_messages, or acp)"
         ))),
     }
 }
@@ -1340,7 +1410,161 @@ fn protocol_as_str(protocol: ProviderProtocol) -> &'static str {
         ProviderProtocol::OpenaiChat => "openai_chat",
         ProviderProtocol::OpenaiResponses => "openai_responses",
         ProviderProtocol::AnthropicMessages => "anthropic_messages",
+        ProviderProtocol::Acp => "acp",
     }
+}
+
+fn acp_config_to_dto(acp: &AcpProviderConfig) -> feno_protocol::ui_api::AcpProviderDto {
+    feno_protocol::ui_api::AcpProviderDto {
+        transport: acp.transport,
+        sandbox: acp.effective_sandbox(),
+        command: acp.command.clone(),
+        args: acp.args.clone(),
+        env_passthrough: acp.env_passthrough.clone(),
+        env_from_host: acp.env_from_host.clone(),
+        allow_credentials_in_croft: acp.allow_credentials_in_croft,
+        config_mounts: acp.config_mounts.clone(),
+        ro_mounts: acp.ro_mounts.clone(),
+        upstream_url: acp.upstream_url.clone(),
+        upstream_auth_header: acp.upstream_auth_header.clone(),
+        upstream_auth_prefix: acp.upstream_auth_prefix.clone(),
+        upstream_env_url_var: acp.upstream_env_url_var.clone(),
+        upstream_env_key_var: acp.upstream_env_key_var.clone(),
+        auth_method_id: acp.auth_method_id.clone(),
+        expose_mcp_bridge: acp.expose_mcp_bridge,
+        config_options: acp.config_options.clone(),
+        security_posture: Some(acp.security_posture().to_string()),
+    }
+}
+
+fn acp_dto_to_config(dto: feno_protocol::ui_api::AcpProviderDto) -> AcpProviderConfig {
+    let sandbox = match dto.transport {
+        AcpTransportKind::Stdio => Some(dto.sandbox),
+        AcpTransportKind::Http | AcpTransportKind::Websocket => Some(AcpSandboxMode::Host),
+    };
+    AcpProviderConfig {
+        transport: dto.transport,
+        sandbox,
+        command: dto
+            .command
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        args: dto
+            .args
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        env_passthrough: dto
+            .env_passthrough
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        env_from_host: dto.env_from_host,
+        allow_credentials_in_croft: dto.allow_credentials_in_croft,
+        config_mounts: dto.config_mounts,
+        ro_mounts: dto
+            .ro_mounts
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        upstream_url: dto
+            .upstream_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        upstream_auth_header: dto
+            .upstream_auth_header
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        upstream_auth_prefix: dto.upstream_auth_prefix,
+        upstream_env_url_var: dto
+            .upstream_env_url_var
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        upstream_env_key_var: dto
+            .upstream_env_key_var
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        auth_method_id: dto
+            .auth_method_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        expose_mcp_bridge: dto.expose_mcp_bridge,
+        config_options: dto.config_options,
+        ..Default::default()
+    }
+}
+
+fn write_acp_provider_table(entry: &mut Table, acp: &AcpProviderConfig) {
+    let mut t = Table::new();
+    t.insert("transport", value(acp.transport.as_str()));
+    t.insert("sandbox", value(acp.effective_sandbox().as_str()));
+    set_optional_string(&mut t, "command", acp.command.as_deref());
+    if !acp.args.is_empty() {
+        t.insert("args", value(string_array(&acp.args)));
+    }
+    if !acp.env_passthrough.is_empty() {
+        t.insert("env_passthrough", value(string_array(&acp.env_passthrough)));
+    }
+    if !acp.env_from_host.is_empty() {
+        let mut env_tbl = Table::new();
+        for (k, v) in &acp.env_from_host {
+            env_tbl.insert(k, value(v.as_str()));
+        }
+        t.insert("env_from_host", Item::Table(env_tbl));
+    }
+    if acp.allow_credentials_in_croft {
+        t.insert("allow_credentials_in_croft", value(true));
+    }
+    if !acp.config_mounts.is_empty() {
+        let mut mounts = toml_edit::ArrayOfTables::new();
+        for m in &acp.config_mounts {
+            let mut mt = Table::new();
+            mt.insert("host_path", value(m.host_path.as_str()));
+            if !m.guest_path.trim().is_empty() {
+                mt.insert("guest_path", value(m.guest_path.trim()));
+            }
+            mt.insert("readonly", value(m.readonly));
+            mounts.push(mt);
+        }
+        t.insert("config_mounts", Item::ArrayOfTables(mounts));
+    }
+    if !acp.ro_mounts.is_empty() {
+        t.insert("ro_mounts", value(string_array(&acp.ro_mounts)));
+    }
+    set_optional_string(&mut t, "upstream_url", acp.upstream_url.as_deref());
+    set_optional_string(
+        &mut t,
+        "upstream_auth_header",
+        acp.upstream_auth_header.as_deref(),
+    );
+    if let Some(ref prefix) = acp.upstream_auth_prefix {
+        t.insert("upstream_auth_prefix", value(prefix.as_str()));
+    }
+    set_optional_string(
+        &mut t,
+        "upstream_env_url_var",
+        acp.upstream_env_url_var.as_deref(),
+    );
+    set_optional_string(
+        &mut t,
+        "upstream_env_key_var",
+        acp.upstream_env_key_var.as_deref(),
+    );
+    set_optional_string(&mut t, "auth_method_id", acp.auth_method_id.as_deref());
+    if let Some(expose) = acp.expose_mcp_bridge {
+        t.insert("expose_mcp_bridge", value(expose));
+    }
+    if !acp.config_options.is_empty() {
+        let mut opts = Table::new();
+        for (k, v) in &acp.config_options {
+            opts.insert(k, value(v.as_str()));
+        }
+        t.insert("config_options", Item::Table(opts));
+    }
+    entry.insert("acp", Item::Table(t));
 }
 
 fn parse_croft_kind(raw: &str) -> Result<CroftKind, ApiError> {

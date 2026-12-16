@@ -7,7 +7,10 @@ use crate::{
         compute_approval_diff_preview, filter_tool_specs_by_allow_only, fire_notify_webhooks,
         primary_workspace_dir,
     },
-    providers::{compute_static_prefix_sha, format_prompt_cache_key},
+    providers::{
+        acp::{AcpBridgeContext, AcpProvider, build_acp_initial_prompt},
+        compute_static_prefix_sha, format_prompt_cache_key,
+    },
     routines::tools::HOST_TOOL_ROUTINES_PROPOSE,
     store::{
         ActiveRun, ActiveStep, StateStore, compute_safe_compaction_split,
@@ -97,6 +100,7 @@ pub struct Orchestrator {
     tool_router: Arc<dyn ToolRouter>,
     mcp_events: Option<Arc<McpEventSupervisor>>,
     workspace_root: PathBuf,
+    socket_dir: PathBuf,
     http_client: Client,
     wake_signal: Arc<Notify>,
     event_bus: broadcast::Sender<RunStreamEvent>,
@@ -170,6 +174,7 @@ impl Orchestrator {
             agents.insert(id, Arc::new(profile));
         }
         let (event_bus, _) = broadcast::channel(DEFAULT_EVENT_BUS_CAPACITY);
+        let socket_dir = store.platform_paths().socket_dir.clone();
 
         Self {
             store,
@@ -182,6 +187,7 @@ impl Orchestrator {
             tool_router,
             mcp_events: None,
             workspace_root,
+            socket_dir,
             http_client,
             wake_signal,
             event_bus,
@@ -308,7 +314,7 @@ impl Orchestrator {
         wake_signal: Arc<Notify>,
     ) -> Result<Self> {
         let profiles = Self::build_profiles(cfg, providers, &tool_router)?;
-        Ok(Self::new(
+        let mut orch = Self::new(
             store,
             profiles,
             context,
@@ -317,7 +323,9 @@ impl Orchestrator {
             expand_path(&cfg.daemon.worktree_dir),
             http_client,
             wake_signal,
-        ))
+        );
+        orch.socket_dir = expand_path(&cfg.daemon.socket_dir);
+        Ok(orch)
     }
 
     pub fn with_mcp_event_supervisor(mut self, sup: Arc<McpEventSupervisor>) -> Self {
@@ -851,6 +859,25 @@ impl Orchestrator {
                 .await;
         }
         let prompt_cache_key = Some(format_prompt_cache_key(&run.agent_id, &static_prefix_sha));
+
+        if let Some(acp) = profile.worker_model.as_acp_provider() {
+            return self
+                .execute_acp_run_loop(
+                    run,
+                    profile,
+                    acp,
+                    repo_id,
+                    readonly_worktree,
+                    &allowed_tools,
+                    effective_policy,
+                    &skill_snapshot.system_instructions,
+                    &skill_snapshot.repo_map,
+                    &active_goal_and_notes,
+                    user_cancel,
+                    daemon_shutdown,
+                )
+                .await;
+        }
 
         for step_idx in 0..effective_max_steps {
             // ----------------------------------------------------------------
@@ -1676,6 +1703,125 @@ impl Orchestrator {
 
         let default_branch = repo_cfg.and_then(|r| r.watch_branches.first().map(String::as_str));
         compute_approval_diff_preview(&ws_dir, default_branch, tool_name, args).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_acp_run_loop(
+        &self,
+        run: &ActiveRun,
+        profile: &AgentOrchestratorProfile,
+        acp: &AcpProvider,
+        repo_id: Option<&str>,
+        readonly_worktree: Option<&Path>,
+        allowed_tools: &[feno_protocol::ToolSpec],
+        effective_policy: Arc<dyn PolicyEvaluator>,
+        system_instructions: &str,
+        repo_map: &str,
+        active_goal_and_notes: &str,
+        user_cancel: &CancellationToken,
+        daemon_shutdown: &CancellationToken,
+    ) -> Result<()> {
+        if user_cancel.is_cancelled() {
+            self.capture_run_diff(&run.id).await;
+            self.store
+                .transition_run_state(&run.id, "CANCELLED")
+                .await?;
+            self.publish_state_changed(&run.id, "CANCELLED");
+            return Ok(());
+        }
+        if daemon_shutdown.is_cancelled() {
+            bail!("daemon shutting down");
+        }
+
+        let _permit = profile.worker_model.acquire_concurrency_permit().await?;
+
+        if let Some(steer_step) = self.store.drain_pending_steering_as_step(&run.id).await? {
+            self.publish_step_committed(steer_step).await;
+        }
+        let active_steps = self.store.load_active_steps(&run.id).await?;
+        let prior_turns: Vec<CanonicalTurn> = active_steps.into_iter().map(|s| s.turn).collect();
+
+        let initial_prompt = build_acp_initial_prompt(
+            system_instructions,
+            repo_map,
+            active_goal_and_notes,
+            &prior_turns,
+        );
+
+        let primary_ws = self.primary_workspace(&run.agent_id);
+        let workspace_dir = match readonly_worktree {
+            Some(wt) => wt.to_path_buf(),
+            None => {
+                std::fs::create_dir_all(&primary_ws)?;
+                primary_ws
+            }
+        };
+
+        let bridge_ctx = AcpBridgeContext {
+            store: self.store.clone(),
+            tool_router: Arc::clone(&self.tool_router),
+            policy: effective_policy,
+            allowed_tools: allowed_tools.to_vec(),
+            agent_id: run.agent_id.clone(),
+            run_id: run.id.clone(),
+            mode: run.mode,
+            repo_id: repo_id.map(str::to_string),
+            readonly_worktree: readonly_worktree.map(Path::to_path_buf),
+            approval_ttl_ms: profile.agent.policy.approval_ttl_ms,
+            notify_webhooks: profile.agent.policy.notify_webhooks.clone(),
+            http_client: self.http_client.clone(),
+            event_bus: self.event_bus.clone(),
+            wake_signal: Arc::clone(&self.wake_signal),
+            user_cancel: user_cancel.clone(),
+            daemon_shutdown: daemon_shutdown.clone(),
+        };
+
+        let socket_dir = self.socket_dir.clone();
+
+        acp.run_worker_session(
+            bridge_ctx,
+            Arc::clone(&self.croft),
+            workspace_dir,
+            initial_prompt,
+            socket_dir,
+        )
+        .await?;
+
+        if user_cancel.is_cancelled() {
+            self.capture_run_diff(&run.id).await;
+            self.store
+                .transition_run_state(&run.id, "CANCELLED")
+                .await?;
+            self.publish_state_changed(&run.id, "CANCELLED");
+            return Ok(());
+        }
+
+        self.capture_run_diff(&run.id).await;
+        self.store
+            .transition_run_state(&run.id, "COMPLETED")
+            .await?;
+        self.publish_state_changed(&run.id, "COMPLETED");
+
+        if run.mode == RunMode::Mutating && profile.agent.memory.consolidate_after_mutating_runs {
+            let (store, run_id, worker, shutdown) = (
+                self.store.clone(),
+                run.id.clone(),
+                Arc::clone(&profile.worker_model),
+                daemon_shutdown.clone(),
+            );
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = shutdown.cancelled() => {}
+                    result = crate::memory::consolidate(&store, &run_id, worker.as_ref()) => {
+                        if let Err(error) = result {
+                            warn!(%run_id, %error, "Post-run memory consolidation skipped");
+                        }
+                    }
+                }
+            });
+        }
+
+        Ok(())
     }
 
     async fn compact_older_context(

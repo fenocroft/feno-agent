@@ -64,6 +64,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+mod acp;
 mod auth;
 pub mod config;
 mod doctor;
@@ -287,6 +288,7 @@ fn build_cli_control_routes() -> Router<Arc<ControlState>> {
         .route("/v1/memory/search", get(handle_search_memory))
         .route("/v1/memory/history", get(handle_memory_history))
         .route("/v1/memory/{id}/{action}", post(handle_review_memory))
+        .merge(acp::routes())
         .merge(auth::routes())
         .merge(config::routes())
         .merge(doctor::routes())

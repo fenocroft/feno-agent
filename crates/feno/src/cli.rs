@@ -1,6 +1,7 @@
 use crate::{
     client::ControlClient,
     commands::{
+        acp::{self, AcpCommands},
         plugin::{self, PluginCommands},
         routine as routine_cmd,
         skills as skills_cmd,
@@ -253,6 +254,12 @@ pub enum Commands {
         action: ServiceAction,
     },
 
+    /// Discover and install Agent Client Protocol (ACP) adapters from the official ACP Registry.
+    Acp {
+        #[command(subcommand)]
+        action: AcpCommands,
+    },
+
     /// Discover, install, and configure curated MCP plugins.
     Plugin {
         /// Path to the daemon configuration file.
@@ -494,6 +501,9 @@ where
     W: Write + Send + ?Sized,
 {
     match command {
+        Commands::Acp { action } => {
+            acp::run(client, action, json_mode, out).await?;
+        }
         Commands::Status => {
             let resp = client.health().await?;
             write_output(out, json_mode, &resp, format_health)?;

@@ -1154,8 +1154,8 @@ impl ModelProvider for OpenAiProvider {
         match self.protocol {
             ProviderProtocol::OpenaiChat => self.complete_chat(payload).await,
             ProviderProtocol::OpenaiResponses => self.complete_responses(payload).await,
-            ProviderProtocol::AnthropicMessages => {
-                bail!("OpenAiProvider cannot execute anthropic_messages protocol")
+            ProviderProtocol::AnthropicMessages | ProviderProtocol::Acp => {
+                bail!("OpenAiProvider cannot execute {:?} protocol", self.protocol)
             }
         }
     }
@@ -1173,8 +1173,8 @@ impl ModelProvider for OpenAiProvider {
             ProviderProtocol::OpenaiResponses => {
                 self.complete_responses_streaming(payload, cb).await
             }
-            ProviderProtocol::AnthropicMessages => {
-                bail!("OpenAiProvider cannot execute anthropic_messages protocol")
+            ProviderProtocol::AnthropicMessages | ProviderProtocol::Acp => {
+                bail!("OpenAiProvider cannot execute {:?} protocol", self.protocol)
             }
         }
     }

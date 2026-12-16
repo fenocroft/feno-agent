@@ -1,8 +1,13 @@
+pub mod acp_mounts;
 pub mod native;
 pub mod podman;
 pub mod proxy;
 
 pub use crate::CroftManager;
+pub use acp_mounts::{
+    AcpCroftOptions, AcpToolchainResolution, resolve_acp_config_mounts,
+    resolve_acp_toolchain_mounts, resolve_acp_toolchain_mounts_with,
+};
 pub use native::{
     LINUX_CURATED_RO_DNS_PATHS, LINUX_CURATED_RO_SYSTEM_PATHS, NATIVE_GUEST_CROFT_BIN,
     NATIVE_GUEST_SAFE_HOME, NATIVE_GUEST_SAFE_PATH, NATIVE_GUEST_SAFE_USER, NativePlatformKind,
@@ -24,7 +29,8 @@ pub use proxy::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use feno_protocol::{
-    JsonRpcId, JsonRpcRequest, JsonRpcResponse, PingResult, ToolCallResult, ToolsListResult,
+    FENO_ACP_EXEC_METHOD, FenoAcpExecRequest, FenoAcpExecResponse, JsonRpcId, JsonRpcRequest,
+    JsonRpcResponse, PingResult, ToolCallResult, ToolsListResult,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -50,6 +56,13 @@ use tokio_util::sync::CancellationToken;
 type BoxedReader = Box<dyn AsyncRead + Unpin + Send>;
 type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
 type ToolOutputCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// Bidirectional byte stream attached to an ACP agent subprocess running inside `feno-croft`.
+pub struct CroftAcpStream {
+    pub reader: BoxedReader,
+    pub writer: BoxedWriter,
+    pub pid: Option<u32>,
+}
 
 tokio::task_local! {
     static TOOL_OUTPUT: ToolOutputCallback;
@@ -306,6 +319,61 @@ impl CroftTransport {
 
         serde_json::from_value(value)
             .with_context(|| format!("failed to deserialize '{}' RPC response", req.method))
+    }
+
+    /// Connects to `feno-croft`, sends a `feno/acp_exec` handshake frame, verifies the ack,
+    /// and returns the upgraded raw bidirectional stdio stream to the sandboxed ACP subprocess.
+    pub async fn open_acp_stream(
+        &self,
+        exec_req: &FenoAcpExecRequest,
+        timeout: Duration,
+    ) -> Result<CroftAcpStream> {
+        let deadline = Instant::now() + timeout;
+        let req_id = self.next_request_id("acp-exec");
+        let expected_id = req_id.clone();
+        let req = JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: Some(req_id),
+            method: FENO_ACP_EXEC_METHOD.to_string(),
+            params: serde_json::to_value(exec_req)
+                .context("failed serializing FenoAcpExecRequest")?,
+        };
+
+        let (reader_raw, mut writer) = tokio::time::timeout_at(deadline, self.endpoint.connect())
+            .await
+            .map_err(|_| {
+                anyhow!(
+                    "timed out connecting to croft {} for '{FENO_ACP_EXEC_METHOD}'",
+                    self.endpoint
+                )
+            })??;
+
+        write_ndjson_frame_until(&mut writer, &req, deadline).await?;
+
+        let mut reader = BufReader::new(reader_raw);
+        let value = tokio::time::timeout_at(
+            deadline,
+            read_matching_response(&mut reader, &expected_id, FENO_ACP_EXEC_METHOD, None),
+        )
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "croft '{FENO_ACP_EXEC_METHOD}' handshake timed out after {timeout:?} on {}",
+                self.endpoint
+            )
+        })??;
+
+        let ack: FenoAcpExecResponse = serde_json::from_value(value)
+            .context("invalid FenoAcpExecResponse from feno-croft")?;
+        if !ack.ok {
+            bail!("feno-croft rejected {FENO_ACP_EXEC_METHOD} request");
+        }
+
+        Ok(CroftAcpStream {
+            reader: Box::new(reader),
+            writer,
+            pid: ack.pid,
+        })
     }
 }
 

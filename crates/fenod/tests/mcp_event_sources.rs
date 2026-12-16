@@ -511,6 +511,7 @@ async fn builtin_and_mcp_events_coexist_test() {
                 max_concurrency: 2,
                 extra_headers: BTreeMap::new(),
                 enable_explicit_cache_breakpoints: false,
+                acp: None,
             },
         )]),
         models: BTreeMap::from([

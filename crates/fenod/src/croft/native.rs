@@ -1,12 +1,14 @@
 use crate::croft::{
-    CommandRunner, CroftEndpoint,
+    AcpCroftOptions, CommandRunner, CroftEndpoint,
     proxy::{
         GUEST_LOCAL_PROXY_PORT, GUEST_LOCAL_PROXY_URL, ProxyEndpointSpec,
         build_public_only_iptables_commands, build_public_only_nft_ruleset,
     },
 };
 use anyhow::{Context, Result, bail};
-use feno_protocol::{CroftConfig, CroftKind, NetworkMode, RunMode, expand_path};
+use feno_protocol::{
+    CroftConfig, CroftKind, GUEST_HOST_BRIDGE_PORT, NetworkMode, RunMode, expand_path,
+};
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
@@ -124,6 +126,98 @@ impl NativeRunSpec {
                         );
                     }
                     self.argv[1] = profile.clone();
+                }
+            }
+        }
+    }
+
+    /// Attaches ACP-specific read-only toolchain mounts, opt-in credential/config mounts,
+    /// extra `PATH` dirs, and the per-run `--host-bridge` Unix socket to this native sandbox spec.
+    pub(crate) fn add_acp_options(&mut self, opts: &AcpCroftOptions) {
+        match self.platform {
+            NativePlatformKind::LinuxBubblewrap => {
+                let mount_at = self
+                    .bwrap_argv
+                    .iter()
+                    .position(|arg| arg == "--chdir")
+                    .expect("native croft specifies a working directory");
+                let outer_at = self.argv.len() - self.bwrap_argv.len() + mount_at;
+                let mut args = Vec::new();
+
+                for (host, guest) in &opts.ro_mounts {
+                    if host.exists() {
+                        args.push("--ro-bind".to_owned());
+                        args.push(host.display().to_string());
+                        args.push(guest.clone());
+                    }
+                }
+                for (host, guest, readonly) in &opts.config_mounts {
+                    if host.exists() {
+                        args.push(if *readonly {
+                            "--ro-bind".to_owned()
+                        } else {
+                            "--bind".to_owned()
+                        });
+                        args.push(host.display().to_string());
+                        args.push(guest.clone());
+                    }
+                }
+                if let Some(ref bridge_sock) = opts.host_bridge_socket {
+                    args.push("--bind".to_owned());
+                    args.push(bridge_sock.display().to_string());
+                    args.push("/run/feno/bridge.sock".to_owned());
+                }
+                if !opts.extra_path_dirs.is_empty() {
+                    let mut combined = opts.extra_path_dirs.join(":");
+                    combined.push(':');
+                    combined.push_str(NATIVE_GUEST_SAFE_PATH);
+                    args.push("--setenv".to_owned());
+                    args.push("PATH".to_owned());
+                    args.push(combined);
+                }
+
+                self.bwrap_argv
+                    .splice(mount_at..mount_at, args.iter().cloned());
+                self.argv.splice(outer_at..outer_at, args);
+
+                if opts.host_bridge_socket.is_some() {
+                    let tail = [
+                        "--host-bridge".to_owned(),
+                        "unix:///run/feno/bridge.sock".to_owned(),
+                    ];
+                    self.bwrap_argv.extend(tail.iter().cloned());
+                    self.argv.extend(tail);
+                }
+            }
+            NativePlatformKind::MacosSeatbelt => {
+                if let Some(profile) = &mut self.seatbelt_profile {
+                    use std::fmt::Write;
+                    for (host, _, readonly) in &opts.config_mounts {
+                        if !*readonly {
+                            let _ = writeln!(
+                                profile,
+                                "(allow file-write* (subpath \"{}\"))",
+                                escape_sbpl_path(host)
+                            );
+                        }
+                    }
+                    if let Some(ref bridge_sock) = opts.host_bridge_socket {
+                        let escaped = escape_sbpl_path(bridge_sock);
+                        let _ = writeln!(
+                            profile,
+                            "(allow file-write* (literal \"{escaped}\"))\n\
+                             (allow network-outbound (remote unix-socket (literal \"{escaped}\")))\n\
+                             (allow network-bind (local ip \"localhost:{GUEST_HOST_BRIDGE_PORT}\"))\n\
+                             (allow network-inbound (local ip \"localhost:{GUEST_HOST_BRIDGE_PORT}\"))\n\
+                             (allow network-outbound (remote ip \"localhost:{GUEST_HOST_BRIDGE_PORT}\"))"
+                        );
+                    }
+                    self.argv[1] = profile.clone();
+                }
+                if let Some(ref bridge_sock) = opts.host_bridge_socket {
+                    self.argv.push("--host-bridge".to_owned());
+                    self.argv
+                        .push(format!("unix://{}", bridge_sock.display()));
                 }
             }
         }

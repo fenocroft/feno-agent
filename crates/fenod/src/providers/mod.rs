@@ -1,7 +1,9 @@
+pub mod acp;
 pub mod anthropic;
 pub mod openai;
 
 pub use crate::ModelProvider;
+pub use acp::{AcpProvider, probe_acp_provider};
 pub use anthropic::AnthropicProvider;
 pub use openai::{
     OpenAiChatProvider, OpenAiCompatibleProvider, OpenAiProvider, OpenAiResponsesProvider,
@@ -298,6 +300,18 @@ impl ModelProvider for SemaphoreProvider {
         self.inner.max_context_tokens()
     }
 
+    fn as_acp_provider(&self) -> Option<&crate::providers::acp::AcpProvider> {
+        self.inner.as_acp_provider()
+    }
+
+    async fn acquire_concurrency_permit(&self) -> Result<Option<tokio::sync::OwnedSemaphorePermit>> {
+        let permit = Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .context("provider concurrency semaphore closed")?;
+        Ok(Some(permit))
+    }
+
     async fn complete(&self, payload: &ContextPayload) -> Result<ModelOutput> {
         let _permit = self
             .semaphore
@@ -415,6 +429,25 @@ pub fn build_provider_registry_with_secrets(
                 prov_cfg.enable_explicit_cache_breakpoints,
                 prov_cfg.extra_headers.clone(),
             )),
+            ProviderProtocol::Acp => {
+                let acp_cfg = prov_cfg.acp.clone().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "provider '{}' uses protocol = 'acp' but is missing [providers.{}.acp]",
+                        model_cfg.provider,
+                        model_cfg.provider
+                    )
+                })?;
+                Arc::new(AcpProvider::new(
+                    acp_cfg,
+                    &prov_cfg.base_url,
+                    api_key,
+                    secrets.clone(),
+                    prov_cfg.extra_headers.clone(),
+                    &model_cfg.model,
+                    model_cfg.max_context_tokens,
+                    client.clone(),
+                ))
+            }
         };
 
         registry.insert(
@@ -825,6 +858,7 @@ mod tests {
                 max_concurrency: 2,
                 extra_headers: BTreeMap::new(),
                 enable_explicit_cache_breakpoints: false,
+                acp: None,
             },
         );
 

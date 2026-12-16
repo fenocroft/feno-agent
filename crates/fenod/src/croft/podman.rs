@@ -1,7 +1,7 @@
 use crate::{
     CroftManager,
     croft::{
-        CroftEndpoint, CroftTransport,
+        AcpCroftOptions, CroftAcpStream, CroftEndpoint, CroftTransport,
         native::{
             NativePlatformKind, NativeRunSpec, build_native_run_spec, resolve_feno_croft_binary,
             spawn_native_sandbox, stop_native_child, verify_native_preflight,
@@ -333,6 +333,62 @@ pub struct PodmanRunSpec {
     pub netns_bridge: Option<NetnsBridgeSpec>,
 }
 
+impl PodmanRunSpec {
+    pub(crate) fn add_acp_options(&mut self, opts: &AcpCroftOptions) -> Result<()> {
+        let image_pos = self
+            .argv
+            .iter()
+            .position(|arg| arg == "--listen")
+            .and_then(|listen_idx| listen_idx.checked_sub(2))
+            .unwrap_or(self.argv.len());
+
+        let mut mount_args = Vec::new();
+        for (host, guest) in &opts.ro_mounts {
+            if host.exists() {
+                let src = host.to_str().context("ACP ro_mount path must be UTF-8")?;
+                if src.contains(':') {
+                    bail!("ACP ro_mount path contains ':': {src}");
+                }
+                mount_args.push("--volume".to_string());
+                mount_args.push(format!("{src}:{guest}:ro,nosuid,nodev"));
+            }
+        }
+        for (host, guest, readonly) in &opts.config_mounts {
+            if host.exists() {
+                let src = host
+                    .to_str()
+                    .context("ACP config_mount path must be UTF-8")?;
+                if src.contains(':') {
+                    bail!("ACP config_mount path contains ':': {src}");
+                }
+                mount_args.push("--volume".to_string());
+                if *readonly {
+                    mount_args.push(format!("{src}:{guest}:ro,nosuid,nodev"));
+                } else {
+                    mount_args.push(format!("{src}:{guest}:rw,nosuid,nodev"));
+                }
+            }
+        }
+        if let Some(ref bridge_sock) = opts.host_bridge_socket {
+            let src = bridge_sock
+                .to_str()
+                .context("ACP host_bridge_socket path must be UTF-8")?;
+            mount_args.push("--volume".to_string());
+            mount_args.push(format!("{src}:/run/feno/bridge.sock:rw"));
+        }
+
+        if !mount_args.is_empty() {
+            self.argv.splice(image_pos..image_pos, mount_args);
+        }
+
+        if opts.host_bridge_socket.is_some() {
+            self.argv.push("--host-bridge".to_string());
+            self.argv.push("unix:///run/feno/bridge.sock".to_string());
+        }
+        Ok(())
+    }
+}
+
 struct AllocatedRpcBinding {
     host_endpoint: CroftEndpoint,
     guest_listen_uri: String,
@@ -373,6 +429,16 @@ struct EphemeralWorkerInstance {
     _permit: OwnedSemaphorePermit,
 }
 
+struct AcpCroftInstance {
+    container_name: String,
+    transport: Arc<CroftTransport>,
+    ipc_dir: Option<PathBuf>,
+    netns_bridge: Mutex<Option<Child>>,
+    native_child: Mutex<Option<Child>>,
+    spawned_container: bool,
+    _permit: Option<OwnedSemaphorePermit>,
+}
+
 struct AgentCroftSlot {
     agent_id: String,
     config: CroftConfig,
@@ -385,6 +451,8 @@ struct AgentCroftSlot {
     /// Serializes lazy ephemeral worker creation per `run_id` while allowing concurrent runs.
     ephemeral_init_mutex: Mutex<()>,
     ephemeral_workers: Mutex<HashMap<String, Arc<EphemeralWorkerInstance>>>,
+    /// Run-scoped ACP sandbox instances (both `Mutating` and `Readonly`), cleaned up in `release_run`.
+    acp_workers: Mutex<HashMap<String, Arc<AcpCroftInstance>>>,
     /// Shared per-agent `ConnectAllowlistProxy` when `network_mode == NetworkMode::Allowlist`.
     proxy_server: Mutex<Option<ActiveProxyServer>>,
     /// Agent-level `ToolsListResult` cache honoring `ttlMs` across both `Mutating` and `Readonly` runs.
@@ -461,6 +529,7 @@ impl PodmanCroftManager {
             ephemeral_semaphore: Arc::new(Semaphore::new(max_workers)),
             ephemeral_init_mutex: Mutex::new(()),
             ephemeral_workers: Mutex::new(HashMap::new()),
+            acp_workers: Mutex::new(HashMap::new()),
             proxy_server: Mutex::new(None),
             tools_cache: RwLock::new(None),
             local_endpoint: StdRwLock::new(None),
@@ -1747,10 +1816,18 @@ impl PodmanCroftManager {
         false
     }
 
-    /// Gracefully stops all active ephemeral workers, primary sandboxes/containers, and allowlist proxies.
+    /// Gracefully stops all active ephemeral workers, ACP crofts, primary sandboxes/containers, and allowlist proxies.
     pub async fn shutdown(&self) -> Result<()> {
         let slots: Vec<Arc<AgentCroftSlot>> = self.agents.read().unwrap().values().cloned().collect();
         for slot in slots {
+            let drained_acp: Vec<Arc<AcpCroftInstance>> = {
+                let mut map = slot.acp_workers.lock().await;
+                map.drain().map(|(_, w)| w).collect()
+            };
+            for worker in drained_acp {
+                self.teardown_acp_instance(&worker).await;
+            }
+
             let drained_workers: Vec<Arc<EphemeralWorkerInstance>> = {
                 let mut workers = slot.ephemeral_workers.lock().await;
                 workers.drain().map(|(_, w)| w).collect()
@@ -1800,6 +1877,171 @@ impl PodmanCroftManager {
             }
         }
         Ok(())
+    }
+    async fn teardown_acp_instance(&self, worker: &AcpCroftInstance) {
+        if let Some(mut native) = worker.native_child.lock().await.take() {
+            stop_native_child(&mut native).await;
+        }
+        if let Some(mut bridge) = worker.netns_bridge.lock().await.take() {
+            stop_bridge_child(&mut bridge).await;
+        }
+        if worker.spawned_container {
+            let _ = self.force_remove_container(&worker.container_name).await;
+        }
+        if let Some(dir) = &worker.ipc_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    async fn ensure_acp_croft_instance(
+        &self,
+        slot: &AgentCroftSlot,
+        run_id: &str,
+        mode: RunMode,
+        readonly_worktree: Option<&Path>,
+        options: &AcpCroftOptions,
+    ) -> Result<Arc<AcpCroftInstance>> {
+        if let Some(existing) = slot.acp_workers.lock().await.get(run_id).cloned() {
+            return Ok(existing);
+        }
+
+        let permit = if mode == RunMode::Readonly {
+            Some(
+                Arc::clone(&slot.ephemeral_semaphore)
+                    .acquire_owned()
+                    .await
+                    .context("ephemeral worker semaphore closed")?,
+            )
+        } else {
+            None
+        };
+
+        let workspace_dir = match mode {
+            RunMode::Mutating => {
+                let dir = self.primary_workspace_dir(&slot.agent_id);
+                std::fs::create_dir_all(&dir)?;
+                dir
+            }
+            RunMode::Readonly => {
+                if let Some(wt) = readonly_worktree {
+                    wt.to_path_buf()
+                } else {
+                    let fallback = self.primary_workspace_dir(&slot.agent_id);
+                    std::fs::create_dir_all(&fallback)?;
+                    fallback
+                }
+            }
+        };
+        let cache_dir = self.agent_cache_dir(&slot.agent_id);
+        std::fs::create_dir_all(&cache_dir)?;
+
+        let proxy_ep = self.ensure_allowlist_proxy(slot).await?;
+        let acp_run_key = format!("acp-{run_id}");
+        let ipc_dir = if self.uses_host_ipc_dir(slot) {
+            let dir = self.ephemeral_ipc_dir(&slot.agent_id, &acp_run_key);
+            if dir.exists() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            std::fs::create_dir_all(&dir)?;
+            Some(dir)
+        } else {
+            None
+        };
+
+        if slot.config.kind == CroftKind::Native {
+            let platform = self.effective_native_platform()?;
+            if !self.skip_preflight {
+                verify_native_preflight(
+                    platform,
+                    slot.config.network_mode,
+                    self.runner.as_ref(),
+                    self.startup_timeout,
+                )
+                .await?;
+            }
+            let feno_croft_bin = resolve_feno_croft_binary(&slot.config)?;
+            let ipc = ipc_dir
+                .as_deref()
+                .expect("native croft always uses host ipc_dir");
+            let safe_agent = sanitize_identifier(&slot.agent_id);
+            let safe_run = sanitize_identifier(run_id);
+            let mut native_spec = build_native_run_spec(
+                platform,
+                format!("feno-{safe_agent}-acp-{safe_run}"),
+                &slot.config,
+                mode,
+                &feno_croft_bin,
+                &workspace_dir,
+                &cache_dir,
+                ipc,
+                proxy_ep.as_ref(),
+            )?;
+            native_spec.add_skill_mounts(&self.skill_mounts(slot, mode)?);
+            native_spec.add_acp_options(options);
+
+            let (transport, native_child) = match self.spawn_native_and_wait_ready(&native_spec).await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if let Some(dir) = &ipc_dir {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    return Err(err);
+                }
+            };
+
+            let instance = Arc::new(AcpCroftInstance {
+                container_name: native_spec.instance_name,
+                transport,
+                ipc_dir,
+                netns_bridge: Mutex::new(None),
+                native_child: Mutex::new(Some(native_child)),
+                spawned_container: false,
+                _permit: permit,
+            });
+            slot.acp_workers
+                .lock()
+                .await
+                .insert(run_id.to_string(), Arc::clone(&instance));
+            return Ok(instance);
+        }
+
+        let mut spec = if mode == RunMode::Mutating {
+            self.build_primary_run_spec_with_proxy(slot, proxy_ep.as_ref())?
+        } else {
+            self.build_ephemeral_run_spec_with_proxy(
+                slot,
+                &acp_run_key,
+                &workspace_dir,
+                proxy_ep.as_ref(),
+            )?
+        };
+        spec.add_acp_options(options)?;
+
+        let (transport, netns_bridge) = match self.spawn_and_wait_ready(&spec).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some(dir) = &ipc_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err(err);
+            }
+        };
+
+        let instance = Arc::new(AcpCroftInstance {
+            container_name: spec.container_name,
+            transport,
+            ipc_dir,
+            netns_bridge: Mutex::new(netns_bridge),
+            native_child: Mutex::new(None),
+            spawned_container: true,
+            _permit: permit,
+        });
+        slot.acp_workers
+            .lock()
+            .await
+            .insert(run_id.to_string(), Arc::clone(&instance));
+        Ok(instance)
     }
 }
 
@@ -1863,6 +2105,9 @@ impl CroftManager for PodmanCroftManager {
 
     async fn release_run(&self, agent_id: &str, run_id: &str, mode: RunMode) -> Result<()> {
         let slot = self.agent_slot(agent_id)?;
+        if let Some(acp_inst) = slot.acp_workers.lock().await.remove(run_id) {
+            self.teardown_acp_instance(&acp_inst).await;
+        }
         match mode {
             RunMode::Mutating => {
                 // Persistent primary sandbox/container stays running across mutating runs by design.
@@ -1895,6 +2140,32 @@ impl CroftManager for PodmanCroftManager {
             self.active_primary.load(Ordering::Acquire),
             self.active_ephemeral.load(Ordering::Acquire),
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_acp_stream(
+        &self,
+        agent_id: &str,
+        run_id: &str,
+        mode: RunMode,
+        readonly_worktree: Option<&Path>,
+        exec_req: &feno_protocol::FenoAcpExecRequest,
+        options: &AcpCroftOptions,
+        startup_timeout: Duration,
+    ) -> Result<CroftAcpStream> {
+        let slot = self.agent_slot(agent_id)?;
+        let local_ep = slot.local_endpoint.read().unwrap().clone();
+        if let Some(endpoint) = local_ep {
+            let transport = CroftTransport::new(endpoint);
+            return transport.open_acp_stream(exec_req, startup_timeout).await;
+        }
+        let instance = self
+            .ensure_acp_croft_instance(&slot, run_id, mode, readonly_worktree, options)
+            .await?;
+        instance
+            .transport
+            .open_acp_stream(exec_req, startup_timeout)
+            .await
     }
 }
 

@@ -1,4 +1,4 @@
-%{!?feno_version:%global feno_version 0.5.0}
+%{!?feno_version:%global feno_version 0.6.0}
 %global debug_package %{nil}
 %global _build_id_links none
 Name:           feno
@@ -103,6 +103,9 @@ fi
 %{_docdir}/feno/
 
 %changelog
+* Thu Dec 17 2026 feno contributors <fenocroft@users.noreply.github.com> - 0.6.0-1
+- Expose Official ACP Registry default command, arguments, and environment metadata, improve host PATH detection (including Antigravity agy CLI), and fix host stdio ACP model discovery with isolated fallback HOME and session/new diagnostics.
+
 * Wed Dec 16 2026 feno contributors <fenocroft@users.noreply.github.com> - 0.5.0-1
 - Add live model discovery with TTL caching across OpenAI-compatible, Ollama, Anthropic, and ACP providers, GET /v1/models/discover and GET /v1/config/providers/{id}/models endpoints, feno models CLI, and model availability verification in doctor.
 

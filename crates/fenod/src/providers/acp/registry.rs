@@ -308,6 +308,14 @@ pub fn supported_methods(agent: &AcpRegistryAgent) -> Vec<String> {
 /// Curated FenoCroft security/proxy preset hints for well-known ACP Registry agents.
 pub fn preset_hint_for(agent_id: &str) -> Option<AcpProviderPresetHint> {
     match agent_id {
+        "antigravity-acp" | "antigravity" => Some(AcpProviderPresetHint {
+            config_host_path: Some("~/.gemini/antigravity-cli".into()),
+            notes: Some(
+                "Uses Google Antigravity login (OS keyring in host mode, or opt-in ~/.gemini/antigravity-cli mount with AGY_ACP_FORCE_FILE_STORAGE=1)."
+                    .into(),
+            ),
+            ..Default::default()
+        }),
         "claude-acp" => Some(AcpProviderPresetHint {
             api_key_env: Some("ANTHROPIC_API_KEY".into()),
             upstream_url: Some("https://api.anthropic.com".into()),
@@ -416,17 +424,83 @@ pub fn find_installed_adapter(
     found.pop()
 }
 
+/// Strips scope/version suffixes from an npm or PyPI package specifier to derive a candidate binary name.
+fn package_bin_candidate(package_spec: &str) -> Option<String> {
+    let tail = package_spec.rsplit('/').next().unwrap_or(package_spec);
+    let name = tail
+        .split(['=', '<', '>', '!', '[', '@'])
+        .next()
+        .unwrap_or(tail)
+        .trim();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// Extracts the default executable name, arguments, and environment variables declared by
+/// the registry's distribution for this host (`binary` -> `npx` -> `uvx`).
+pub fn default_distribution_invocation(
+    agent: &AcpRegistryAgent,
+) -> (Option<String>, Vec<String>, BTreeMap<String, String>) {
+    if let Some((_, bin)) = host_binary_target(&agent.distribution) {
+        let cmd = Path::new(bin.cmd.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return (cmd, bin.args.clone(), bin.env.clone());
+    }
+    if let Some(ref npx) = agent.distribution.npx {
+        let cmd = package_bin_candidate(&npx.package).or_else(|| Some(agent.id.clone()));
+        return (cmd, npx.args.clone(), npx.env.clone());
+    }
+    if let Some(ref uvx) = agent.distribution.uvx {
+        let cmd = package_bin_candidate(&uvx.package).or_else(|| Some(agent.id.clone()));
+        return (cmd, uvx.args.clone(), uvx.env.clone());
+    }
+    (None, Vec::new(), BTreeMap::new())
+}
+
+/// Extra host binary aliases when a CLI's local executable name differs from its registry ID.
+fn host_path_aliases(agent_id: &str) -> &'static [&'static str] {
+    match agent_id {
+        // Prefer `agy` CLI over the Electron desktop `antigravity` binary when both are on PATH.
+        "antigravity-acp" | "antigravity" => &["agy", "antigravity"],
+        "claude-acp" => &["claude-agent-acp"],
+        "github-copilot-cli" => &["copilot"],
+        _ => &[],
+    }
+}
+
 /// Checks if an agent's binary command is already present on host `PATH`.
 fn find_on_host_path(agent: &AcpRegistryAgent) -> Option<String> {
     let mut candidate_names: Vec<String> = Vec::new();
+    let mut push_unique = |name: String| {
+        if !name.is_empty() && !candidate_names.iter().any(|n| n == &name) {
+            candidate_names.push(name);
+        }
+    };
+    for alias in host_path_aliases(&agent.id) {
+        push_unique((*alias).to_string());
+    }
     if let Some((_, bin)) = host_binary_target(&agent.distribution)
-        && let Some(name) = Path::new(&bin.cmd).file_name().and_then(|s| s.to_str())
+        && let Some(name) = Path::new(bin.cmd.trim()).file_name().and_then(|s| s.to_str())
     {
-        candidate_names.push(name.to_string());
+        push_unique(name.to_string());
     }
-    if !candidate_names.iter().any(|n| n == &agent.id) {
-        candidate_names.push(agent.id.clone());
+    if let Some(ref npx) = agent.distribution.npx
+        && let Some(name) = package_bin_candidate(&npx.package)
+    {
+        push_unique(name);
     }
+    if let Some(ref uvx) = agent.distribution.uvx
+        && let Some(name) = package_bin_candidate(&uvx.package)
+    {
+        push_unique(name);
+    }
+    push_unique(agent.id.clone());
 
     let path_var = std::env::var_os("PATH")?;
     for name in candidate_names {
@@ -450,6 +524,7 @@ pub async fn list_acp_registry(
     for agent in &loaded.document.agents {
         let installed = find_installed_adapter(paths, &agent.id, Some(&agent.version));
         let on_path = find_on_host_path(agent);
+        let (default_command, default_args, default_env) = default_distribution_invocation(agent);
         entries.push(AcpRegistryEntryDto {
             id: agent.id.clone(),
             name: agent.name.clone(),
@@ -469,6 +544,9 @@ pub async fn list_acp_registry(
                 .map(|m| m.args.clone())
                 .unwrap_or_default(),
             on_path_command: on_path,
+            default_command,
+            default_args,
+            default_env,
             preset_hint: preset_hint_for(&agent.id),
         });
     }

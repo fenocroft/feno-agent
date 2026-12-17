@@ -28,7 +28,21 @@ export type AcpProviderDto = { transport: AcpTransportKind, sandbox: AcpSandboxM
 
 export type AcpProviderPresetHint = { api_key_env?: string, upstream_url?: string, upstream_auth_header?: string, upstream_auth_prefix?: string, upstream_env_url_var?: string, upstream_env_key_var?: string, config_host_path?: string, notes?: string, };
 
-export type AcpRegistryEntryDto = { id: string, name: string, version: string, description: string, repository?: string, website?: string, license?: string, icon?: string, supported_methods: Array<string>, installed: boolean, installed_version?: string, installed_method?: string, installed_command?: string, installed_args: Array<string>, on_path_command?: string, preset_hint?: AcpProviderPresetHint, };
+export type AcpRegistryEntryDto = { id: string, name: string, version: string, description: string, repository?: string, website?: string, license?: string, icon?: string, supported_methods: Array<string>, installed: boolean, installed_version?: string, installed_method?: string, installed_command?: string, installed_args: Array<string>, on_path_command?: string,
+/**
+ * Default executable name declared by the registry distribution for this host
+ * (e.g. `antigravity` from `distribution.binary.<target>.cmd` or package bin name).
+ */
+default_command?: string,
+/**
+ * Default CLI arguments declared by the registry distribution for this host
+ * (e.g. `["acp", "--process-per-session"]` or `["--acp"]`).
+ */
+default_args: Array<string>,
+/**
+ * Default environment variables declared by the registry distribution for this host.
+ */
+default_env: { [key in string]?: string }, preset_hint?: AcpProviderPresetHint, };
 
 /**
  * Execution boundary for an ACP provider.

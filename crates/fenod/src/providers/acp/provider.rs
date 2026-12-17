@@ -1172,8 +1172,10 @@ pub async fn probe_acp_provider(
                     };
                 }
             };
+            let tmp_cwd = tmp.path().join("workspace");
+            let _ = std::fs::create_dir_all(&tmp_cwd);
             let (eff_acp, eff_secrets) = prepare_stdio_probe_env(acp, api_key, secrets);
-            let (transport, guard) = match spawn_host_stdio_transport(&eff_acp, tmp.path(), &eff_secrets) {
+            let (transport, guard) = match spawn_host_stdio_transport(&eff_acp, &tmp_cwd, &eff_secrets) {
                 Ok(pair) => pair,
                 Err(err) => {
                     return TestProviderResponse {
@@ -1189,7 +1191,7 @@ pub async fn probe_acp_provider(
             };
             let r = run_acp_probe_connection(
                 transport,
-                tmp.path().to_path_buf(),
+                tmp_cwd,
                 acp.auth_method_id.clone(),
                 probe_timeout,
             )
@@ -1215,7 +1217,7 @@ pub async fn probe_acp_provider(
 
     let latency_ms = started.elapsed().as_millis() as u64;
     match probe_res {
-        Ok((agent_name, agent_version, auth_methods, discovered_models)) => {
+        Ok((agent_name, agent_version, auth_methods, discovered_models, discovery_note)) => {
             let discovered_models =
                 crate::providers::discovery::normalize_discovered_models(discovered_models);
             let models: Vec<String> = discovered_models.iter().map(|m| m.id.clone()).collect();
@@ -1226,6 +1228,8 @@ pub async fn probe_acp_provider(
             summary.push_str(&format!(" ({latency_ms}ms)"));
             if !models.is_empty() {
                 summary.push_str(&format!(" — discovered {} model(s)", models.len()));
+            } else if let Some(ref note) = discovery_note {
+                summary.push_str(&format!(" — model discovery unavailable ({note})"));
             }
             if !resolved_toolchain_mounts.is_empty() {
                 summary.push_str(&format!(
@@ -1283,7 +1287,8 @@ fn prepare_stdio_probe_env(
 
     // For host-mode or opt-in credential-mounted subscription CLIs, include HOME and
     // XDG_CONFIG_HOME alongside PATH when env_passthrough is empty so the adapter can
-    // locate its local login state during host-side model discovery.
+    // locate its local login state during host-side model discovery. Host mode also passes
+    // D-Bus/runtime session vars so keyring-backed CLIs (like Antigravity) can authenticate.
     if eff.env_passthrough.is_empty()
         && (acp.effective_sandbox() == AcpSandboxMode::Host || acp.has_credentials_in_croft())
     {
@@ -1292,6 +1297,11 @@ fn prepare_stdio_probe_env(
             "HOME".to_string(),
             "XDG_CONFIG_HOME".to_string(),
         ];
+        if acp.effective_sandbox() == AcpSandboxMode::Host {
+            eff.env_passthrough.push("XDG_RUNTIME_DIR".to_string());
+            eff.env_passthrough
+                .push("DBUS_SESSION_BUS_ADDRESS".to_string());
+        }
     }
 
     (eff, eff_secrets)
@@ -1302,7 +1312,13 @@ async fn run_acp_probe_connection<T>(
     cwd: PathBuf,
     auth_method_id: Option<String>,
     timeout: Duration,
-) -> Result<(String, Option<String>, Vec<String>, Vec<DiscoveredModelDto>)>
+) -> Result<(
+    String,
+    Option<String>,
+    Vec<String>,
+    Vec<DiscoveredModelDto>,
+    Option<String>,
+)>
 where
     T: ConnectTo<Client> + 'static,
 {
@@ -1354,22 +1370,31 @@ where
             }
 
             // Best-effort `session/new` to discover selectable models from `config_options`.
-            let models = match tokio::time::timeout(
-                Duration::from_secs(6),
+            let (models, discovery_note) = match tokio::time::timeout(
+                Duration::from_secs(10),
                 connection
                     .send_request(NewSessionRequest::new(cwd))
                     .block_task(),
             )
             .await
             {
-                Ok(Ok(sess)) => extract_models_from_config_options(
-                    sess.config_options.as_deref().unwrap_or(&[]),
+                Ok(Ok(sess)) => (
+                    extract_models_from_config_options(
+                        sess.config_options.as_deref().unwrap_or(&[]),
+                    ),
+                    None,
                 ),
-                _ => Vec::new(),
+                Ok(Err(err)) => (Vec::new(), Some(err.to_string())),
+                Err(_) => (Vec::new(), Some("session/new timed out".to_string())),
             };
 
-            *out_slot.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((agent_name, agent_version, auth_methods, models));
+            *out_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some((
+                agent_name,
+                agent_version,
+                auth_methods,
+                models,
+                discovery_note,
+            ));
             Ok(())
         })
         .await

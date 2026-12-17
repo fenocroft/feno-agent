@@ -215,6 +215,8 @@ async fn acp_registry_fetch_cache_sha256_and_install_tar_gz_and_zip() {
     let claude = first.agents.iter().find(|a| a.id == "claude-acp").unwrap();
     assert!(!claude.installed);
     assert_eq!(claude.supported_methods, vec!["binary"]);
+    assert_eq!(claude.default_command.as_deref(), Some("claude-agent-acp"));
+    assert_eq!(claude.default_args, vec!["--stdio"]);
     assert_eq!(
         claude
             .preset_hint
@@ -299,6 +301,79 @@ async fn acp_registry_fetch_cache_sha256_and_install_tar_gz_and_zip() {
     );
 
     server.abort();
+}
+
+#[test]
+fn default_distribution_invocation_extracts_binary_and_package_command_and_args() {
+    use fenod::providers::acp::registry::default_distribution_invocation;
+    use feno_protocol::{AcpBinaryTarget, AcpPackageTarget, AcpRegistryAgent, AcpRegistryDistribution};
+    use std::collections::BTreeMap;
+
+    let mut binary = BTreeMap::new();
+    let target_key = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "linux-x86_64",
+        ("linux", "aarch64") => "linux-aarch64",
+        ("macos", "aarch64") => "darwin-aarch64",
+        ("macos", "x86_64") => "darwin-x86_64",
+        ("windows", "x86_64") => "windows-x86_64",
+        ("windows", "aarch64") => "windows-aarch64",
+        _ => "linux-x86_64",
+    };
+    binary.insert(
+        target_key.to_string(),
+        AcpBinaryTarget {
+            archive: "https://example.invalid/cli.tar.gz".into(),
+            cmd: "./antigravity".into(),
+            args: vec!["acp".into(), "--process-per-session".into()],
+            env: BTreeMap::new(),
+            sha256: None,
+        },
+    );
+    let antigravity = AcpRegistryAgent {
+        id: "antigravity-acp".into(),
+        name: "Antigravity".into(),
+        version: "1.0.0".into(),
+        description: "Google Antigravity ACP agent".into(),
+        repository: None,
+        website: None,
+        authors: vec![],
+        license: None,
+        license_url: None,
+        icon: None,
+        distribution: AcpRegistryDistribution {
+            binary,
+            npx: None,
+            uvx: None,
+        },
+    };
+    let (cmd, args, _env) = default_distribution_invocation(&antigravity);
+    assert_eq!(cmd.as_deref(), Some("antigravity"));
+    assert_eq!(args, vec!["acp", "--process-per-session"]);
+
+    let npx_agent = AcpRegistryAgent {
+        id: "gemini".into(),
+        name: "Gemini CLI".into(),
+        version: "0.3.0".into(),
+        description: "Gemini CLI".into(),
+        repository: None,
+        website: None,
+        authors: vec![],
+        license: None,
+        license_url: None,
+        icon: None,
+        distribution: AcpRegistryDistribution {
+            binary: BTreeMap::new(),
+            npx: Some(AcpPackageTarget {
+                package: "@google/gemini-cli@0.3.0".into(),
+                args: vec!["--acp".into()],
+                env: BTreeMap::new(),
+            }),
+            uvx: None,
+        },
+    };
+    let (npx_cmd, npx_args, _env) = default_distribution_invocation(&npx_agent);
+    assert_eq!(npx_cmd.as_deref(), Some("gemini-cli"));
+    assert_eq!(npx_args, vec!["--acp"]);
 }
 
 #[tokio::test]

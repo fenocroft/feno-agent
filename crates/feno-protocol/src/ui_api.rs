@@ -1117,6 +1117,18 @@ pub struct AcpRegistryEntryDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub on_path_command: Option<String>,
+    /// Default executable name declared by the registry distribution for this host
+    /// (e.g. `antigravity` from `distribution.binary.<target>.cmd` or package bin name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_command: Option<String>,
+    /// Default CLI arguments declared by the registry distribution for this host
+    /// (e.g. `["acp", "--process-per-session"]` or `["--acp"]`).
+    #[serde(default)]
+    pub default_args: Vec<String>,
+    /// Default environment variables declared by the registry distribution for this host.
+    #[serde(default)]
+    pub default_env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub preset_hint: Option<AcpProviderPresetHint>,

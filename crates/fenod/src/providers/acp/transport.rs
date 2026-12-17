@@ -125,6 +125,31 @@ pub fn spawn_host_stdio_transport(
         }
     }
 
+    // Ensure a fallback private HOME exists when neither env_passthrough nor env_from_host
+    // supplies one (e.g. Zero-Secrets croft probes where host HOME must not leak, yet many
+    // ACP CLIs fail to start if $HOME is unset).
+    let home_configured = acp
+        .env_passthrough
+        .iter()
+        .any(|k| k.trim() == "HOME")
+        || acp.env_from_host.contains_key("HOME");
+    if !home_configured && let Some(parent) = cwd.parent() {
+        let probe_home = parent.join(".feno-probe-home");
+        if std::fs::create_dir_all(&probe_home).is_ok() {
+            cmd.env("HOME", &probe_home);
+            if !acp.env_passthrough.iter().any(|k| k.trim() == "XDG_CONFIG_HOME")
+                && !acp.env_from_host.contains_key("XDG_CONFIG_HOME")
+            {
+                cmd.env("XDG_CONFIG_HOME", probe_home.join(".config"));
+            }
+            if !acp.env_passthrough.iter().any(|k| k.trim() == "XDG_CACHE_HOME")
+                && !acp.env_from_host.contains_key("XDG_CACHE_HOME")
+            {
+                cmd.env("XDG_CACHE_HOME", probe_home.join(".cache"));
+            }
+        }
+    }
+
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed spawning host ACP agent '{command}'"))?;
